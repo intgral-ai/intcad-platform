@@ -1,0 +1,88 @@
+name: Platform qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: platform-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_NET_OFFLINE: "false"
+      AWS_REGION: eu-west-2
+      BUCKET: intgral-intcad-ci-cache-568714296605-eu-west-2
+      ROLE_ARN: arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+
+      - name: Run the named save/reopen qualification test
+        run: >-
+          cargo test --locked -p solidcraft-engine --lib --
+          --exact cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups
+
+      - name: Write the qualification record
+        run: python3 .github/scripts/write_qualification.py
+
+      - name: Assume the Platform role with GitHub OIDC
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value)
+          echo "::add-mask::$token"
+          creds=$(aws sts assume-role-with-web-identity \
+            --role-arn "$ROLE_ARN" \
+            --role-session-name "qual-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --web-identity-token "$token" --duration-seconds 900 \
+            --query Credentials --output json)
+          access=$(jq -er .AccessKeyId <<<"$creds")
+          secret=$(jq -er .SecretAccessKey <<<"$creds")
+          session=$(jq -er .SessionToken <<<"$creds")
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          echo "::add-mask::$session"
+          umask 077
+          {
+            echo "export AWS_ACCESS_KEY_ID='$access'"
+            echo "export AWS_SECRET_ACCESS_KEY='$secret'"
+            echo "export AWS_SESSION_TOKEN='$session'"
+          } > "$RUNNER_TEMP/aws.env"
+          chmod 600 "$RUNNER_TEMP/aws.env"
+          unset token creds access secret session
+
+      - name: Publish the qualification record to the shared prefix
+        run: |
+          set -euo pipefail
+          set -a; . "$RUNNER_TEMP/aws.env"; set +a
+          key="shared/qualification/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          aws s3api put-object --bucket "$BUCKET" --key "$key" \
+            --body qualification.json --server-side-encryption AES256 > /tmp/put.json
+          aws s3api head-object --bucket "$BUCKET" --key "$key" \
+            --query '[ContentLength,ServerSideEncryption]' --output text
+          aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "shared/qualification/" \
+            --query 'Contents[].Key' --output text | tr '\t' '\n' | grep -Fxq "$key"
+          echo "qualification published: $key"
+
+      - name: Remove temporary credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aws.env"
+
+      - name: Upload the qualification record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualification-record
+          path: qualification.json
+          retention-days: 7
