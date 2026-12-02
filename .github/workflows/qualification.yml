@@ -80,9 +80,13 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/aws.env"
 
+      - name: Name the record artifact by its own SHA-256
+        id: record
+        run: echo "digest=$(sha256sum qualification.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Upload the qualification record
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qualification-record
+          name: qualification-record-${{ steps.record.outputs.digest }}
           path: qualification.json
           retention-days: 7
