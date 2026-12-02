@@ -1,0 +1,4 @@
+# Local candidate Cargo settings.
+
+[net]
+offline = true
