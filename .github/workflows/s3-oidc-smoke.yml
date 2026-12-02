@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
   id-token: write
 
 concurrency:
@@ -19,12 +18,56 @@ jobs:
       AWS_REGION: eu-west-2
       BUCKET: intgral-intcad-ci-cache-568714296605-eu-west-2
       ROLE_ARN: arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache
+      EXPECTED_SUB: repo:intgral-ai@317688259/intcad-platform@1472230006:ref:refs/heads/main
+      EXPECTED_AUD: sts.amazonaws.com
+      EXPECTED_REPOSITORY: intgral-ai/intcad-platform
     steps:
+      - name: Verify signed OIDC claims and reject wrong audience
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value)
+          echo "::add-mask::$token"
+          claims=$(printf '%s' "$token" | python3 -c '
+          import base64, json, sys
+          t = sys.stdin.read().strip()
+          p = t.split(".")[1]
+          p += "=" * (-len(p) % 4)
+          print(json.dumps(json.loads(base64.urlsafe_b64decode(p))))
+          ')
+          sub=$(jq -er .sub <<<"$claims")
+          aud=$(jq -er .aud <<<"$claims")
+          ref=$(jq -er .ref <<<"$claims")
+          repo=$(jq -er .repository <<<"$claims")
+          wf=$(jq -er .workflow_ref <<<"$claims")
+          test "$sub" = "$EXPECTED_SUB"
+          test "$aud" = "$EXPECTED_AUD"
+          test "$ref" = "refs/heads/main"
+          test "$repo" = "$EXPECTED_REPOSITORY"
+          echo "claims: sub=$sub aud=$aud ref=$ref repository=$repo workflow_ref=$wf"
+
+          wrong=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.invalid" | jq -er .value)
+          echo "::add-mask::$wrong"
+          if aws sts assume-role-with-web-identity --role-arn "$ROLE_ARN" \
+            --role-session-name "wrong-aud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --web-identity-token "$wrong" --duration-seconds 900 >/tmp/wrong.json 2>/tmp/wrong.err; then
+            echo "FAIL: wrong audience was accepted"
+            exit 1
+          fi
+          grep -Eq 'AccessDenied|InvalidIdentityToken|Not authorized' /tmp/wrong.err || {
+            echo "FAIL: wrong audience failed without an authorization error"
+            cat /tmp/wrong.err
+            exit 1
+          }
+          echo "PASS: wrong audience rejected"
+
       - name: Assume the Platform role with GitHub OIDC
         run: |
           set -euo pipefail
-          token=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)
+          token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value)
+          echo "::add-mask::$token"
           test -n "$token"
           creds=$(aws sts assume-role-with-web-identity \
             --role-arn "$ROLE_ARN" \
@@ -32,54 +75,67 @@ jobs:
             --web-identity-token "$token" \
             --duration-seconds 900 \
             --query Credentials --output json)
-          echo "::add-mask::$(jq -r .AccessKeyId <<<"$creds")"
-          echo "::add-mask::$(jq -r .SecretAccessKey <<<"$creds")"
-          echo "::add-mask::$(jq -r .SessionToken <<<"$creds")"
+          access=$(jq -er .AccessKeyId <<<"$creds")
+          secret=$(jq -er .SecretAccessKey <<<"$creds")
+          session=$(jq -er .SessionToken <<<"$creds")
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          echo "::add-mask::$session"
+          umask 077
           {
-            echo "AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")"
-            echo "AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")"
-            echo "AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")"
-          } >> "$GITHUB_ENV"
-          unset token creds
+            echo "export AWS_ACCESS_KEY_ID='$access'"
+            echo "export AWS_SECRET_ACCESS_KEY='$secret'"
+            echo "export AWS_SESSION_TOKEN='$session'"
+          } > "$RUNNER_TEMP/aws.env"
+          chmod 600 "$RUNNER_TEMP/aws.env"
+          unset token creds access secret session
 
       - name: Verify identity and shared read/write
         run: |
           set -euo pipefail
+          set -a; . "$RUNNER_TEMP/aws.env"; set +a
           caller=$(aws sts get-caller-identity --query Arn --output text)
           echo "caller=$caller"
           case "$caller" in
             arn:aws:sts::568714296605:assumed-role/IntCAD-Platform-CI-Cache/*) ;;
             *) echo "unexpected caller: $caller"; exit 1 ;;
           esac
-          key="shared/d2/smoke/platform-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
-          printf 'platform oidc smoke %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > /tmp/object.txt
-          aws s3api put-object --bucket "$BUCKET" --key "$key" --body /tmp/object.txt --server-side-encryption AES256 > /tmp/put.json
-          aws s3api head-object --bucket "$BUCKET" --key "$key" --query '[ContentLength,ServerSideEncryption]' --output text
-          aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "shared/d2/smoke/" --max-items 5 --query 'KeyCount' --output text
-          echo "shared put/head/list: PASS"
+          key="shared/d2/smoke/platform-canary.txt"
+          printf 'intcad platform canary v1\n' > /tmp/object.txt
+          aws s3api put-object --bucket "$BUCKET" --key "$key" --body /tmp/object.txt \
+            --server-side-encryption AES256 > /tmp/put.json
+          aws s3api head-object --bucket "$BUCKET" --key "$key" \
+            --query '[ContentLength,ServerSideEncryption]' --output text
+          listed=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "shared/d2/smoke/" \
+            --query 'Contents[].Key' --output text)
+          grep -Fxq "$key" <(tr '\t' '\n' <<<"$listed")
+          echo "shared put/head/list: PASS (key=$key)"
 
-      - name: Verify client-private is denied
+      - name: Verify client-private read and write are denied
         run: |
           set -euo pipefail
+          set -a; . "$RUNNER_TEMP/aws.env"; set +a
           deny() {
             desc=$1
             shift
             if "$@" >/tmp/deny.out 2>/tmp/deny.err; then
               echo "FAIL: $desc unexpectedly allowed"
-              cat /tmp/deny.out
               exit 1
             fi
             if ! grep -q 'AccessDenied' /tmp/deny.err; then
               echo "FAIL: $desc failed without AccessDenied"
-              cat /tmp/deny.err
+              sed -n '1p' /tmp/deny.err
               exit 1
             fi
             echo "PASS: $desc denied"
           }
           printf 'must not be written\n' > /tmp/denied.txt
           deny "client-private list" aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "client-private/"
+          deny "client-private get canary" aws s3api get-object --bucket "$BUCKET" \
+            --key "client-private/d2/smoke/private-canary.txt" /tmp/private-canary.txt
           deny "client-private put" aws s3api put-object --bucket "$BUCKET" \
-            --key "client-private/d2/smoke/platform-should-fail-${GITHUB_RUN_ID}.txt" --body /tmp/denied.txt
+            --key "client-private/d2/smoke/platform-should-fail-${GITHUB_RUN_ID}.txt" \
+            --body /tmp/denied.txt --server-side-encryption AES256
 
       - name: Summarize
         if: always()
@@ -89,7 +145,8 @@ jobs:
             echo "- run: ${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}"
             echo "- bucket: ${BUCKET} (${AWS_REGION})"
             echo "- role: IntCAD-Platform-CI-Cache"
-            echo "- shared put/head/list: required PASS"
-            echo "- client-private list/put: required denial"
+            echo "- wrong audience: required rejection"
+            echo "- shared put/head/listed: required PASS"
+            echo "- client-private list/get/put: required denial"
             echo "- no static AWS keys; OIDC session only"
           } >> "$GITHUB_STEP_SUMMARY"
