@@ -1,0 +1,95 @@
+name: S3 OIDC smoke (Platform)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: s3-oidc-smoke-platform
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AWS_REGION: eu-west-2
+      BUCKET: intgral-intcad-ci-cache-568714296605-eu-west-2
+      ROLE_ARN: arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache
+    steps:
+      - name: Assume the Platform role with GitHub OIDC
+        run: |
+          set -euo pipefail
+          token=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)
+          test -n "$token"
+          creds=$(aws sts assume-role-with-web-identity \
+            --role-arn "$ROLE_ARN" \
+            --role-session-name "gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --web-identity-token "$token" \
+            --duration-seconds 900 \
+            --query Credentials --output json)
+          echo "::add-mask::$(jq -r .AccessKeyId <<<"$creds")"
+          echo "::add-mask::$(jq -r .SecretAccessKey <<<"$creds")"
+          echo "::add-mask::$(jq -r .SessionToken <<<"$creds")"
+          {
+            echo "AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$creds")"
+            echo "AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$creds")"
+            echo "AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$creds")"
+          } >> "$GITHUB_ENV"
+          unset token creds
+
+      - name: Verify identity and shared read/write
+        run: |
+          set -euo pipefail
+          caller=$(aws sts get-caller-identity --query Arn --output text)
+          echo "caller=$caller"
+          case "$caller" in
+            arn:aws:sts::568714296605:assumed-role/IntCAD-Platform-CI-Cache/*) ;;
+            *) echo "unexpected caller: $caller"; exit 1 ;;
+          esac
+          key="shared/d2/smoke/platform-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+          printf 'platform oidc smoke %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > /tmp/object.txt
+          aws s3api put-object --bucket "$BUCKET" --key "$key" --body /tmp/object.txt --server-side-encryption AES256 > /tmp/put.json
+          aws s3api head-object --bucket "$BUCKET" --key "$key" --query '[ContentLength,ServerSideEncryption]' --output text
+          aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "shared/d2/smoke/" --max-items 5 --query 'KeyCount' --output text
+          echo "shared put/head/list: PASS"
+
+      - name: Verify client-private is denied
+        run: |
+          set -euo pipefail
+          deny() {
+            desc=$1
+            shift
+            if "$@" >/tmp/deny.out 2>/tmp/deny.err; then
+              echo "FAIL: $desc unexpectedly allowed"
+              cat /tmp/deny.out
+              exit 1
+            fi
+            if ! grep -q 'AccessDenied' /tmp/deny.err; then
+              echo "FAIL: $desc failed without AccessDenied"
+              cat /tmp/deny.err
+              exit 1
+            fi
+            echo "PASS: $desc denied"
+          }
+          printf 'must not be written\n' > /tmp/denied.txt
+          deny "client-private list" aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "client-private/"
+          deny "client-private put" aws s3api put-object --bucket "$BUCKET" \
+            --key "client-private/d2/smoke/platform-should-fail-${GITHUB_RUN_ID}.txt" --body /tmp/denied.txt
+
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo "### Platform S3 OIDC smoke"
+            echo "- run: ${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}"
+            echo "- bucket: ${BUCKET} (${AWS_REGION})"
+            echo "- role: IntCAD-Platform-CI-Cache"
+            echo "- shared put/head/list: required PASS"
+            echo "- client-private list/put: required denial"
+            echo "- no static AWS keys; OIDC session only"
+          } >> "$GITHUB_STEP_SUMMARY"
