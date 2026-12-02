@@ -22,7 +22,7 @@ jobs:
       EXPECTED_AUD: sts.amazonaws.com
       EXPECTED_REPOSITORY: intgral-ai/intcad-platform
     steps:
-      - name: Verify signed OIDC claims and reject wrong audience
+      - name: Verify claims, reject wrong audience, assume role with the same token
         run: |
           set -euo pipefail
           token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
@@ -51,24 +51,17 @@ jobs:
           echo "::add-mask::$wrong"
           if aws sts assume-role-with-web-identity --role-arn "$ROLE_ARN" \
             --role-session-name "wrong-aud-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            --web-identity-token "$wrong" --duration-seconds 900 >/tmp/wrong.json 2>/tmp/wrong.err; then
+            --web-identity-token "$wrong" --duration-seconds 900 >/dev/null 2>/tmp/wrong.err; then
             echo "FAIL: wrong audience was accepted"
             exit 1
           fi
           grep -Eq 'AccessDenied|InvalidIdentityToken|Not authorized' /tmp/wrong.err || {
             echo "FAIL: wrong audience failed without an authorization error"
-            cat /tmp/wrong.err
+            sed -n '1p' /tmp/wrong.err
             exit 1
           }
           echo "PASS: wrong audience rejected"
 
-      - name: Assume the Platform role with GitHub OIDC
-        run: |
-          set -euo pipefail
-          token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value)
-          echo "::add-mask::$token"
-          test -n "$token"
           creds=$(aws sts assume-role-with-web-identity \
             --role-arn "$ROLE_ARN" \
             --role-session-name "gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
@@ -88,9 +81,9 @@ jobs:
             echo "export AWS_SESSION_TOKEN='$session'"
           } > "$RUNNER_TEMP/aws.env"
           chmod 600 "$RUNNER_TEMP/aws.env"
-          unset token creds access secret session
+          unset token creds access secret session claims
 
-      - name: Verify identity and shared read/write
+      - name: Verify identity and per-attempt shared canary with pointer
         run: |
           set -euo pipefail
           set -a; . "$RUNNER_TEMP/aws.env"; set +a
@@ -100,16 +93,22 @@ jobs:
             arn:aws:sts::568714296605:assumed-role/IntCAD-Platform-CI-Cache/*) ;;
             *) echo "unexpected caller: $caller"; exit 1 ;;
           esac
-          key="shared/d2/smoke/platform-canary.txt"
-          printf 'intcad platform canary v1\n' > /tmp/object.txt
+          key="shared/d2/smoke/platform-canary-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+          printf 'intcad platform canary v1 %s %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > /tmp/object.txt
+          digest=$(sha256sum /tmp/object.txt | cut -d' ' -f1)
           aws s3api put-object --bucket "$BUCKET" --key "$key" --body /tmp/object.txt \
             --server-side-encryption AES256 > /tmp/put.json
+          printf '{"key":"%s","sha256":"%s","run_id":"%s","run_attempt":"%s"}\n' \
+            "$key" "$digest" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > /tmp/pointer.json
+          aws s3api put-object --bucket "$BUCKET" --key "shared/d2/smoke/platform-canary-pointer.json" \
+            --body /tmp/pointer.json --server-side-encryption AES256 > /tmp/pointer-put.json
           aws s3api head-object --bucket "$BUCKET" --key "$key" \
             --query '[ContentLength,ServerSideEncryption]' --output text
           listed=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "shared/d2/smoke/" \
             --query 'Contents[].Key' --output text)
           grep -Fxq "$key" <(tr '\t' '\n' <<<"$listed")
-          echo "shared put/head/list: PASS (key=$key)"
+          grep -Fxq "shared/d2/smoke/platform-canary-pointer.json" <(tr '\t' '\n' <<<"$listed")
+          echo "shared put/head/listed: PASS (key=$key digest=$digest)"
 
       - name: Verify client-private read and write are denied
         run: |
@@ -118,7 +117,7 @@ jobs:
           deny() {
             desc=$1
             shift
-            if "$@" >/tmp/deny.out 2>/tmp/deny.err; then
+            if "$@" >/dev/null 2>/tmp/deny.err; then
               echo "FAIL: $desc unexpectedly allowed"
               exit 1
             fi
@@ -137,6 +136,10 @@ jobs:
             --key "client-private/d2/smoke/platform-should-fail-${GITHUB_RUN_ID}.txt" \
             --body /tmp/denied.txt --server-side-encryption AES256
 
+      - name: Remove temporary credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aws.env"
+
       - name: Summarize
         if: always()
         run: |
@@ -145,8 +148,9 @@ jobs:
             echo "- run: ${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}"
             echo "- bucket: ${BUCKET} (${AWS_REGION})"
             echo "- role: IntCAD-Platform-CI-Cache"
+            echo "- same JWT for claims and STS assumption"
             echo "- wrong audience: required rejection"
-            echo "- shared put/head/listed: required PASS"
+            echo "- per-attempt shared canary + pointer: required PASS"
             echo "- client-private list/get/put: required denial"
             echo "- no static AWS keys; OIDC session only"
           } >> "$GITHUB_STEP_SUMMARY"
