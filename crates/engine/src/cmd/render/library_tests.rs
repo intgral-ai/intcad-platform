@@ -174,8 +174,6 @@ fn complete_authored_rig_keeps_passive_cards_nonemissive_and_scales_exactly_once
 #[test]
 fn omitted_optional_pack_keeps_discovery_but_refuses_resource_mutation() {
     let mut session = Session::default();
-    let before = session.doc.clone();
-    let history = (session.revision, session.undo.len());
     let hdr = session.execute("render.library.list", &json!({"kind":"hdr","availability":"usable"})).unwrap();
     assert_eq!(hdr["total"], 0);
     assert!(
@@ -186,7 +184,12 @@ fn omitted_optional_pack_keeps_discovery_but_refuses_resource_mutation() {
     );
     let request = json!({"id":"HDR-001","name":"No pack","set":{"job":{"method":"gpu_path","options":{}}}});
     assert!(session.execute("render.library.environment.apply", &request).unwrap_err().to_string().contains("texture/HDR pack"));
-    assert!(session.execute("render.library.surface.bind", &json!({})).unwrap_err().to_string().contains("texture/HDR pack"));
+    session.execute("solid.box", &json!({"length":10,"width":20,"height":5,"body_name":"Target"})).unwrap();
+    let before = session.doc.clone();
+    let history = (session.revision, session.undo.len());
+    let bind = json!({"name":"No pack","set":{"job":{"method":"gpu_path","options":{}}},"surface":{"id":"SURF-001","body_index":0,"body_name":"Target","scale":1.0}});
+    let error = session.execute("render.library.surface.bind", &bind).unwrap_err().to_string();
+    assert!(error.contains("all four authored maps"), "{error}");
     assert_eq!(session.doc, before);
     assert_eq!((session.revision, session.undo.len()), history);
 }
@@ -197,27 +200,50 @@ fn omitted_optional_pack_keeps_discovery_but_refuses_resource_mutation() {
 // `SURF-9xx`/`HDR-9xx`, and the asset bytes are literals. They are not the public catalog
 // records or any optional binary pack.
 
-use crate::render_provider::{AssetPayload, CatalogPayload, RenderProvider};
+use crate::render_provider::RenderProvider;
 use std::collections::BTreeMap;
+
+type CatalogEntry = (&'static [u8], &'static str);
+
+fn leak(bytes: Vec<u8>) -> &'static [u8] {
+    Box::leak(bytes.into_boxed_slice())
+}
+
+fn leak_str(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+fn digest(bytes: &[u8]) -> &'static str {
+    leak_str(HdrId::of(bytes).to_string())
+}
+
+fn catalog_for(items: Value) -> CatalogEntry {
+    let bytes = leak(serde_json::to_vec(&json!({"items": items})).unwrap());
+    (bytes, digest(bytes))
+}
+
+fn zero_digest() -> &'static str {
+    leak_str("0".repeat(64))
+}
 
 #[derive(Default, Clone)]
 struct TestProvider {
-    catalogs: BTreeMap<&'static str, CatalogPayload>,
-    assets: BTreeMap<String, AssetPayload>,
+    catalogs: BTreeMap<&'static str, CatalogEntry>,
+    assets: BTreeMap<String, &'static [u8]>,
     catalog_errors: BTreeMap<&'static str, String>,
 }
 
 impl TestProvider {
     fn with_catalog(mut self, kind: &'static str, items: Value) -> Self {
-        self.catalogs.insert(kind, CatalogPayload::bytes(serde_json::to_vec(&json!({"items": items})).unwrap()));
+        self.catalogs.insert(kind, catalog_for(items));
         self
     }
-    fn with_raw_catalog(mut self, kind: &'static str, payload: CatalogPayload) -> Self {
-        self.catalogs.insert(kind, payload);
+    fn with_raw_catalog(mut self, kind: &'static str, bytes: &'static [u8], sha256: &'static str) -> Self {
+        self.catalogs.insert(kind, (bytes, sha256));
         self
     }
-    fn with_asset(mut self, key: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-        self.assets.insert(key.into(), AssetPayload::new(bytes));
+    fn with_asset(mut self, key: impl Into<String>, bytes: &'static [u8]) -> Self {
+        self.assets.insert(key.into(), bytes);
         self
     }
     fn with_catalog_error(mut self, kind: &'static str, message: impl Into<String>) -> Self {
@@ -227,14 +253,14 @@ impl TestProvider {
 }
 
 impl RenderProvider for TestProvider {
-    fn catalog(&self, kind: &str) -> std::result::Result<Option<CatalogPayload>, String> {
+    fn catalog(&self, kind: &str) -> std::result::Result<Option<CatalogEntry>, String> {
         if let Some(error) = self.catalog_errors.get(kind) {
             return Err(error.clone());
         }
-        Ok(self.catalogs.get(kind).cloned())
+        Ok(self.catalogs.get(kind).copied())
     }
-    fn asset(&self, key: &str) -> std::result::Result<Option<AssetPayload>, String> {
-        Ok(self.assets.get(key).cloned())
+    fn asset(&self, key: &str) -> std::result::Result<Option<&'static [u8]>, String> {
+        Ok(self.assets.get(key).copied())
     }
     fn has_asset(&self, key: &str) -> bool {
         self.assets.contains_key(key)
@@ -253,28 +279,51 @@ fn synthetic_surfaces(id: &str, name: &str) -> Value {
     }])
 }
 
-fn synthetic_surface_manifest(id: &str, base_color: &[u8]) -> Value {
-    let sha = HdrId::of(base_color).to_string();
-    json!([{
-        "id": id,
-        "resource_version": "1.0.0",
-        "maps": {
-            "base_color": {"sha256": sha, "size_bytes": base_color.len()},
-            "normal_open_gl": {"sha256": sha, "size_bytes": base_color.len()},
-            "roughness": {"sha256": sha, "size_bytes": base_color.len()},
-            "metallic": {"sha256": sha, "size_bytes": base_color.len()}
-        }
-    }])
+fn tiny_png(rgba: [u8; 4]) -> Vec<u8> {
+    solidcraft_render::png(1, 1, rgba.to_vec()).unwrap()
+}
+
+fn synthetic_surface_manifest(id: &str, maps: &[(&str, Vec<u8>); 4]) -> Value {
+    let mut object = serde_json::Map::new();
+    for (channel, bytes) in maps {
+        object.insert(channel.to_string(), json!({"sha256": HdrId::of(bytes).to_string(), "size_bytes": bytes.len()}));
+    }
+    json!([{"id": id, "resource_version": "1.0.0", "maps": object}])
+}
+
+fn surface_provider_maps(id: &str, name: &str, maps: [(&'static str, Vec<u8>); 4]) -> TestProvider {
+    let manifest = synthetic_surface_manifest(id, &maps);
+    let mut provider = TestProvider::default().with_catalog("surfaces", synthetic_surfaces(id, name)).with_catalog("surface_manifest", manifest);
+    for (channel, bytes) in maps {
+        provider = provider.with_asset(format!("{id}/{channel}"), leak(bytes));
+    }
+    provider
 }
 
 fn surface_provider(id: &str, name: &str, base_color: &[u8]) -> TestProvider {
-    let mut provider = TestProvider::default()
-        .with_catalog("surfaces", synthetic_surfaces(id, name))
-        .with_catalog("surface_manifest", synthetic_surface_manifest(id, base_color));
-    for channel in ["base_color", "normal_open_gl", "roughness", "metallic"] {
-        provider = provider.with_asset(format!("{id}/{channel}"), base_color.to_vec());
-    }
-    provider
+    surface_provider_maps(
+        id,
+        name,
+        [
+            ("base_color", base_color.to_vec()),
+            ("normal_open_gl", tiny_png([128, 128, 255, 255])),
+            ("roughness", tiny_png([80, 80, 80, 255])),
+            ("metallic", tiny_png([0, 0, 0, 255])),
+        ],
+    )
+}
+
+fn full_surface_provider(id: &str, name: &str) -> TestProvider {
+    surface_provider_maps(
+        id,
+        name,
+        [
+            ("base_color", tiny_png([200, 120, 60, 255])),
+            ("normal_open_gl", tiny_png([128, 128, 255, 255])),
+            ("roughness", tiny_png([80, 80, 80, 255])),
+            ("metallic", tiny_png([0, 0, 0, 255])),
+        ],
+    )
 }
 
 fn synthetic_hdr() -> Vec<u8> {
@@ -289,7 +338,7 @@ fn hdr_provider(id: &str, bytes: Vec<u8>) -> TestProvider {
     let sha = HdrId::of(&bytes).to_string();
     TestProvider::default()
         .with_catalog("hdr", json!([{"id": id, "name": "Synthetic HDR", "sha256": sha, "bytes": bytes.len(), "solar_disk": false}]))
-        .with_asset(id, bytes)
+        .with_asset(id, leak(bytes))
 }
 
 #[test]
@@ -318,14 +367,15 @@ fn render_provider_catalog_is_session_scoped_and_missing_kinds_fall_back() {
 
 #[test]
 fn invalid_provider_catalog_is_refused_without_public_fallback() {
-    let bytes = serde_json::to_vec(&json!({"items": synthetic_surfaces("SURF-901", "Wrong digest")})).unwrap();
-    let bad_sha = TestProvider::default().with_raw_catalog("surfaces", CatalogPayload::Bytes { bytes: bytes.clone().into(), sha256: "0".repeat(64) });
+    let bytes = leak(serde_json::to_vec(&json!({"items": synthetic_surfaces("SURF-901", "Wrong digest")})).unwrap());
+    let bad_sha = TestProvider::default().with_raw_catalog("surfaces", bytes, zero_digest());
     let mut s = Session::default().with_render_provider(Arc::new(bad_sha));
     let error = s.execute("render.library.list", &json!({"kind":"surfaces"})).unwrap_err().to_string();
     assert!(error.contains("SHA-256"), "{error}");
     assert!(s.execute("render.library.list", &json!({"kind":"surfaces"})).is_err(), "the refusal is not cached as a fallback");
 
-    let malformed = TestProvider::default().with_raw_catalog("surfaces", CatalogPayload::bytes(b"not a catalog".to_vec()));
+    let malformed_bytes = leak(b"not a catalog".to_vec());
+    let malformed = TestProvider::default().with_raw_catalog("surfaces", malformed_bytes, digest(malformed_bytes));
     let mut s = Session::default().with_render_provider(Arc::new(malformed));
     let error = s.execute("render.library.list", &json!({"kind":"surfaces"})).unwrap_err().to_string();
     assert!(error.contains("invalid"), "{error}");
@@ -352,7 +402,7 @@ fn provider_asset_bytes_are_catalog_hash_verified() {
 fn provider_asset_tamper_missing_limits_and_paths_refuse() {
     let good = b"same length payload!".to_vec();
     let mut provider = surface_provider("SURF-901", "Provider surface", &good);
-    provider = provider.with_asset("SURF-901/base_color", b"same length payload?".to_vec());
+    provider = provider.with_asset("SURF-901/base_color", leak(b"same length payload?".to_vec()));
     let mut s = Session::default().with_render_provider(Arc::new(provider));
     let error = s.execute("render.library.preview", &json!({"id":"SURF-901"})).unwrap_err().to_string();
     assert!(error.contains("SHA-256"), "{error}");
@@ -435,47 +485,116 @@ fn provider_survives_scratch_and_replace_design_but_a_serialized_design_does_not
     assert_eq!(none.execute("render.library.list", &json!({"kind":"surfaces"})).unwrap()["items"][0]["id"], "SURF-902");
 }
 
-#[test]
-fn provider_verified_catalog_path_is_read_and_hash_checked() {
-    let dir = std::env::temp_dir().join(format!(
-        "solidcraft-provider-catalog-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("surfaces.json");
-    let bytes = serde_json::to_vec(&json!({"items": synthetic_surfaces("SURF-903", "Provider path")})).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    let provider =
-        TestProvider::default().with_raw_catalog("surfaces", CatalogPayload::verified_path(path.to_string_lossy(), HdrId::of(&bytes).to_string()));
-    let mut s = Session::default().with_render_provider(Arc::new(provider));
-    assert_eq!(s.execute("render.library.list", &json!({"kind":"surfaces"})).unwrap()["items"][0]["id"], "SURF-903");
+fn surface_item(id: &str, name: &str) -> Value {
+    synthetic_surfaces(id, name)[0].clone()
+}
 
-    // The path is read again by a new session, and its digest is still checked.
-    std::fs::write(&path, b"{}").unwrap();
-    let provider =
-        TestProvider::default().with_raw_catalog("surfaces", CatalogPayload::verified_path(path.to_string_lossy(), HdrId::of(&bytes).to_string()));
-    let mut s = Session::default().with_render_provider(Arc::new(provider));
-    let error = s.execute("render.library.list", &json!({"kind":"surfaces"})).unwrap_err().to_string();
-    assert!(error.contains("SHA-256"), "{error}");
-    std::fs::remove_dir_all(dir).unwrap();
+fn surface_manifest_item(id: &str, maps: &[(&str, Vec<u8>); 4]) -> Value {
+    synthetic_surface_manifest(id, maps)[0].clone()
 }
 
 #[test]
-fn provider_surface_assets_drive_a_real_bind_command() {
-    let provider = Arc::new(surface_provider("SURF-904", "Provider bind", b"bind source"));
-    let mut s = Session::default().with_render_provider(provider);
+fn provider_requires_all_four_selected_surface_maps_for_ads_and_binding() {
+    let full_maps = [
+        ("base_color", tiny_png([200, 120, 60, 255])),
+        ("normal_open_gl", tiny_png([128, 128, 255, 255])),
+        ("roughness", tiny_png([80, 80, 80, 255])),
+        ("metallic", tiny_png([0, 0, 0, 255])),
+    ];
+    let partial_maps = [
+        ("base_color", tiny_png([60, 120, 200, 255])),
+        ("normal_open_gl", tiny_png([128, 128, 255, 255])),
+        ("roughness", tiny_png([80, 80, 80, 255])),
+        ("metallic", tiny_png([0, 0, 0, 255])),
+    ];
+    let mut provider = TestProvider::default()
+        .with_catalog("surfaces", json!([surface_item("SURF-904", "Partial maps"), surface_item("SURF-905", "Other full maps")]))
+        .with_catalog("surface_manifest", json!([surface_manifest_item("SURF-904", &partial_maps), surface_manifest_item("SURF-905", &full_maps)]))
+        .with_asset("SURF-904/base_color", leak(partial_maps[0].1.clone()))
+        .with_asset("SURF-904/normal_open_gl", leak(partial_maps[1].1.clone()))
+        .with_asset("SURF-904/roughness", leak(partial_maps[2].1.clone()));
+    for (channel, bytes) in full_maps {
+        provider = provider.with_asset(format!("SURF-905/{channel}"), leak(bytes));
+    }
+    let mut s = Session::default().with_render_provider(Arc::new(provider));
+    let listed = s.execute("render.library.list", &json!({"kind":"surfaces"})).unwrap();
+    let variants = |id: &str| -> Vec<String> {
+        listed["items"].as_array().unwrap().iter().find(|item| item["id"] == id).unwrap()["projection"]["variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(variants("SURF-904").iter().all(|v| v == "uniform_opaque"), "partial maps must not advertise mapped variants");
+    assert!(variants("SURF-905").iter().any(|v| v == "gpu_planar_maps"), "all four maps must advertise mapped variants");
+
     s.execute("solid.box", &json!({"length":10,"width":20,"height":5,"body_name":"Target"})).unwrap();
-    let reply = s
-        .execute(
-            "render.library.surface.bind",
-            &json!({
-                "name":"Bound",
-                "set":{"job":{"method":"gpu_path","options":{}}},
-                "surface":{"id":"SURF-904","body_index":0,"body_name":"Target","scale":1.0}
-            }),
-        )
-        .unwrap();
-    assert_eq!(reply["name"], "Bound");
-    assert!(!s.doc.render.setups["Bound"].surfaces.is_empty());
+    let request = json!({
+        "name":"Bound",
+        "set":{"width":4,"height":4,"job":{"method":"gpu_path","options":{}}},
+        "surface":{"id":"SURF-905","body_index":0,"body_name":"Target","scale":1.0}
+    });
+    s.execute("render.library.surface.bind", &request).unwrap();
+    let doc = s.doc.clone();
+    let setup = s.doc.render.setups["Bound"].clone();
+    let history = (s.revision, s.undo.len());
+    let mut partial = request.clone();
+    partial["surface"]["id"] = json!("SURF-904");
+    let error = s.execute("render.library.surface.bind", &partial).unwrap_err().to_string();
+    assert!(error.contains("all four authored maps") || error.contains("texture/HDR pack"), "{error}");
+    assert!(Arc::ptr_eq(&doc, &s.doc), "a refused partial surface must not replace the document");
+    assert_eq!(s.doc.render.setups["Bound"], setup, "the existing binding must survive");
+    assert_eq!((s.revision, s.undo.len()), history);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn provider_all_four_surface_maps_bind_and_capture_in_real_preflight() {
+    use solidcraft_render::job::{Admission, CancelToken, CpuHost, ImageExecutor, ImageHost, ImageRequest, ImageTask, ImageWork, JobOptions};
+    // A protocol executor verifies captured inputs without probing a physical GPU.
+    struct NumericalGpu;
+    impl ImageExecutor for NumericalGpu {
+        fn descriptor(&self) -> solidcraft_render::job::Result<solidcraft_render::ExecutorDescriptor> {
+            let mut descriptor = CpuHost::cooperative().descriptor()?;
+            descriptor.id = solidcraft_render::ExecutorId::new("gpu-path").unwrap();
+            descriptor.profiles[0].features.extend([solidcraft_render::RenderFeature::Progressive, solidcraft_render::RenderFeature::Hdri]);
+            Ok(descriptor)
+        }
+        fn admit(
+            &self,
+            scene: &solidcraft_render::ProductScene,
+            request: &ImageRequest,
+            options: JobOptions,
+        ) -> solidcraft_render::job::Result<Admission> {
+            options.validate()?;
+            solidcraft_render::job::admit(scene, &ImageRequest { environment: None, textures: None, ..request.clone() })
+        }
+        fn begin(
+            &self,
+            scene: solidcraft_render::ProductScene,
+            request: ImageRequest,
+            _: JobOptions,
+            cancel: CancelToken,
+        ) -> solidcraft_render::job::Result<Box<dyn ImageWork>> {
+            Ok(Box::new(ImageTask::new(scene, ImageRequest { environment: None, textures: None, ..request }, cancel)?))
+        }
+    }
+
+    let provider = Arc::new(full_surface_provider("SURF-901", "Full surface"));
+    let mut s = Session::default().with_render_provider(provider);
+    s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+    s.register_render_job_host(ImageHost::with_executor(Arc::new(NumericalGpu)).unwrap()).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":20,"height":5,"body_name":"Target"})).unwrap();
+    let request = json!({
+        "name":"Bound",
+        "set":{"width":4,"height":4,"job":{"method":"gpu_path","options":{}}},
+        "surface":{"id":"SURF-901","body_index":0,"body_name":"Target","scale":1.0}
+    });
+    let bound = s.execute("render.library.surface.bind", &request).unwrap();
+    assert_eq!(bound["name"], "Bound");
+    let checked = s.execute("render.preflight", &json!({"setup":"Bound"})).unwrap();
+    assert_eq!(checked["resolved"]["executor"], "gpu-path");
+    assert_eq!(checked["textures"]["bodies"], 1);
+    assert!(checked["textures"]["encoded_bytes"].as_u64().unwrap() >= 4, "all four maps were captured");
 }

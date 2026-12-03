@@ -127,7 +127,6 @@ fn publish(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> 
     Ok(json!({"name":name,"setup":setup,"mapping_space":"definition_local_mm","geometry_and_physical_materials_unchanged":true}))
 }
 pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
-    super::library::require_surface_assets(s, "render.library.surface.bind")?;
     let command = "render.library.surface.bind";
     let input: Bind = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
@@ -140,6 +139,7 @@ pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
     }
     let prepared = super::library::prepare_surface(s, &input.surface)?;
     let id = prepared["id"].as_str().ok_or_else(|| bad(command, "missing prepared surface identifier"))?;
+    super::library::require_surface_assets(s, id, command)?;
     let name = prepared["texture"]["body_name"].as_str().ok_or_else(|| bad(command, "missing prepared body identity"))?;
     let identities = targets(s, command)?;
     let mut matches = identities.iter().filter(|(_, world)| world.as_str() == name);

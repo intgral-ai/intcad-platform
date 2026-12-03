@@ -13,7 +13,7 @@ use solidcraft_render::{
     texture_input::MapRole,
 };
 
-use crate::render_provider::{CatalogPayload, MAX_CATALOG_BYTES};
+use crate::render_provider::MAX_CATALOG_BYTES;
 use crate::schema::TypedContract;
 use crate::schema::render_library::{
     LibraryDescribeParams, LibraryListParams, LibraryPage, LibraryPreview, LibraryPreviewParams, LibraryResource, LibraryTargets,
@@ -66,25 +66,14 @@ fn public_catalog(kind: &str) -> std::result::Result<Arc<Vec<Value>>, String> {
     parse_catalog(kind, source.as_bytes())
 }
 
-fn provider_catalog(kind: &str, payload: CatalogPayload) -> std::result::Result<Arc<Vec<Value>>, String> {
-    let (bytes, expected) = match payload {
-        CatalogPayload::Bytes { bytes, sha256 } => (bytes, sha256),
-        CatalogPayload::VerifiedPath { path, sha256 } => {
-            if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
-                return Err(format!("provider catalog {kind} path is not a bounded explicit path"));
-            }
-            let bytes =
-                solidcraft_io::vfs::read(&path, MAX_CATALOG_BYTES as usize).map_err(|e| format!("could not read provider catalog {kind}: {e}"))?;
-            (bytes.into(), sha256)
-        }
-    };
+fn provider_catalog(kind: &str, bytes: &'static [u8], expected: &'static str) -> std::result::Result<Arc<Vec<Value>>, String> {
     if bytes.len() as u64 > MAX_CATALOG_BYTES {
         return Err(format!("provider catalog {kind} exceeds its {MAX_CATALOG_BYTES}-byte admission"));
     }
-    if HdrId::of(&bytes).to_string() != expected.to_ascii_lowercase() {
+    if HdrId::of(bytes).to_string() != expected.to_ascii_lowercase() {
         return Err(format!("provider catalog {kind} does not match its published SHA-256"));
     }
-    parse_catalog(kind, &bytes)
+    parse_catalog(kind, bytes)
 }
 
 fn catalog(s: &Session, kind: &str, command: &str) -> Result<Arc<Vec<Value>>> {
@@ -99,7 +88,7 @@ fn catalog(s: &Session, kind: &str, command: &str) -> Result<Arc<Vec<Value>>> {
         None => {
             let result = match s.render_provider() {
                 Some(provider) => match provider.catalog(canonical) {
-                    Ok(Some(payload)) => provider_catalog(canonical, payload),
+                    Ok(Some((bytes, digest))) => provider_catalog(canonical, bytes, digest),
                     Ok(None) => public_catalog(canonical),
                     Err(error) => Err(error),
                 },
@@ -128,8 +117,14 @@ pub(super) fn item(s: &Session, kind: &str, id: &str, command: &str) -> Result<V
         .ok_or_else(|| bad(command, format!("unknown {kind} resource {id}")))
 }
 
+const SURFACE_MAP_CHANNELS: [&str; 4] = ["base_color", "normal_open_gl", "roughness", "metallic"];
+
 fn has_asset(s: &Session, key: &str) -> bool {
     s.render_provider().is_some_and(|provider| provider.has_asset(key))
+}
+
+fn has_all_surface_maps(s: &Session, id: &str) -> bool {
+    SURFACE_MAP_CHANNELS.iter().all(|channel| has_asset(s, &format!("{id}/{channel}")))
 }
 
 fn projection(s: &Session, kind: &str, value: &Value) -> Value {
@@ -137,7 +132,7 @@ fn projection(s: &Session, kind: &str, value: &Value) -> Value {
         "native_scenes" => json!({"status":"native_composition","executor":"gpu-path","variants":["review_then_apply"],
             "preserves":["camera","materials","geometry","engineering_properties"],"requires_subject_and_explicit_replacement_consent":true}),
         "surfaces" => {
-            let usable = value["id"].as_str().is_some_and(|id| has_asset(s, &format!("{id}/base_color")));
+            let usable = value["id"].as_str().is_some_and(|id| has_all_surface_maps(s, id));
             json!({"status":"implemented_pending_batch_validation",
                 "variants":if usable {vec!["uniform_opaque","gpu_planar_maps","cpu_saved_planar_maps"]} else {vec!["uniform_opaque"]},
             "omitted":["height_displacement","true_anisotropic_brdf","manufacturing_geometry"],"maps_portability":"version_and_digest_pinned_builtin_setup_bindings"})
@@ -337,14 +332,18 @@ pub(super) fn preview(s: &mut Session, params: &Value) -> Result<Value> {
     )
 }
 
-/// Whether the session supplies at least one surface map, so a command that needs the
-/// authored texture pack can refuse before reading parameters.
-pub(super) fn require_surface_assets(s: &Session, command: &str) -> Result<()> {
-    let surfaces = catalog(s, "surfaces", command)?;
-    if surfaces.iter().any(|value| value["id"].as_str().is_some_and(|id| has_asset(s, &format!("{id}/base_color")))) {
+/// Whether the selected surface supplies all four authored maps, so a binding can refuse
+/// before it changes a setup. A surface missing any selected key is not partially bound.
+pub(super) fn require_surface_assets(s: &Session, id: &str, command: &str) -> Result<()> {
+    if has_all_surface_maps(s, id) {
         return Ok(());
     }
-    Err(bad(command, "this host has no texture/HDR pack; attach a render provider at session construction"))
+    Err(bad(
+        command,
+        format!(
+            "surface {id} does not supply all four authored maps; attach a render provider with base color, OpenGL normal, roughness and metallic"
+        ),
+    ))
 }
 
 /// An asset key is a catalog key: `HDR-001` or `SURF-001/base_color`. It is never a path,
@@ -385,21 +384,20 @@ fn asset_bytes(s: &Session, key: &str, maximum: u64, command: &str) -> Result<Ve
         Some(provider) => provider.asset(key).map_err(|e| bad(command, e))?,
         None => None,
     };
-    let Some(payload) = payload else {
+    let Some(bytes) = payload else {
         return Err(bad(command, format!("no texture/HDR pack resource is available for {key}; attach a render provider at session construction")));
     };
-    let bytes = payload.bytes;
-    // Admission is checked before the engine reserves a copy; a same-size tamper still
-    // fails the catalog's SHA-256 below.
+    // Admission is checked on the borrowed bytes before the engine reserves a copy; a
+    // same-size tamper still fails the catalog's SHA-256 below.
     if bytes.len() as u64 > limit {
         return Err(bad(command, "render-library asset exceeds admission"));
     }
-    if HdrId::of(&bytes).to_string() != expected {
+    if HdrId::of(bytes).to_string() != expected {
         return Err(bad(command, "render-library asset does not match its catalog SHA-256"));
     }
     let mut owned = Vec::new();
     owned.try_reserve_exact(bytes.len()).map_err(|_| bad(command, "could not reserve render-library resource bytes"))?;
-    owned.extend_from_slice(&bytes);
+    owned.extend_from_slice(bytes);
     if owned.capacity() as u64 > maximum {
         return Err(bad(command, "render-library resource capacity exceeds admission"));
     }
