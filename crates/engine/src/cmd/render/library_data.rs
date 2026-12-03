@@ -21,4 +21,9 @@ pub(super) fn catalog(kind: &str) -> Option<&'static str> {
 }
 
 /// The local Platform candidate does not include the optional binary texture/HDR pack.
-pub(super) fn asset(_key: &str) -> Option<(&'static [u8], &'static str)> { None }
+/// Commands no longer consult a compiled asset table: a host selects resources by attaching a
+/// `RenderProvider` to its session.
+#[allow(dead_code)]
+pub(super) fn asset(_key: &str) -> Option<(&'static [u8], &'static str)> {
+    None
+}

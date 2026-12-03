@@ -112,8 +112,8 @@ impl Default for LibraryTargetsParams {
 }
 
 /// Read a library surface's original base-colour map, as PNG bytes checked against their
-/// recorded hash. This is the source picture, not a render of the material. It needs a build
-/// with the bundled render library.
+/// recorded hash. This is the source picture, not a render of the material. It needs a
+/// session with a render provider that supplies the surface maps.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPreviewParams {
