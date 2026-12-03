@@ -1,10 +1,32 @@
-# Platform candidate rules
+# IntCAD Platform contributor guide
 
-This repository is a local, product-free Platform candidate exported from the frozen
-Intcad source commit `70e6855475aa55906128f8b7fd022259fbf062a4`. It is not a release,
-has no remote, and grants no public rights.
+This public Rust workspace owns the generic CAD engine, document model,
+persistence, and geometry libraries. A qualification result is not a product
+release or a grant of rights to redistribute assets.
 
-## Scope
+## Shared: Find the applicable guidance
+
+- Check the remote, branch, full commit, and working-tree status before editing.
+  Follow the instructions in the checkout you change.
+- Before changing documented behavior, open the
+  [documentation source index](https://github.com/intgral-ai/intcad-doc/blob/main/docs/index.md)
+  with authorized access, or open `docs/index.md` from the root of your Docs
+  checkout. Follow its relative links to the current topic. Read the
+  [repository workflow](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/)
+  at `docs/system/repository-workflow.md` in that checkout. Read any relevant
+  proposal or documentation PR. For documentation routing, use the
+  [Wiki design](https://intcad-doc-wiki-staging.up.railway.app/proposals/documentation-wiki-v1-design/)
+  at `docs/proposals/documentation-wiki-v1-design.md`, including its
+  supersession notice. A proposal is not implementation evidence.
+- In the private handoff, record the Docs source commit and the head SHA of
+  any Docs PR you reviewed. If you cite the [hosted Wiki](https://intcad-doc-wiki-staging.up.railway.app/),
+  separately record the revision you read from `/revision.txt` after sign-in.
+  Neither identifies the public Platform commit you tested. If a required
+  source, PR, topic, or hosted revision is unavailable, report the gap and
+  ask the maintainer. Keep private revisions, content, and access details out
+  of public commits and PRs.
+
+## Platform scope
 
 - Keep the generic CAD engine, document, IO and geometry crates only. Private
   DFM rules/facts, part tickets/goals, Agent/MCP setup, accounts, entitlement, product
@@ -38,3 +60,32 @@ has no remote, and grants no public rights.
 `CANDIDATE-PROVENANCE.md` records the exact source, the positive path map, the excluded
 private classes and the unresolved rights. Do not add a source file whose rights or
 provenance are unclear.
+
+## Build, test, and run
+
+From the workspace root, use the Rust version in `rust-toolchain.toml` and
+the committed `Cargo.lock`. Local Cargo defaults to offline mode; use a
+prepared dependency cache. For the save/reopen qualification, this command
+builds the engine library test target and runs the named regression:
+
+```sh
+cargo test --locked -p solidcraft-engine --lib -- --exact cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups
+```
+
+Check that the named test ran and passed. To qualify a Platform candidate,
+manually dispatch the [qualification workflow](.github/workflows/qualification.yml)
+on a supported ref pointing to that candidate. Before reporting qualification,
+verify that the run succeeded and its head SHA matches the full candidate SHA.
+Desktop build, launch, and packaging do not apply here. For a
+root-instructions-only change, check the diff and referenced paths; no Rust
+build or workflow dispatch is needed. Use a separate Cargo target directory
+for concurrent builds.
+
+## Shared: Review and handoff
+
+Open a scoped PR from a short-lived branch to `main` for maintainer review.
+Report the public base and head SHAs, working-tree status, changed paths,
+commands, environment, results, and checks not run. For an instructions
+change, record the root blob with `git rev-parse HEAD:AGENTS.md`. After
+approved integration, verify the resulting commit and root on the target
+branch before reporting the change as landed.
