@@ -1,0 +1,14 @@
+#!/usr/bin/python3
+import json
+import os
+import sys
+
+argv = sys.argv[1:]
+if "--crate-name" in argv and argv[argv.index("--crate-name") + 1] == "solidcraft_geom":
+    with open(os.environ["PREWARM_REQUEST"], "x", encoding="utf-8") as record:
+        json.dump({"argv": argv, "cwd": os.getcwd(),
+                   "cargo_net_offline": os.environ.get("CARGO_NET_OFFLINE"),
+                   "primary_package": "CARGO_PRIMARY_PACKAGE" in os.environ}, record, sort_keys=True)
+    daemon = os.environ["SCCACHE_BINARY"]
+    os.execv(daemon, [daemon, *argv])
+os.execv(argv[0], argv)

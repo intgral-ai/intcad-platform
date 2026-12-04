@@ -1,0 +1,18 @@
+[package]
+name = "int1501-cache-prototype"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+solidcraft-geom = { git = "https://github.com/intgral-ai/intcad-platform", rev = "bf8988db47105666e33d29a5fad32d4d95d857db" }
+
+# Public crates only: reproduce the target-side feature union for geom.
+memchr = { version = "=2.8.3", features = ["default"] }
+serde = { version = "=1.0.229", default-features = false, features = ["alloc"] }
+serde_core = { version = "=1.0.229", default-features = false, features = ["alloc"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["alloc", "raw_value", "unbounded_depth"] }
+
+# Host feature union must stay separate under resolver 3.
+[build-dependencies]
+syn = { version = "=3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
