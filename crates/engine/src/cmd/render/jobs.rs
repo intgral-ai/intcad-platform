@@ -552,7 +552,7 @@ fn prepare_progressive(
     options.validate().map_err(job_error)?;
     if let Some(super::environment::Input::BuiltinHdr { id, .. }) = &input.environment
         && options.lighting.as_ref().is_some_and(|lighting| lighting.sun.is_some())
-        && super::library::owns_sun(id, command)?
+        && super::library::owns_sun(s, id, command)?
     {
         return Err(bad(command, "built-in HDR and analytic lighting cannot both own the sun"));
     }
@@ -571,7 +571,7 @@ fn prepare_progressive(
             .map_err(|e| bad(command, e.to_string()))?,
         ))
     } else {
-        input.environment.as_ref().map(|source| source.capture(&s.doc.render.resources, command)).transpose()?
+        input.environment.as_ref().map(|source| source.capture(s, &s.doc.render.resources, command)).transpose()?
     };
     let mut features = scene.required_features();
     if environment.is_some() {
@@ -624,7 +624,7 @@ fn prepare_progressive(
         height: settings.height,
         background: settings.background,
         transparent_background: input.transparent_background,
-        textures: super::textures::capture(&scene, &input.raytrace.textures, command)?,
+        textures: super::textures::capture(s, &scene, &input.raytrace.textures, command)?,
     };
     let mut admission = host.admit(&scene, &request, options).map_err(job_error)?;
     admission.estimated_total_bytes = admission

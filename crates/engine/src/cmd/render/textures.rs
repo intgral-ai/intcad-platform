@@ -1,5 +1,5 @@
 //! Bounded immutable file capture; decoding is deferred to the admitted worker.
-use crate::{Result, params::bad};
+use crate::{Result, Session, params::bad};
 use serde::Deserialize;
 use solidcraft_render::{
     ProductScene,
@@ -33,6 +33,7 @@ fn normal_strength() -> f64 {
     1.0
 }
 fn load(
+    s: &Session,
     path: &str,
     role: MapRole,
     remaining: &mut u64,
@@ -55,7 +56,7 @@ fn load(
     }
     let maximum = (*remaining).min(solidcraft_render::texture_input::MAX_TEXTURE_BYTES as u64);
     let bytes = if let Some(key) = path.strip_prefix("builtin://") {
-        super::library::texture_bytes(key, role, maximum, command)?
+        super::library::texture_bytes(s, key, role, maximum, command)?
     } else {
         solidcraft_io::vfs::read(path, maximum as usize).map_err(|e| bad(command, format!("could not capture texture: {e}")))?
     };
@@ -96,7 +97,7 @@ pub(super) fn validate_targets(scene: &ProductScene, overrides: &[Override], com
     }
     Ok(())
 }
-pub(super) fn capture(scene: &ProductScene, overrides: &[Override], command: &str) -> Result<Option<Arc<RuntimeTextures>>> {
+pub(super) fn capture(s: &Session, scene: &ProductScene, overrides: &[Override], command: &str) -> Result<Option<Arc<RuntimeTextures>>> {
     if overrides.is_empty() {
         return Ok(None);
     }
@@ -119,10 +120,12 @@ pub(super) fn capture(scene: &ProductScene, overrides: &[Override], command: &st
         if body.transmission.is_some() || body.opacity != 1.0 || body.faces.iter().any(|f| f.transmission.is_some() || f.opacity != 1.0) {
             return Err(bad(command, "runtime maps support opaque bodies only"));
         }
-        let base_color = input.base_color_srgb.as_ref().map(|p| load(p, MapRole::BaseColor, &mut remaining, command, &mut captured)).transpose()?;
-        let normal = input.normal_opengl.as_ref().map(|p| load(p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured)).transpose()?;
-        let roughness = input.roughness_linear.as_ref().map(|p| load(p, MapRole::Roughness, &mut remaining, command, &mut captured)).transpose()?;
-        let metallic = input.metallic_linear.as_ref().map(|p| load(p, MapRole::Metallic, &mut remaining, command, &mut captured)).transpose()?;
+        let base_color =
+            input.base_color_srgb.as_ref().map(|p| load(s, p, MapRole::BaseColor, &mut remaining, command, &mut captured)).transpose()?;
+        let normal = input.normal_opengl.as_ref().map(|p| load(s, p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured)).transpose()?;
+        let roughness =
+            input.roughness_linear.as_ref().map(|p| load(s, p, MapRole::Roughness, &mut remaining, command, &mut captured)).transpose()?;
+        let metallic = input.metallic_linear.as_ref().map(|p| load(s, p, MapRole::Metallic, &mut remaining, command, &mut captured)).transpose()?;
         bindings.push(TextureBinding {
             body_index: input.body_index,
             body_name: input.body_name.clone(),
@@ -163,11 +166,12 @@ mod tests {
         let value =
             json!({"body_index":0,"body_name":"Glass","frame":{"origin":[0,0,0],"u":[1,0,0],"v":[0,1,0]},"base_color_srgb":"nonexistent-image.png"});
         let input: Override = serde_json::from_value(value.clone()).unwrap();
-        assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("opaque bodies"));
+        let s = Session::default();
+        assert!(capture(&s, &scene, &[input], "render.start").unwrap_err().to_string().contains("opaque bodies"));
         let mut stale = value.clone();
         stale["body_name"] = json!("Stale");
         let input: Override = serde_json::from_value(stale).unwrap();
-        assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
+        assert!(capture(&s, &scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
         let mut unknown = value;
         unknown["metallic_map"] = json!("foo");
         assert!(serde_json::from_value::<Override>(unknown).is_err());

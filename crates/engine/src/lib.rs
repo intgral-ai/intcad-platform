@@ -28,6 +28,7 @@ pub mod recovery;
 mod recovery_host;
 pub mod render_jobs;
 pub mod render_lights;
+pub mod render_provider;
 pub mod sample;
 pub mod schema;
 #[cfg(not(target_arch = "wasm32"))]
@@ -636,6 +637,11 @@ pub struct Session {
     /// Host-owned viewport metadata, never saved or included in history.
     render_viewport: Option<Arc<render::ExecutorDescriptor>>,
     render_jobs: render_jobs::Jobs,
+    /// The host's authored render-library source; none by default. It is set only by
+    /// [`Session::with_render_provider`] and belongs to the session, not the design.
+    render_provider: Option<Arc<dyn render_provider::RenderProvider>>,
+    /// Parsed catalogs for this session. A host provider's data is never cached globally.
+    render_catalogs: Arc<render_provider::CatalogCache>,
     /// The visibility the design file holds (what `is_dirty` compares with).
     saved_visibility: Visibility,
     /// States to go back to (`edit.checkpoint`, `edit.restore_checkpoint`): how batches of
@@ -889,6 +895,8 @@ impl Session {
             camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
+            render_provider: None,
+            render_catalogs: render_provider::empty_catalogs(),
             #[cfg(test)]
             evaluations: 0,
             motion_traces: Default::default(),
@@ -916,6 +924,9 @@ impl Session {
         let easyprint_upload = self.easyprint_upload.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
+        // The receiver's host source is the one that stays; a fresh session is adopted only
+        // when the receiver has none. No serialized design can select a provider.
+        let render_provider = self.render_provider.clone().or_else(|| fresh.render_provider.clone());
         let checkpoints = std::mem::take(&mut self.checkpoints);
         let next_checkpoint = self.next_checkpoint;
         // The design on screen stays journaled for crash reports at once, not from the app's
@@ -935,6 +946,9 @@ impl Session {
         self.easyprint_upload = easyprint_upload;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
+        self.render_provider = render_provider;
+        // The design changed, so no catalog parsed for the previous design is kept.
+        self.render_catalogs = render_provider::empty_catalogs();
         self.checkpoints = checkpoints;
         self.next_checkpoint = next_checkpoint;
         self.replacements = replacements;
@@ -963,6 +977,24 @@ impl Session {
     /// The check installed with [`Session::set_command_check`], to hand on to another session.
     pub fn command_check(&self) -> Option<CommandCheck> {
         self.command_check.clone()
+    }
+
+    /// Attach `provider` as this session's authored render-library source.
+    ///
+    /// This is the opt-in constructor for host resources: [`Session::default`] and every
+    /// session built by [`Session::new`] have none, so the render library shows the public
+    /// catalogs and supplies no binary assets. The provider is immutable once attached;
+    /// [`Session::scratch`] copies keep it and [`Session::replace_design`] retains the
+    /// receiver's source. A compiled feature is never consulted here.
+    pub fn with_render_provider(mut self, provider: Arc<dyn render_provider::RenderProvider>) -> Self {
+        self.render_provider = Some(provider);
+        self.render_catalogs = render_provider::empty_catalogs();
+        self
+    }
+
+    /// The authored render-library source attached at construction, if any.
+    pub fn render_provider(&self) -> Option<&Arc<dyn render_provider::RenderProvider>> {
+        self.render_provider.as_ref()
     }
 
     /// Ask the host's check, if any, whether `spec` may run with `params`. A check that panics
@@ -2017,6 +2049,10 @@ impl Session {
             camera: self.camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
+            // The copy keeps the host's source, but parses its own catalogs: no cache entry
+            // from one session is reused by another.
+            render_provider: self.render_provider.clone(),
+            render_catalogs: render_provider::empty_catalogs(),
             saved_visibility: self.saved_visibility.clone(),
             #[cfg(test)]
             evaluations: 0,

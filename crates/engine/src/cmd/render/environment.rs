@@ -103,10 +103,10 @@ pub(super) enum Input {
     },
 }
 impl Input {
-    pub(super) fn capture(&self, resources: &HdrResources, command: &str) -> Result<EnvironmentResource> {
+    pub(super) fn capture(&self, s: &crate::Session, resources: &HdrResources, command: &str) -> Result<EnvironmentResource> {
         let source = match self {
             Self::BuiltinHdr { id, rotation_rad, intensity } => {
-                let resource = super::library::hdr_resource(id, command)?;
+                let resource = super::library::hdr_resource(s, id, command)?;
                 EnvironmentSource::from_hdr(resource.source(), super::library::hdr_rotation(*rotation_rad, command)?, *intensity, false)
             }
             Self::Hdr { path, expected_sha256, rotation_rad, intensity, assume_linear_srgb } => {

@@ -28,8 +28,8 @@ fn transform(frame: PlanarFrame, m: &solidcraft_doc::Mat, command: &str) -> Resu
     Ok(result)
 }
 
-fn source(id: &str, command: &str) -> Result<BuiltinSurfaceSource> {
-    let item = super::library::item("surface_manifest", id, command)?;
+fn source(s: &Session, id: &str, command: &str) -> Result<BuiltinSurfaceSource> {
+    let item = super::library::item(s, "surface_manifest", id, command)?;
     let digest =
         |role: &str| -> Result<HdrId> { serde_json::from_value(item["maps"][role]["sha256"].clone()).map_err(|e| bad(command, e.to_string())) };
     let result = BuiltinSurfaceSource {
@@ -85,7 +85,7 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &SurfaceBindi
     let mut result = Vec::new();
     result.try_reserve_exact(bindings.len()).map_err(|_| bad(command, "could not reserve saved surface lowering"))?;
     for binding in bindings.iter() {
-        if binding.source != source(&binding.source.id, command)? {
+        if binding.source != source(s, &binding.source.id, command)? {
             return Err(bad(command, "saved surface version or SHA-256 differs from installed source; explicit rebinding required"));
         }
         let name =
@@ -127,7 +127,6 @@ fn publish(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> 
     Ok(json!({"name":name,"setup":setup,"mapping_space":"definition_local_mm","geometry_and_physical_materials_unchanged":true}))
 }
 pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
-    super::library::require_bundled("render.library.surface.bind")?;
     let command = "render.library.surface.bind";
     let input: Bind = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
@@ -140,6 +139,7 @@ pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
     }
     let prepared = super::library::prepare_surface(s, &input.surface)?;
     let id = prepared["id"].as_str().ok_or_else(|| bad(command, "missing prepared surface identifier"))?;
+    super::library::require_surface_assets(s, id, command)?;
     let name = prepared["texture"]["body_name"].as_str().ok_or_else(|| bad(command, "missing prepared body identity"))?;
     let identities = targets(s, command)?;
     let mut matches = identities.iter().filter(|(_, world)| world.as_str() == name);
@@ -154,7 +154,7 @@ pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
     setup
         .surfaces
         .set(
-            SavedSurface { target, source: source(id, command)?, local_frame: transform(frame, &inverse, command)?, normal_strength: 1.0 },
+            SavedSurface { target, source: source(s, id, command)?, local_frame: transform(frame, &inverse, command)?, normal_strength: 1.0 },
             input.replace,
         )
         .map_err(|e| bad(command, e.to_string()))?;

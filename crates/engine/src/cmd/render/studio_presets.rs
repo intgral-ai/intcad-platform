@@ -93,7 +93,7 @@ fn candidate(s: &Session, input: &Input, command: &str) -> Result<Candidate> {
         return Err(bad(command, "subject extent is outside the bounded millimeter studio range"));
     }
     let hdr = source["hdr"].as_str().ok_or_else(|| bad(command, "native composition has no HDR identity"))?;
-    let resource = super::library::hdr_resource(hdr, command)?;
+    let resource = super::library::hdr_resource(s, hdr, command)?;
     let resource_id = resource.id();
     let mut lighting = StudioLighting { environment: [0.0; 3], sun: None, area_lights: AreaLights::default() };
     let mut panels = Vec::new();
@@ -105,7 +105,7 @@ fn candidate(s: &Session, input: &Input, command: &str) -> Result<Candidate> {
             center_mm: [center.x, center.y, center.z],
             subject_extent_mm: extent,
         };
-        let (mut prepared, details) = super::library::rig_lighting(&input, command)?;
+        let (mut prepared, details) = super::library::rig_lighting(s, &input, command)?;
         let areas: Vec<_> = prepared
             .area_lights
             .iter()
@@ -119,7 +119,7 @@ fn candidate(s: &Session, input: &Input, command: &str) -> Result<Candidate> {
         if prepared.sun.is_some() {
             return Err(bad(command, "this studio projection cannot introduce a solar emitter"));
         }
-        panels.extend(super::library::rig_stage(&input, command)?.iter().cloned());
+        panels.extend(super::library::rig_stage(s, &input, command)?.iter().cloned());
         lighting = prepared;
         projection = details;
     }
@@ -199,9 +199,9 @@ pub(super) fn quality(s: &mut Session, params: &Value) -> Result<Value> {
             "explicit fixed_samples_png projection and omission acknowledgement are required; full Q-* requirements remain unbound",
         ));
     }
-    let source = super::library::item("quality", &input.id, command)?;
+    let source = super::library::item(s, "quality", &input.id, command)?;
     let number = |path: &[&str]| -> Result<u32> {
-        let mut field = source;
+        let mut field = &source;
         for key in path {
             field = field.get(*key).ok_or_else(|| bad(command, "quality field missing"))?;
         }

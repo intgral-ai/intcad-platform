@@ -1,9 +1,6 @@
 //! Built-in authored resources and explicit runtime projections. The source catalogs
 //! retain their original authoring status; unsupported concepts never become fake presets.
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,6 +13,7 @@ use solidcraft_render::{
     texture_input::MapRole,
 };
 
+use crate::render_provider::MAX_CATALOG_BYTES;
 use crate::schema::TypedContract;
 use crate::schema::render_library::{
     LibraryDescribeParams, LibraryListParams, LibraryPage, LibraryPreview, LibraryPreviewParams, LibraryResource, LibraryTargets,
@@ -32,50 +30,75 @@ fn reply(command: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(command, e.to_string()))
 }
 
-const KINDS: &[&str] = &[
-    "materials",
-    "lighting",
-    "environments",
-    "surfaces",
-    "surface_manifest",
-    "selene_appearances",
-    "selene_shots",
-    "hdr",
-    "rigs",
-    "scenes",
-    "quality",
-    "capabilities",
-];
-static CATALOGS: OnceLock<std::result::Result<BTreeMap<&'static str, Value>, String>> = OnceLock::new();
-
-fn catalog(kind: &str, command: &str) -> Result<&'static [Value]> {
-    if kind == "native_scenes" {
-        static NATIVE: OnceLock<Value> = OnceLock::new();
-        return NATIVE
-            .get_or_init(super::studio_presets::entries)
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(|| bad(command, "native studio entries missing"));
+fn canonical_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "materials" => Some("materials"),
+        "lighting" => Some("lighting"),
+        "environments" => Some("environments"),
+        "surfaces" => Some("surfaces"),
+        "surface_manifest" => Some("surface_manifest"),
+        "selene_appearances" => Some("selene_appearances"),
+        "selene_shots" => Some("selene_shots"),
+        "hdr" => Some("hdr"),
+        "rigs" => Some("rigs"),
+        "scenes" => Some("scenes"),
+        "quality" => Some("quality"),
+        "capabilities" => Some("capabilities"),
+        _ => None,
     }
-    let cached = CATALOGS.get_or_init(|| {
-        let mut catalogs = BTreeMap::new();
-        for &kind in KINDS {
-            let source = super::library_data::catalog(kind).ok_or_else(|| format!("missing built-in catalog {kind}"))?;
-            let value: Value = serde_json::from_str(source).map_err(|e| format!("invalid built-in catalog {kind}: {e}"))?;
-            if !value.get("items").is_some_and(Value::is_array) {
-                return Err(format!("built-in catalog {kind} has no items"));
-            }
-            catalogs.insert(kind, value);
+}
+static NATIVE_SCENES: OnceLock<Arc<Vec<Value>>> = OnceLock::new();
+
+fn parse_catalog(kind: &str, bytes: &[u8]) -> std::result::Result<Arc<Vec<Value>>, String> {
+    if bytes.len() as u64 > MAX_CATALOG_BYTES {
+        return Err(format!("catalog {kind} exceeds its {MAX_CATALOG_BYTES}-byte admission"));
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid catalog {kind}: {e}"))?;
+    let items = value.get("items").and_then(Value::as_array).ok_or_else(|| format!("catalog {kind} has no items"))?;
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(items.len()).map_err(|_| format!("could not reserve catalog {kind}"))?;
+    owned.extend(items.iter().cloned());
+    Ok(Arc::new(owned))
+}
+
+fn public_catalog(kind: &str) -> std::result::Result<Arc<Vec<Value>>, String> {
+    let source = super::library_data::catalog(kind).ok_or_else(|| format!("missing built-in catalog {kind}"))?;
+    parse_catalog(kind, source.as_bytes())
+}
+
+fn provider_catalog(kind: &str, bytes: &'static [u8], expected: &'static str) -> std::result::Result<Arc<Vec<Value>>, String> {
+    if bytes.len() as u64 > MAX_CATALOG_BYTES {
+        return Err(format!("provider catalog {kind} exceeds its {MAX_CATALOG_BYTES}-byte admission"));
+    }
+    if HdrId::of(bytes).to_string() != expected.to_ascii_lowercase() {
+        return Err(format!("provider catalog {kind} does not match its published SHA-256"));
+    }
+    parse_catalog(kind, bytes)
+}
+
+fn catalog(s: &Session, kind: &str, command: &str) -> Result<Arc<Vec<Value>>> {
+    if kind == "native_scenes" {
+        let entries = NATIVE_SCENES.get_or_init(|| Arc::new(super::studio_presets::entries().as_array().cloned().unwrap_or_default()));
+        return Ok(entries.clone());
+    }
+    let canonical = canonical_kind(kind).ok_or_else(|| bad(command, "unknown built-in catalog kind"))?;
+    let cached = s.render_catalogs.lock().map_err(|_| bad(command, "the render catalog cache is poisoned"))?.get(canonical).cloned();
+    let resolved = match cached {
+        Some(result) => result,
+        None => {
+            let result = match s.render_provider() {
+                Some(provider) => match provider.catalog(canonical) {
+                    Ok(Some((bytes, digest))) => provider_catalog(canonical, bytes, digest),
+                    Ok(None) => public_catalog(canonical),
+                    Err(error) => Err(error),
+                },
+                None => public_catalog(canonical),
+            };
+            s.render_catalogs.lock().map_err(|_| bad(command, "the render catalog cache is poisoned"))?.insert(canonical, result.clone());
+            result
         }
-        Ok(catalogs)
-    });
-    let catalogs = cached.as_ref().map_err(|e| bad(command, e.clone()))?;
-    catalogs
-        .get(kind)
-        .and_then(|v| v.get("items"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .ok_or_else(|| bad(command, "unknown built-in catalog kind"))
+    };
+    resolved.map_err(|error| bad(command, error))
 }
 
 fn bounded_id(id: &str, command: &str) -> Result<()> {
@@ -85,25 +108,46 @@ fn bounded_id(id: &str, command: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn item(kind: &str, id: &str, command: &str) -> Result<&'static Value> {
+pub(super) fn item(s: &Session, kind: &str, id: &str, command: &str) -> Result<Value> {
     bounded_id(id, command)?;
-    catalog(kind, command)?
+    catalog(s, kind, command)?
         .iter()
         .find(|v| v.get("id").and_then(Value::as_str) == Some(id))
+        .cloned()
         .ok_or_else(|| bad(command, format!("unknown {kind} resource {id}")))
 }
 
-fn projection(kind: &str, value: &Value) -> Value {
+const SURFACE_MAP_CHANNELS: [&str; 4] = ["base_color", "normal_open_gl", "roughness", "metallic"];
+
+fn has_asset(s: &Session, key: &str) -> bool {
+    s.render_provider().is_some_and(|provider| provider.has_asset(key))
+}
+
+fn has_all_surface_maps(s: &Session, id: &str) -> bool {
+    SURFACE_MAP_CHANNELS.iter().all(|channel| has_asset(s, &format!("{id}/{channel}")))
+}
+
+fn projection(s: &Session, kind: &str, value: &Value) -> Value {
     match kind {
         "native_scenes" => json!({"status":"native_composition","executor":"gpu-path","variants":["review_then_apply"],
             "preserves":["camera","materials","geometry","engineering_properties"],"requires_subject_and_explicit_replacement_consent":true}),
         "surfaces" => {
-            json!({"status":"implemented_pending_batch_validation","variants":["uniform_opaque"],
+            let usable = value["id"].as_str().is_some_and(|id| has_all_surface_maps(s, id));
+            json!({"status":"implemented_pending_batch_validation",
+                "variants":if usable {vec!["uniform_opaque","gpu_planar_maps"]} else {vec!["uniform_opaque"]},
             "omitted":["height_displacement","true_anisotropic_brdf","manufacturing_geometry"],"maps_portability":"version_and_digest_pinned_builtin_setup_bindings"})
         }
         "selene_appearances" => json!({"status":"implemented_pending_batch_validation","variants":["uniform_opaque"],
             "omitted":value["baseline_projection"]["omitted_target_features"]}),
-        "hdr" => json!({"status":"blocked","reason":"optional binary texture/HDR pack is not included in this local candidate","variants":[]}),
+        "hdr" => {
+            let usable = value["id"].as_str().is_some_and(|id| has_asset(s, id));
+            if usable {
+                json!({"status":"implemented_pending_batch_validation","variants":["embedded_hdr"],
+                    "author_to_native_rotation_offset_rad":std::f64::consts::PI,"geometry_included":false})
+            } else {
+                json!({"status":"blocked","reason":"no render provider supplies this texture/HDR pack resource","variants":[]})
+            }
+        }
         "rigs" => {
             let state = value["state"].as_str().unwrap_or("unknown");
             let cards = value["modifiers"].as_array().map_or(0, Vec::len);
@@ -133,7 +177,7 @@ impl Default for Query {
     }
 }
 
-pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
+pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.list";
     let input: Query = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if input.query.len() > 256 || input.query.chars().any(char::is_control) || input.limit == 0 || input.limit > 128 || input.offset > 4096 {
@@ -144,7 +188,7 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
     }
     let query = input.query.to_lowercase();
     let matches = |v: &&Value| {
-        let state = projection(&input.kind, v);
+        let state = projection(s, &input.kind, v);
         let available = state["status"].as_str().unwrap_or("specification_only");
         let admitted = match input.availability.as_str() {
             "usable" => matches!(available, "implemented_pending_batch_validation" | "native_composition"),
@@ -167,7 +211,7 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
             .flatten()
             .any(|field| field.to_string().to_lowercase().contains(&query))
     };
-    let values = catalog(&input.kind, command)?;
+    let values = catalog(s, &input.kind, command)?;
     let count = values.iter().filter(matches).count();
     let items = values
         .iter()
@@ -182,7 +226,7 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
                 domains: listed.domains,
                 family: listed.family,
                 source_status: listed.status.or(listed.state),
-                projection: projection(&input.kind, v),
+                projection: projection(s, &input.kind, v),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -252,11 +296,11 @@ pub(super) fn targets(s: &mut Session, params: &Value) -> Result<Value> {
     )
 }
 
-pub(super) fn describe(_s: &mut Session, params: &Value) -> Result<Value> {
+pub(super) fn describe(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.describe";
     let input: LibraryDescribeParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let value = item(&input.kind, &input.id, command)?;
-    let projection = projection(&input.kind, value);
+    let value = item(s, &input.kind, &input.id, command)?;
+    let projection = projection(s, &input.kind, &value);
     reply(
         command,
         LibraryResource {
@@ -269,11 +313,11 @@ pub(super) fn describe(_s: &mut Session, params: &Value) -> Result<Value> {
     )
 }
 
-pub(super) fn preview(_s: &mut Session, params: &Value) -> Result<Value> {
+pub(super) fn preview(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.preview";
     let input: LibraryPreviewParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    item("surfaces", &input.id, command)?;
-    let bytes = asset_bytes(&format!("{}/base_color", input.id), 2 * 1024 * 1024, command)?;
+    item(s, "surfaces", &input.id, command)?;
+    let bytes = asset_bytes(s, &format!("{}/base_color", input.id), 2 * 1024 * 1024, command)?;
     reply(
         command,
         LibraryPreview {
@@ -288,29 +332,81 @@ pub(super) fn preview(_s: &mut Session, params: &Value) -> Result<Value> {
     )
 }
 
-/// The key is matched against generated constants, never joined to a filesystem path.
-pub(super) fn require_bundled(command: &str) -> Result<()> {
-    Err(bad(command, "this build does not include the optional binary texture/HDR pack"))
+/// Whether the selected surface supplies all four authored maps, so a binding can refuse
+/// before it changes a setup. A surface missing any selected key is not partially bound.
+pub(super) fn require_surface_assets(s: &Session, id: &str, command: &str) -> Result<()> {
+    if has_all_surface_maps(s, id) {
+        return Ok(());
+    }
+    Err(bad(
+        command,
+        format!(
+            "surface {id} does not supply all four authored maps; attach a render provider with base color, OpenGL normal, roughness and metallic"
+        ),
+    ))
 }
 
-fn asset_bytes(key: &str, maximum: u64, command: &str) -> Result<Vec<u8>> {
-    require_bundled(command)?;
-    let (bytes, expected) = super::library_data::asset(key).ok_or_else(|| bad(command, "unknown built-in asset"))?;
-    if bytes.len() as u64 > maximum || HdrId::of(bytes).to_string() != expected {
-        return Err(bad(command, "built-in asset exceeds admission or does not match its published SHA-256"));
+/// An asset key is a catalog key: `HDR-001` or `SURF-001/base_color`. It is never a path,
+/// and the engine never joins it to one.
+fn asset_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 512
+        && key.matches('/').count() <= 1
+        && !key.starts_with('/')
+        && !key.ends_with('/')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
+}
+
+/// The SHA-256 and published size the active catalog gives the asset `key`.
+fn expected_asset(s: &Session, key: &str, command: &str) -> Result<(String, Option<u64>)> {
+    if let Some((id, channel)) = key.split_once('/') {
+        let manifest = item(s, "surface_manifest", id, command)?;
+        let map = manifest
+            .get("maps")
+            .and_then(|maps| maps.get(channel))
+            .ok_or_else(|| bad(command, "surface map channel is missing from its manifest"))?;
+        let sha = map.get("sha256").and_then(Value::as_str).ok_or_else(|| bad(command, "surface map has no published SHA-256"))?;
+        Ok((sha.to_ascii_lowercase(), map.get("size_bytes").and_then(Value::as_u64)))
+    } else {
+        let value = item(s, "hdr", key, command)?;
+        let sha = value.get("sha256").and_then(Value::as_str).ok_or_else(|| bad(command, "HDR has no published SHA-256"))?;
+        Ok((sha.to_ascii_lowercase(), value.get("bytes").and_then(Value::as_u64)))
+    }
+}
+
+fn asset_bytes(s: &Session, key: &str, maximum: u64, command: &str) -> Result<Vec<u8>> {
+    if !asset_key(key) {
+        return Err(bad(command, "render-library asset key must be a catalog key, not a path"));
+    }
+    let (expected, published) = expected_asset(s, key, command)?;
+    let limit = published.map_or(maximum, |size| size.min(maximum));
+    let payload = match s.render_provider() {
+        Some(provider) => provider.asset(key).map_err(|e| bad(command, e))?,
+        None => None,
+    };
+    let Some(bytes) = payload else {
+        return Err(bad(command, format!("no texture/HDR pack resource is available for {key}; attach a render provider at session construction")));
+    };
+    // Admission is checked on the borrowed bytes before the engine reserves a copy; a
+    // same-size tamper still fails the catalog's SHA-256 below.
+    if bytes.len() as u64 > limit {
+        return Err(bad(command, "render-library asset exceeds admission"));
+    }
+    if HdrId::of(bytes).to_string() != expected {
+        return Err(bad(command, "render-library asset does not match its catalog SHA-256"));
     }
     let mut owned = Vec::new();
-    owned.try_reserve_exact(bytes.len()).map_err(|_| bad(command, "could not reserve built-in resource bytes"))?;
+    owned.try_reserve_exact(bytes.len()).map_err(|_| bad(command, "could not reserve render-library resource bytes"))?;
     owned.extend_from_slice(bytes);
     if owned.capacity() as u64 > maximum {
-        return Err(bad(command, "built-in resource capacity exceeds admission"));
+        return Err(bad(command, "render-library resource capacity exceeds admission"));
     }
     Ok(owned)
 }
 
-pub(super) fn texture_bytes(key: &str, role: MapRole, maximum: u64, command: &str) -> Result<Vec<u8>> {
+pub(super) fn texture_bytes(s: &Session, key: &str, role: MapRole, maximum: u64, command: &str) -> Result<Vec<u8>> {
     let (id, channel) = key.split_once('/').ok_or_else(|| bad(command, "built-in texture requires SURF-id/channel"))?;
-    item("surfaces", id, command)?;
+    item(s, "surfaces", id, command)?;
     let expected = match role {
         MapRole::BaseColor => "base_color",
         MapRole::NormalOpenGl => "normal_open_gl",
@@ -321,16 +417,16 @@ pub(super) fn texture_bytes(key: &str, role: MapRole, maximum: u64, command: &st
     if channel != expected {
         return Err(bad(command, "built-in texture channel does not match its explicit map role"));
     }
-    asset_bytes(key, maximum, command)
+    asset_bytes(s, key, maximum, command)
 }
 
-pub(super) fn owns_sun(id: &str, command: &str) -> Result<bool> {
-    Ok(item("hdr", id, command)?["solar_disk"] == true)
+pub(super) fn owns_sun(s: &Session, id: &str, command: &str) -> Result<bool> {
+    Ok(item(s, "hdr", id, command)?["solar_disk"] == true)
 }
 
-pub(super) fn hdr_resource(id: &str, command: &str) -> Result<HdrResource> {
-    item("hdr", id, command)?;
-    HdrResource::new(asset_bytes(id, solidcraft_render::lighting::MAX_HDR_BYTES as u64, command)?).map_err(|e| bad(command, e.to_string()))
+pub(super) fn hdr_resource(s: &Session, id: &str, command: &str) -> Result<HdrResource> {
+    item(s, "hdr", id, command)?;
+    HdrResource::new(asset_bytes(s, id, solidcraft_render::lighting::MAX_HDR_BYTES as u64, command)?).map_err(|e| bad(command, e.to_string()))
 }
 
 pub(super) fn hdr_rotation(author_rotation: f64, command: &str) -> Result<f64> {
@@ -368,19 +464,18 @@ pub(super) fn apply_appearance(s: &mut Session, params: &Value) -> Result<Value>
         return Err(bad(command, "bounded exact body names required"));
     }
     let (value, mut look, omitted) = if input.id.starts_with("SURF-") {
-        let value = item("surfaces", &input.id, command)?;
+        let value = item(s, "surfaces", &input.id, command)?;
         let lo = triple(&value["base_linear_low"], command)?;
         let hi = triple(&value["base_linear_high"], command)?;
         let color = std::array::from_fn::<_, 3, _>(|i| crate::geom::srgb::encode8((lo[i] + hi[i]) * 0.5));
-        (
-            value,
-            json!({"color":color,"opacity":1.0,"pbr":{"metallic":value["metallic"],"roughness":value["roughness"],"dielectric_ior":1.5}}),
-            json!(["spatial_maps", "height_displacement", "true_anisotropic_brdf"]),
-        )
+        let look = json!({"color":color,"opacity":1.0,"pbr":{"metallic":value["metallic"],"roughness":value["roughness"],"dielectric_ior":1.5}});
+        (value, look, json!(["spatial_maps", "height_displacement", "true_anisotropic_brdf"]))
     } else {
-        let value = item("selene_appearances", &input.id, command)?;
+        let value = item(s, "selene_appearances", &input.id, command)?;
         let p = &value["baseline_projection"]["runtime_parameters"];
-        (value, json!({"color":p["color"],"opacity":p["opacity"],"pbr":p["pbr"]}), value["baseline_projection"]["omitted_target_features"].clone())
+        let look = json!({"color":p["color"],"opacity":p["opacity"],"pbr":p["pbr"]});
+        let omitted = value["baseline_projection"]["omitted_target_features"].clone();
+        (value, look, omitted)
     };
     let name = value["name"].as_str().ok_or_else(|| bad(command, "authored appearance has no name"))?;
     look["name"] = json!(format!("{} {}", input.id, name).chars().take(128).collect::<String>());
@@ -432,7 +527,7 @@ pub(super) fn apply_environment(s: &mut Session, params: &Value) -> Result<Value
     if !input.replace_environment && s.doc.render.setups.get(&input.name).is_some_and(has_environment) {
         return Err(bad(command, "existing environment requires replace_environment: true"));
     }
-    let metadata = item("hdr", &input.id, command)?;
+    let metadata = item(s, "hdr", &input.id, command)?;
     let rotation = hdr_rotation(input.rotation_rad, command)?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
     match &setup.job {
@@ -454,7 +549,7 @@ pub(super) fn apply_environment(s: &mut Session, params: &Value) -> Result<Value
         _ => return Err(bad(command, "choose a typed CPU or GPU job before applying an HDR")),
     }
     let mut settings = (*s.doc.render).clone();
-    let resource = hdr_resource(&input.id, command)?;
+    let resource = hdr_resource(s, &input.id, command)?;
     let digest = resource.id();
     settings.resources.insert(resource).map_err(|e| bad(command, e.to_string()))?;
     match &mut setup.job {
@@ -502,7 +597,7 @@ enum Plane {
 pub(super) fn prepare_surface(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.surface.prepare";
     let input: SurfacePrepare = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let value = item("surfaces", &input.id, command)?;
+    let value = item(s, "surfaces", &input.id, command)?;
     if !input.scale.is_finite() || !(0.001..=1000.0).contains(&input.scale) {
         return Err(bad(command, "surface repeat scale must be finite in 0.001..1000"));
     }
@@ -526,7 +621,7 @@ pub(super) fn prepare_surface(s: &mut Session, params: &Value) -> Result<Value> 
     let origin = input.origin.unwrap_or([center.x, center.y, center.z]);
     let frame = solidcraft_render::job::textures::PlanarFrame { origin, u, v };
     frame.validate().map_err(|e| bad(command, e.to_string()))?;
-    let manifest = item("surface_manifest", &input.id, command)?;
+    let manifest = item(s, "surface_manifest", &input.id, command)?;
     Ok(json!({"id":input.id,"revision":s.revision,"executor":"gpu-path","variant":"gpu_planar_maps",
         "texture":{"body_index":input.body_index,"body_name":input.body_name,"frame":frame,"normal_strength":1.0,"flip_v":true,"base_color_mode":"replace",
             "base_color_srgb":format!("builtin://{}/base_color",input.id),"normal_opengl":format!("builtin://{}/normal_open_gl",input.id),
@@ -544,8 +639,8 @@ pub(super) struct RigInput {
     pub(super) subject_extent_mm: f64,
 }
 
-pub(super) fn rig_lighting(input: &RigInput, command: &str) -> Result<(StudioLighting, Value)> {
-    let value = item("rigs", &input.id, command)?;
+pub(super) fn rig_lighting(s: &Session, input: &RigInput, command: &str) -> Result<(StudioLighting, Value)> {
+    let value = item(s, "rigs", &input.id, command)?;
     if value["state"] != "authored_numeric_unbound" {
         return Err(bad(command, "rig requires unresolved calibration or an existing external sun"));
     }
@@ -605,12 +700,12 @@ pub(super) fn rig_lighting(input: &RigInput, command: &str) -> Result<(StudioLig
     ))
 }
 
-pub(super) fn rig_stage(input: &RigInput, command: &str) -> Result<solidcraft_render::stage::Stage> {
+pub(super) fn rig_stage(s: &Session, input: &RigInput, command: &str) -> Result<solidcraft_render::stage::Stage> {
     use solidcraft_render::stage::{Stage, StagePanel};
     if input.variant != "complete" {
         return Ok(Stage::default());
     }
-    let source = item("rigs", &input.id, command)?;
+    let source = item(s, "rigs", &input.id, command)?;
     let modifiers = source["modifiers"].as_array().ok_or_else(|| bad(command, "rig modifier array missing"))?;
     if modifiers.len() > solidcraft_render::stage::MAX_STAGE_PANELS {
         return Err(bad(command, "too many rig cards"));
@@ -660,11 +755,11 @@ pub(super) fn rig_clearance(scene: &solidcraft_render::ProductScene, lighting: &
     }
     Ok(())
 }
-pub(super) fn prepare_studio(_s: &mut Session, params: &Value) -> Result<Value> {
+pub(super) fn prepare_studio(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.studio.prepare";
     let input: RigInput = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
-    let (lighting, projection) = rig_lighting(&input, command)?;
-    let stage = rig_stage(&input, command)?;
+    let (lighting, projection) = rig_lighting(s, &input, command)?;
+    let stage = rig_stage(s, &input, command)?;
     Ok(json!({"lighting":lighting,"stage":stage,"projection":projection,"requires_geometry_clearance_review":true,"document_changed":false}))
 }
 
@@ -688,12 +783,12 @@ pub(super) fn apply_studio(s: &mut Session, params: &Value) -> Result<Value> {
     if !input.replace_stage && s.doc.render.setups.get(&input.name).is_some_and(|setup| !setup.stage.is_empty()) {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
-    let (lighting, projection) = rig_lighting(&input.rig, command)?;
+    let (lighting, projection) = rig_lighting(s, &input.rig, command)?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
     let Some(RenderJob::GpuPath { options, .. }) = &mut setup.job else {
         return Err(bad(command, "authored area/sun rigs require an explicit GPU job"));
     };
-    let stage = rig_stage(&input.rig, command)?;
+    let stage = rig_stage(s, &input.rig, command)?;
     if !setup.stage.is_empty() && !input.replace_stage {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
