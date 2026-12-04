@@ -526,8 +526,8 @@ fn provider_requires_all_four_selected_surface_maps_for_ads_and_binding() {
             .map(|v| v.as_str().unwrap().to_string())
             .collect()
     };
-    assert!(variants("SURF-904").iter().all(|v| v == "uniform_opaque"), "partial maps must not advertise mapped variants");
-    assert!(variants("SURF-905").iter().any(|v| v == "gpu_planar_maps"), "all four maps must advertise mapped variants");
+    assert_eq!(variants("SURF-904"), ["uniform_opaque"], "partial maps must not advertise mapped variants");
+    assert_eq!(variants("SURF-905"), ["uniform_opaque", "gpu_planar_maps"], "saved maps require the GPU executor");
 
     s.execute("solid.box", &json!({"length":10,"width":20,"height":5,"body_name":"Target"})).unwrap();
     let request = json!({

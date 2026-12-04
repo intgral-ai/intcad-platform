@@ -134,7 +134,7 @@ fn projection(s: &Session, kind: &str, value: &Value) -> Value {
         "surfaces" => {
             let usable = value["id"].as_str().is_some_and(|id| has_all_surface_maps(s, id));
             json!({"status":"implemented_pending_batch_validation",
-                "variants":if usable {vec!["uniform_opaque","gpu_planar_maps","cpu_saved_planar_maps"]} else {vec!["uniform_opaque"]},
+                "variants":if usable {vec!["uniform_opaque","gpu_planar_maps"]} else {vec!["uniform_opaque"]},
             "omitted":["height_displacement","true_anisotropic_brdf","manufacturing_geometry"],"maps_portability":"version_and_digest_pinned_builtin_setup_bindings"})
         }
         "selene_appearances" => json!({"status":"implemented_pending_batch_validation","variants":["uniform_opaque"],
