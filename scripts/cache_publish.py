@@ -96,6 +96,32 @@ def _list(reader, prefix):
     return rows
 
 
+def _create(writer, key, obj, object_bytes):
+    result = writer.put_object(
+        Bucket=BUCKET, ExpectedBucketOwner=OWNER, Key=key, Body=object_bytes,
+        ContentLength=obj["bytes"], IfNoneMatch="*", ServerSideEncryption="AES256",
+        ChecksumSHA256=base64.b64encode(bytes.fromhex(obj["sha256"])).decode("ascii"),
+    )
+    etag = result.get("ETag")
+    require(isinstance(etag, str) and bool(etag), "write is missing object identity")
+    return etag
+
+
+def create_pending_seed(store, raw_receipt, receipt_sha256, workflow_sha, run, object_bytes):
+    """Create one object without claiming independent readback.
+
+    The trusted caller must enforce exclusive prefix authority and a single
+    wire PUT. The adapter needs only prefix listing and conditional creation;
+    Client must independently verify the exact bytes and prefix.
+    """
+    prefix, context, obj = _admit(raw_receipt, receipt_sha256, workflow_sha, run, object_bytes)
+    require(not _list(store, prefix), "shared run prefix must start empty")
+    _create(store, prefix + obj["suffix"], obj, object_bytes)
+    return {"schema": 1, "state": "pending-client-readback", "producer_run": run,
+            "producer_workflow_sha": workflow_sha, "receipt_sha256": receipt_sha256,
+            "shared_prefix": prefix, "public_context_sha256": context, "object": obj}
+
+
 def publish_seed(writer, reader, raw_receipt, receipt_sha256, workflow_sha, run, object_bytes):
     """Publish one admitted object to the derived prefix, with immutable bytes.
 
@@ -107,13 +133,7 @@ def publish_seed(writer, reader, raw_receipt, receipt_sha256, workflow_sha, run,
     prefix, context, obj = _admit(raw_receipt, receipt_sha256, workflow_sha, run, object_bytes)
     require(not _list(reader, prefix), "shared run prefix must start empty")
     key = prefix + obj["suffix"]
-    result = writer.put_object(
-        Bucket=BUCKET, ExpectedBucketOwner=OWNER, Key=key, Body=object_bytes,
-        ContentLength=obj["bytes"], IfNoneMatch="*", ServerSideEncryption="AES256",
-        ChecksumSHA256=base64.b64encode(bytes.fromhex(obj["sha256"])).decode("ascii"),
-    )
-    etag = result.get("ETag")
-    require(isinstance(etag, str) and bool(etag), "write is missing object identity")
+    etag = _create(writer, key, obj, object_bytes)
     expected = {"Key": key, "Size": obj["bytes"], "ETag": etag}
 
     def confirm_listing():

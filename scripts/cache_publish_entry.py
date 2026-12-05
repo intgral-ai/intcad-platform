@@ -1,6 +1,8 @@
 """Protected-run admission, offline build and guarded cache publication."""
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -9,11 +11,12 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from cache_publish import PublishError, publish_seed, require
+from cache_publish import PublishError, _strict_json, create_pending_seed, require
 from cache_publish_driver import build_candidate, run_isolated_build
-from cache_publish_sessions import require_role_pair, require_temporary_credentials, scoped_sessions
+from cache_publish_sessions import PLATFORM_ROLE, require_temporary_credentials, scoped_platform_writer
 
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/cache-publish.yml@refs/heads/main"
+PLATFORM_SUBJECT = "repo:intgral-ai@317688259/intcad-platform@1472230006:ref:refs/heads/main"
 QUALIFIED_SUFFIX = "3/2/d/32dad12969aa44dd19be21d397d58b4c37d0db0cb93a9b5bfcac5e90ce0691b1"
 HOST_OIDC_BOUNDARY = "trusted-setup-v1"
 
@@ -52,11 +55,11 @@ def run_live_authorized(env, controller):
                 "live cache publication lacks hosted and authority approvals for this SHA")
         require(env.get("CACHE_PUBLISH_HOST_OIDC_BOUNDARY") == HOST_OIDC_BOUNDARY,
                 "job-wide OIDC capability and trusted setup are not approved")
-        writer, reader = (env.get(f"CACHE_PUBLISH_{purpose}_ROLE_ARN") for purpose in ("WRITE", "READ"))
-        require_role_pair(writer, reader)
-        binding = hashlib.sha256(f"{HOST_OIDC_BOUNDARY}\n{sha}\n{writer}\n{reader}\n".encode()).hexdigest()
+        binding = hashlib.sha256(
+            f"{HOST_OIDC_BOUNDARY}\n{sha}\n{PLATFORM_ROLE}\n{PLATFORM_SUBJECT}\n".encode()
+        ).hexdigest()
         require(env.get("CACHE_PUBLISH_AUTHORITY_DIGEST") == binding,
-                "configured role pair does not match the owner-approved binding")
+                "Platform role and immutable subject do not match the owner-approved binding")
         return controller(sha, run)
 
     return run_authorized(env, checked)
@@ -88,6 +91,24 @@ def github_token(env):
     return token
 
 
+def require_platform_claims(token, env, sha, run):
+    """Reject unexpected claims locally; AWS STS still verifies the signature."""
+    try:
+        _, payload, _ = token.split(".")
+        claims = _strict_json(base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True))
+    except (ValueError, binascii.Error) as error:
+        raise PublishError("invalid GitHub OIDC claims") from error
+    expected = {
+        "iss": "https://token.actions.githubusercontent.com", "aud": "sts.amazonaws.com",
+        "sub": PLATFORM_SUBJECT, "repository_id": "1472230006", "ref": "refs/heads/main",
+        "workflow_ref": WORKFLOW_REF, "sha": sha, "workflow_sha": sha, "run_id": str(run),
+        "run_attempt": "1", "actor_id": env.get("GITHUB_ACTOR_ID"), "event_name": "workflow_dispatch",
+    }
+    require(isinstance(claims, dict) and "environment" not in claims
+            and all(isinstance(value, str) and claims.get(field) == value for field, value in expected.items()),
+            "GitHub OIDC claims do not match the admitted Platform run")
+
+
 def s3_client(client, config, credentials):
     """Construct a regional S3 client from one explicit temporary session."""
     require_temporary_credentials(credentials)
@@ -113,6 +134,8 @@ def s3_client(client, config, credentials):
 
 def publish_live(candidate, sha, run, env):
     """Called only for the admitted candidate after the compile namespace exits."""
+    token = github_token(env)
+    require_platform_claims(token, env, sha, run)
     from botocore import UNSIGNED
     from botocore.config import Config
     from botocore.session import Session
@@ -123,12 +146,11 @@ def publish_live(candidate, sha, run, env):
                              retries={"mode": "standard", "total_max_attempts": 1},
                              connect_timeout=5, read_timeout=15, ignore_configured_endpoint_urls=True),
     )
-    writer, reader = scoped_sessions(
-        sts, lambda credentials: s3_client(session.create_client, Config, credentials), github_token(env),
-        env.get("CACHE_PUBLISH_WRITE_ROLE_ARN"), env.get("CACHE_PUBLISH_READ_ROLE_ARN"),
-        run, candidate.prefix, candidate.prefix + candidate.object["suffix"],
+    writer = scoped_platform_writer(
+        sts, lambda credentials: s3_client(session.create_client, Config, credentials),
+        token, run, candidate.prefix, candidate.prefix + candidate.object["suffix"],
     )
-    return publish_seed(writer, reader, candidate.receipt, candidate.receipt_sha256, sha, run, candidate.data)
+    return create_pending_seed(writer, candidate.receipt, candidate.receipt_sha256, sha, run, candidate.data)
 
 
 def main():
@@ -161,7 +183,7 @@ def main():
                 stream.write(result.receipt)
             with (args.receipt_dir / "publication.json").open("x", encoding="utf-8") as stream:
                 print(json.dumps(publication, sort_keys=True, separators=(",", ":")), file=stream)
-            print("Stock object published and independently read back.")
+            print("Conditional create acknowledged; independent Client readback pending.")
             return
         print(f"Isolated stock object verified locally ({result.object['bytes']} bytes); no cloud operations enabled.")
 

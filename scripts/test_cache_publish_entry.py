@@ -1,6 +1,8 @@
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
 from pathlib import Path
 from shutil import which
@@ -15,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import cache_publish_entry as entry
 from cache_publish import PublishError
+from test_cache_publish import DIGEST, OBJ, REV, Reader, SUFFIX, Writer
 
 try:
     from botocore.config import Config
@@ -38,16 +41,27 @@ class EntryTests(unittest.TestCase):
         }
 
     def live_approval(self):
-        writer = "arn:aws:iam::568714296605:role/approved-writer"
-        reader = "arn:aws:iam::568714296605:role/approved-reader"
+        writer = "arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache"
+        subject = "repo:intgral-ai@317688259/intcad-platform@1472230006:ref:refs/heads/main"
         sha = "a" * 40
-        binding = hashlib.sha256(f"trusted-setup-v1\n{sha}\n{writer}\n{reader}\n".encode()).hexdigest()
+        binding = hashlib.sha256(f"trusted-setup-v1\n{sha}\n{writer}\n{subject}\n".encode()).hexdigest()
         return self.env | {
             "CACHE_PUBLISH_LIVE_ENABLED": "true", "CACHE_PUBLISH_HOSTED_SHA": sha,
             "CACHE_PUBLISH_AUTHORITY_SHA": sha, "CACHE_PUBLISH_AUTHORITY_DIGEST": binding,
             "CACHE_PUBLISH_HOST_OIDC_BOUNDARY": "trusted-setup-v1",
-            "CACHE_PUBLISH_WRITE_ROLE_ARN": writer, "CACHE_PUBLISH_READ_ROLE_ARN": reader,
         }
+
+    def claim_token(self, **overrides):
+        claims = {
+            "iss": "https://token.actions.githubusercontent.com", "aud": "sts.amazonaws.com",
+            "sub": "repo:intgral-ai@317688259/intcad-platform@1472230006:ref:refs/heads/main",
+            "repository_id": "1472230006", "ref": "refs/heads/main",
+            "workflow_ref": self.env["GITHUB_WORKFLOW_REF"], "workflow_sha": self.env["GITHUB_SHA"],
+            "sha": self.env["GITHUB_SHA"], "run_id": "42", "run_attempt": "1",
+            "actor_id": "1234", "event_name": "workflow_dispatch",
+        } | overrides
+        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"fake.{encoded}.signature"
 
     def test_default_disabled_and_wrong_identity_never_calls_controller(self):
         controller = Mock()
@@ -76,23 +90,66 @@ class EntryTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(PublishError):
                 entry.run_live_authorized(self.env | values, controller)
         controller.assert_not_called()
-        for mismatch in ({"CACHE_PUBLISH_WRITE_ROLE_ARN": "arn:aws:iam::568714296605:role/other"},
-                         {"CACHE_PUBLISH_READ_ROLE_ARN": "arn:aws:iam::568714296605:role/other"},
+        for mismatch in ({"CACHE_PUBLISH_AUTHORITY_DIGEST": "0" * 64},
                          {"CACHE_PUBLISH_HOST_OIDC_BOUNDARY": ""}):
             with self.subTest(mismatch=mismatch), self.assertRaises(PublishError):
                 entry.run_live_authorized(self.live_approval() | mismatch, controller)
         entry.run_live_authorized(self.live_approval(), controller)
         controller.assert_called_once_with("a" * 40, 42)
 
-    def test_owner_binding_does_not_override_distinct_roles(self):
+    def test_owner_binding_cannot_approve_old_environment_subject(self):
         env = self.live_approval()
-        role = env["CACHE_PUBLISH_WRITE_ROLE_ARN"]
+        role = "arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache"
+        old = "repo:intgral-ai@317688259/intcad-platform@1472230006:environment:platform-cache-publication-live"
         sha = env["GITHUB_SHA"]
-        env.update(CACHE_PUBLISH_READ_ROLE_ARN=role,
-                   CACHE_PUBLISH_AUTHORITY_DIGEST=hashlib.sha256(
-                       f"trusted-setup-v1\n{sha}\n{role}\n{role}\n".encode()).hexdigest())
-        with self.assertRaisesRegex(PublishError, "distinct"):
+        env["CACHE_PUBLISH_AUTHORITY_DIGEST"] = hashlib.sha256(
+            f"trusted-setup-v1\n{sha}\n{role}\n{old}\n".encode()).hexdigest()
+        with self.assertRaises(PublishError):
             entry.run_live_authorized(env, lambda *_: self.fail("controller should not run"))
+
+    def test_existing_role_claim_is_exact_and_mismatch_stops_before_sts(self):
+        entry.require_platform_claims(self.claim_token(), self.env, "a" * 40, 42)
+        for override in (
+            {"sub": "repo:intgral-ai/intcad-platform:ref:refs/heads/main"},
+            {"sub": "repo:intgral-ai@317688259/intcad-platform@1472230006:environment:live"},
+            {"aud": "other"}, {"actor_id": "42"}, {"run_attempt": "2"}, {"workflow_sha": "b" * 40},
+        ):
+            with self.subTest(override=override), patch.object(entry, "github_token", return_value=self.claim_token(**override)):
+                with self.assertRaisesRegex(PublishError, "OIDC claims"):
+                    entry.publish_live(SimpleNamespace(), "a" * 40, 42, self.env)
+
+    @unittest.skipIf(Session is None, "botocore is required for live-adapter composition")
+    def test_live_adapter_composes_one_platform_session_and_create_only_handoff(self):
+        context = {"platform_revision": REV, "lock_sha256": "2" * 64, "compile": {
+            "package_id": f"git+https://github.com/intgral-ai/intcad-platform?rev={REV}#solidcraft-geom@0.1.3",
+            "features": [], "profile": "release", "target": "x86_64-unknown-linux-gnu", "invocation_sha256": "3" * 64,
+        }}
+        obj = {"suffix": SUFFIX, "bytes": len(OBJ), "sha256": DIGEST}
+        raw = json.dumps(context | {"schema": 1, "repository_id": 1472230006, "run_id": 42, "attempt": 1,
+                                    "workflow_sha": "a" * 40, "rust": "1.99.1", "sccache": "0.18.0",
+                                    "objects": [obj]}).encode()
+        context_sha = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        prefix = f"shared/d2/sccache/int1501/{context_sha}/run-42-1/"
+        candidate = SimpleNamespace(receipt=raw, receipt_sha256=hashlib.sha256(raw).hexdigest(), prefix=prefix,
+                                    object=obj, data=OBJ)
+        objects = {}
+        reader, writer = Reader(objects), Writer(objects)
+        store = SimpleNamespace(list_objects_v2=reader.list_objects_v2, put_object=writer.put_object)
+        sts = Mock()
+        sts.assume_role_with_web_identity.return_value = {
+            "Credentials": {"AccessKeyId": "test", "SecretAccessKey": "fake", "SessionToken": "mock"}
+        }
+        with (patch.object(entry, "github_token", return_value=self.claim_token()),
+              patch("botocore.session.Session") as sdk, patch.object(entry, "s3_client", return_value=store)):
+            sdk.return_value.create_client.return_value = sts
+            pending = entry.publish_live(candidate, "a" * 40, 42, self.env)
+        self.assertEqual(pending["state"], "pending-client-readback")
+        self.assertEqual(objects, {prefix + SUFFIX: OBJ})
+        self.assertEqual([op for op, _ in reader.calls], ["list"])
+        self.assertEqual(len(writer.calls), 1)
+        sts.assume_role_with_web_identity.assert_called_once()
+        self.assertEqual(sts.assume_role_with_web_identity.call_args.kwargs["RoleArn"],
+                         "arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache")
 
     def test_github_token_rejects_other_host_or_audience_before_http(self):
         for url in ("http://pipelines.actions.githubusercontent.com/token",
@@ -118,7 +175,7 @@ class EntryTests(unittest.TestCase):
             with self.assertRaises(PublishError):
                 opener.call_args.args[1].redirect_request()
 
-    def test_live_command_writes_only_typed_receipts_after_successful_readback(self):
+    def test_live_command_writes_only_typed_pending_receipts_after_successful_put(self):
         env = self.live_approval()
         candidate = SimpleNamespace(object={"suffix": entry.QUALIFIED_SUFFIX}, receipt=b'{"schema":1}\n')
         for failed in (True, False):
@@ -129,13 +186,13 @@ class EntryTests(unittest.TestCase):
                       patch.object(entry, "build_candidate", return_value=candidate),
                       patch.object(entry, "publish_live") as publish, patch("sys.stderr", io.StringIO()),
                       patch("sys.stdout", io.StringIO())):
-                    def readback(*_args):
+                    def create(*_args):
                         self.assertEqual(list(output.iterdir()), [])
                         if failed:
                             raise RuntimeError("private-provider-secret")
-                        return {"schema": 1}
+                        return {"schema": 1, "state": "pending-client-readback"}
 
-                    publish.side_effect = readback
+                    publish.side_effect = create
                     if failed:
                         with self.assertRaises(SystemExit) as raised:
                             entry.main()
@@ -147,6 +204,8 @@ class EntryTests(unittest.TestCase):
                         self.assertEqual({path.name for path in output.iterdir()},
                                          {"prewarm.json", "publication.json"})
                         self.assertEqual((output / "prewarm.json").read_bytes(), candidate.receipt)
+                        self.assertEqual(json.loads((output / "publication.json").read_bytes())["state"],
+                                         "pending-client-readback")
 
     def test_failed_build_or_changed_key_never_calls_provider(self):
         for failed in (True, False):
@@ -163,9 +222,10 @@ class EntryTests(unittest.TestCase):
                 publish.assert_not_called()
                 self.assertFalse(output.exists())
 
-    def test_live_workflow_binds_roles_before_checkout(self):
+    def test_live_workflow_binds_subject_before_checkout_without_github_environment(self):
         workflow = Path(entry.__file__).resolve().parents[1] / ".github/workflows/cache-publish.yml"
         live = workflow.read_text().split("\n  publish:\n", 1)[1]
+        self.assertNotIn("\n    environment:", live)
         first, checkout, *_ = live.split("\n    steps:\n", 1)[1].split("\n      - ")
         self.assertTrue(first.startswith("      - name: Check live approval before checkout\n"))
         self.assertTrue(checkout.startswith("uses: actions/checkout@"))
@@ -173,7 +233,7 @@ class EntryTests(unittest.TestCase):
         self.assertIsNotNone(bash)
         command = [bash, "-c", first.split("\n        run: |\n", 1)[1]]
         env = self.live_approval() | {"PATH": os.environ["PATH"]}
-        for override in ({"CACHE_PUBLISH_WRITE_ROLE_ARN": "changed"}, {"CACHE_PUBLISH_READ_ROLE_ARN": "changed"},
+        for override in ({"CACHE_PUBLISH_AUTHORITY_DIGEST": "0" * 64},
                          {"CACHE_PUBLISH_HOST_OIDC_BOUNDARY": ""}, {"GITHUB_WORKFLOW_SHA": "b" * 40}):
             with self.subTest(override=override):
                 self.assertNotEqual(subprocess.run(command, env=env | override, capture_output=True,
