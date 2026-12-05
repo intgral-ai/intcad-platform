@@ -1,0 +1,64 @@
+name: Platform test inventory (list only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-release-test-inventory
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inventory:
+    if: >-
+      ${{ github.repository_id == '1472230006' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == '1' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - name: Check out the reviewed workflow revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check out the fixed public source separately
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: platform-source
+          ref: bf8988db47105666e33d29a5fad32d4d95d857db
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: List native, ignored and documentation tests without running them
+        env:
+          INVENTORY_TARGET: ${{ matrix.target }}
+        run: >-
+          python -B scripts/release_test_inventory.py
+          --source platform-source
+          --target "$INVENTORY_TARGET"
+          --output "$RUNNER_TEMP/platform-test-inventory"
+      - name: Upload only the public test inventory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-test-inventory-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/platform-test-inventory/
+          if-no-files-found: error
+          retention-days: 7
