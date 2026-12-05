@@ -11,11 +11,13 @@ import re
 from zipfile import ZipFile
 
 from release_eligibility import (
-    EVIDENCE_LIMIT, REPO_ID, SOURCE_NAME, capture, check_build_environment, commands, observe_selection,
+    EVIDENCE_LIMIT, REPO_ID, SOURCE_NAME, SUPPLEMENTS, capture, check_build_environment, commands, observe_selection,
     parse_listing, path_proof, read_policy, require, validate_metadata_paths, validate_recording_paths,
     validate_tool_versions,
 )
-from release_eligibility_build import normalized_closure, rustdoc_units, verify_executed_binaries
+from release_eligibility_build import (
+    compiled_test_units, flag, normalized_closure, option_indexes, pinned_compiler_argv, rustdoc_units,
+)
 from release_eligibility_policy import inventory_digest
 from release_test_inventory import RUST, TARGETS, check_runtime, check_source, query, source_facts
 
@@ -24,6 +26,8 @@ OUTPUT_NAME = "platform-compile-sample"
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/compile-evidence-sample.yml@refs/heads/main"
 MEASURED = ("compile-native.log", "doc-all.log", "compile-supplement-boolean.log", "compile-supplement-bounds.log")
 RUNNER_FIELDS = ("RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH", "INVENTORY_RUNNER_LABEL", "ImageOS", "ImageVersion")
+# Sorted suite names, measured independently in all three verified native inventories.
+NATIVE_SUITE_SET_SHA256 = "86772e29bb94bcb6491f933f3c7d6a5f9ba2347313d0b7dcfe76a066c352aff0"
 
 
 def sample_commands(target):
@@ -48,16 +52,74 @@ def check_controller(env, commit):
     return {"controlSha": commit, "runId": int(run), "runAttempt": 1}
 
 
+def verify_stage_output(name, raw, target, paths, selection):
+    docs = name == "doc-all.log"
+    windows = target.endswith("-windows-msvc")
+
+    def native_spelling(path):
+        return path.replace("\\", "/").casefold() if windows else path
+
+    build_scripts = {native_spelling(path) for outputs, item in selection.items()
+                     if item["event"]["target"]["kind"] == ["custom-build"] for path in outputs}
+    for raw_line in raw.decode("utf-8").splitlines():
+        line = raw_line.strip()
+        structured = (line.startswith("{") and re.search(r'"type"\s*:\s*"(?:suite|test|bench)"', line)
+                      and json.loads(line).get("type") in {"suite", "test", "bench"})
+        require(not structured and not re.match(r"(?:running \d+ (?:tests?|benchmarks?)\b|test result:|"
+                                                r"test .+ \.\.\.|(?:failures|successes):)", line),
+                f"{name}: test output is not allowed in a compile sample")
+        require(not line.endswith(": benchmark") and (docs or not (
+            line.startswith("Doc-tests ") or line.endswith(": test") or re.fullmatch(r"\d+ tests?, \d+ benchmarks?", line)
+        )), f"{name}: unexpected test listing")
+        if not re.match(r"Running\b", line):
+            continue
+        command = re.fullmatch(r"\s*Running `(.+)`", raw_line)
+        require(command is not None, f"{name}: executed binaries or malformed Cargo process invocation")
+        argv = command[1]
+        require(name in MEASURED, f"{name}: unexpected process invocation during setup")
+        if pinned_compiler_argv(argv, "rustc", target, paths["rustc"]) is not None:
+            continue  # Matched to a compiler artifact by observe_selection.
+        if pinned_compiler_argv(argv, "rustdoc", target, paths["rustdoc"]) is not None:
+            require(docs, f"{name}: unexpected rustdoc invocation outside doc-all.log")
+            continue  # Checked against the exact suite and --list arguments by rustdoc_units.
+        require(native_spelling(argv) in build_scripts, f"{name}: unexpected Cargo process invocation")
+
+
+def verify_test_selection(name, raw, packages, target, selection):
+    for item in selection.values():
+        event, argv = item["event"], item["argv"]
+        is_test = event["profile"]["test"]
+        require((flag(argv, "--test") and event["executable"] is not None) if is_test
+                else not option_indexes(argv, "--test"),
+                f"{name}: inconsistent measured test executable")
+    units = compiled_test_units(raw, packages, target, observations=selection)
+    require(all(unit["package"][0] == "workspace" for unit in units.values()),
+            f"{name}: compiled test suites must be workspace targets")
+    if name == "compile-native.log":
+        require(len(units) == 31 and inventory_digest(sorted(units)) == NATIVE_SUITE_SET_SHA256,
+                f"{name}: compiled test suites differ from the reviewed native suite set")
+    elif name == "doc-all.log":
+        require(not units, f"{name}: unexpected compiled native test suites")
+    else:
+        suite, _, command = SUPPLEMENTS[name.removeprefix("compile-")]
+        require(units.keys() == {suite}, f"{name}: compiled test suites differ from the reviewed supplement")
+        require(units[suite]["package"][:2] == ["workspace", command[1]],
+                f"{name}: compiled test suite differs from the reviewed supplement package")
+
+
 def reconcile_sample(policy, target, paths, files):
     packages, closure = normalized_closure(files["metadata.json"])
     require(closure == policy["dependencyContexts"][target], "locked Cargo closure differs from policy")
     validate_metadata_paths(files["metadata.json"], packages, target, paths, output_name=OUTPUT_NAME)
 
+    for name in ("fetch.log", "metadata.stderr.log"):
+        verify_stage_output(name, files[name], target, paths, {})
     registry, summaries = {}, []
     for name in MEASURED:
         raw = files[name]
-        verify_executed_binaries(raw, {})
         selection, summary = observe_selection(name, raw, packages, target, paths, registry)
+        verify_stage_output(name, raw, target, paths, selection)
+        verify_test_selection(name, raw, packages, target, selection)
         registry.update(selection)
         summaries.append(summary)
 

@@ -410,6 +410,12 @@ def matches_test_codegen(args):
 
 
 def test_units(raw, packages, target, expected_suites, *, previously=None, observations=None):
+    units = compiled_test_units(raw, packages, target, previously=previously, observations=observations)
+    require(units.keys() == expected_suites, "missing or unexpected compiled test suites")
+    return units
+
+
+def compiled_test_units(raw, packages, target, *, previously=None, observations=None):
     events, invoked = cargo_messages(raw)
     compilers = ([args for command in invoked if (args := compiler_argv(command, "rustc", target)) is not None]
                  if observations is None else [])
@@ -449,7 +455,6 @@ def test_units(raw, packages, target, expected_suites, *, previously=None, obser
                          or ("proc-macro" in item["kind"] and not option_indexes(args, "--target")))
                          for args in measured_compilers), "test executable has no matching native rustc invocation")
         units[suite] = unit
-    require(units.keys() == expected_suites, "missing or unexpected compiled test suites")
     return units
 
 
