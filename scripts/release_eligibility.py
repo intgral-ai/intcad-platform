@@ -49,15 +49,20 @@ def commands(target):
     base = ("cargo", "test", "--locked", "--offline", "--profile", "ci")
     native = ("--workspace", "--lib", "--tests", "--target", target)
     docs = ("--workspace", "--doc", "--target", target)
-    verbose = ("--verbose", "--message-format=json-render-diagnostics")
+    messages = "--message-format=json-render-diagnostics"
+    verbose = ("--verbose", messages)
     order["compile-native.log"] = (*base, *native, "--no-run", *verbose)
-    order.update(stages(target)[2:])
+    for file, command in stages(target)[2:]:
+        if file.startswith("doc-"):
+            marker = command.index("--")
+            command = (*command[:marker], *verbose, *command[marker:])
+        order[file] = command
     for kind, selection in (("native", native), ("doc", docs)):
         order[f"{kind}-results.log"] = (*base, *selection, "--no-fail-fast",
-                                         *(verbose if kind == "doc" else ()), "--", "--format", "pretty")
+                                         *(verbose if kind == "doc" else (messages,)), "--", "--format", "pretty")
     for file, (_, case, selection) in SUPPLEMENTS.items():
         order["compile-" + file] = (*base, *selection, "--target", target, "--no-run", *verbose)
-        order[file] = (*base, *selection, "--target", target, "--", case, "--ignored", "--exact")
+        order[file] = (*base, *selection, "--target", target, messages, "--", case, "--ignored", "--exact")
     return order
 
 

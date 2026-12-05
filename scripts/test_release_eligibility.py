@@ -54,3 +54,14 @@ class EligibilityTests(unittest.TestCase):
                          ("crossing_cylinders_union_moved_far", "--ignored", "--exact"))
         self.assertEqual(commands["supplement-bounds.log"][-3:],
                          ("measure_surface_tests::a_cylinders_bounding_box_is_its_exact_one", "--ignored", "--exact"))
+
+    def test_doc_first_build_and_executions_emit_artifact_events(self):
+        commands = eligibility.commands("x86_64-unknown-linux-gnu")
+        for stage in ("doc-all.log", "doc-ignored.log", "doc-results.log"):
+            with self.subTest(stage=stage):
+                self.assertIn("--verbose", commands[stage])
+                self.assertIn("--message-format=json-render-diagnostics", commands[stage])
+        for stage in ("native-results.log", "supplement-boolean.log", "supplement-bounds.log"):
+            with self.subTest(stage=stage):
+                self.assertIn("--message-format=json-render-diagnostics", commands[stage])
+                self.assertNotIn("--verbose", commands[stage])

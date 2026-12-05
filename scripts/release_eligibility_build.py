@@ -103,6 +103,18 @@ def option_indexes(args, name):
     return [i for i, arg in enumerate(args) if arg == name or arg.startswith(name + "=")]
 
 
+def option_values(args, name):
+    values = []
+    for index in option_indexes(args, name):
+        token = args[index]
+        if token == name:
+            require(index + 1 < len(args), f"missing argument for {name}")
+            values.append(args[index + 1])
+        else:
+            values.append(token.split("=", 1)[1])
+    return values
+
+
 def flag(args, name, value=None):
     indices = option_indexes(args, name)
     if len(indices) != 1:
@@ -124,10 +136,7 @@ def compiler_artifacts(events, packages):
 
 
 def verify_extern_paths(args, paths):
-    for index in option_indexes(args, "--extern"):
-        token = args[index]
-        operand = token.split("=", 1)[1] if token != "--extern" else (
-            args[index + 1] if index + 1 < len(args) else "")
+    for operand in option_values(args, "--extern"):
         if operand == "proc_macro":  # Provided by the pinned compiler's sysroot.
             continue
         name, sep, path = operand.partition("=")
@@ -190,9 +199,9 @@ def test_units(raw, packages, target, expected_suites, *, previously=None):
     return units
 
 
-def rustdoc_units(raw, target, expected_suites, packages=None):
+def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--format", "pretty")):
     events, _ = cargo_messages(raw)
-    _, paths = compiler_artifacts(events, packages if packages is not None else {})
+    artifacts, paths = compiler_artifacts(events, packages if packages is not None else {})
     units = {}
     suite = None
     for line in raw.decode("utf-8").splitlines():
@@ -200,9 +209,22 @@ def rustdoc_units(raw, target, expected_suites, packages=None):
             suite = suite_header(line)
         elif (match := re.fullmatch(r"\s*Running `(.+)`", line)) and (
                 args := compiler_argv(match[1], "rustdoc", target)) is not None:
+            host_proc_macro = suite == "solidcraft_derive"
+            kind = "proc-macro" if host_proc_macro else "lib"
+            target_matches = not option_indexes(args, "--target") if host_proc_macro else flag(args, "--target", target)
             require(suite is not None and suite not in units and flag(args, "--crate-name", suite)
-                    and flag(args, "--test") and flag(args, "--target", target),
+                    and flag(args, "--test") and flag(args, "--crate-type", kind) and target_matches,
                     "rustdoc invocation does not belong to the exact native doc suite")
+            features = []
+            if packages is not None:
+                compiled = [unit for unit in artifacts if unit["target"]["name"] == suite
+                            and unit["target"]["kind"] == [kind] and not unit["profile"]["test"]
+                            and packages[unit["package_id"]]["package"][0] == "workspace"]
+                require(len(compiled) == 1, "doctest has no unique workspace library artifact")
+                features = compiled[0]["features"]
+            require(sorted(option_values(args, "--cfg")) == sorted(f'feature="{x}"' for x in features)
+                    and tuple(option_values(args, "--test-args")) == test_args,
+                    "rustdoc cfg or test selection differs from the reviewed command")
             verify_extern_paths(args, paths)
             units[suite] = inventory_digest(match[1])
     require(units.keys() == expected_suites, "missing or unexpected rustdoc invocations")

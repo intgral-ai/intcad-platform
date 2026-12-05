@@ -62,13 +62,28 @@ class BuildEvidenceTests(unittest.TestCase):
                 test_units(raw, packages, TARGET, suites, previously=compiled)
 
     def test_doctest_context_requires_real_rustdoc_invocation_on_the_target(self):
-        invocation = f"     Running `rustdoc --crate-name solidcraft_geom --test crates/geom/src/lib.rs --target {TARGET}`\n"
+        invocation = (f"     Running `rustdoc --crate-type lib --crate-name solidcraft_geom "
+                      f"--test crates/geom/src/lib.rs --target {TARGET} --test-args --format --test-args pretty`\n")
         raw = ('{"reason":"build-finished","success":true}\n   Doc-tests solidcraft_geom\n' + invocation).encode()
         self.assertEqual(rustdoc_units(raw, TARGET, {"solidcraft_geom"}).keys(), {"solidcraft_geom"})
         for bad in (b"fixture", raw.replace(TARGET.encode(), b"aarch64-apple-darwin"),
-                    raw.replace(invocation.encode(), b"")):
+                    raw.replace(invocation.encode(), b""),
+                    raw.replace(b"pretty`", b"pretty --cfg unreviewed`"),
+                    raw.replace(b"pretty`", b"pretty --test-args --skip --test-args a_case`")):
             with self.assertRaises(BuildEvidenceError):
                 rustdoc_units(bad, TARGET, {"solidcraft_geom"})
+
+    def test_proc_macro_doctest_has_host_unit_without_target_option(self):
+        raw = (b'{"reason":"build-finished","success":true}\n'
+               b'Doc-tests solidcraft_derive\n'
+               b'     Running `rustdoc --crate-type proc-macro --crate-name solidcraft_derive '
+               b'--test crates/derive/src/lib.rs --test-args --format --test-args pretty`\n')
+        self.assertEqual(rustdoc_units(raw, TARGET, {"solidcraft_derive"}).keys(), {"solidcraft_derive"})
+        for altered in (raw.replace(b"proc-macro", b"lib"),
+                        raw.replace(b"pretty`", f"pretty --target {TARGET}`".encode()),
+                        raw.replace(b"proc-macro", b"proc-macro --crate-type proc-macro")):
+            with self.subTest(altered=altered), self.assertRaises(BuildEvidenceError):
+                rustdoc_units(altered, TARGET, {"solidcraft_derive"})
 
     def test_executed_test_path_must_be_the_measured_executable(self):
         packages, _ = normalized_closure(metadata())

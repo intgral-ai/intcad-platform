@@ -82,9 +82,6 @@ class ArtifactTransportTests(unittest.TestCase):
                                               for header, ignored, passed in native.values()).encode()
         raw["doc-all.log"] = raw["doc-ignored.log"] = b"Doc-tests solidcraft_engine\n0 tests, 0 benchmarks\n"
         finished = '{"reason":"build-finished","success":true}\n'
-        raw["doc-results.log"] = result(
-            finished + "Doc-tests solidcraft_engine\n     Running `rustdoc --crate-name solidcraft_engine "
-            f"--test src/lib.rs --target {self.target}`", [], []).encode()
         packages, build_units = [], {}
         for suite, (name, source, crate) in zip(native, (
             ("boolean_props", "tests/boolean_props.rs", "solidcraft-kernel"),
@@ -102,6 +99,14 @@ class ArtifactTransportTests(unittest.TestCase):
             invocation = (f"     Running `rustc --crate-name {name} --test -C opt-level=1 "
                           f"-C debuginfo=line-tables-only -C overflow-checks=on --target {self.target}`\n")
             build_units[suite] = (event, invocation)
+        engine, _ = build_units[RECOVERY_SUITE]
+        doc_library = engine | {"target": engine["target"] | {"kind": ["lib"]},
+                                "profile": engine["profile"] | {"test": False}, "executable": None,
+                                "filenames": ["/deps/libsolidcraft_engine-0123456789abcdef.rlib"]}
+        raw["doc-results.log"] = result(
+            json.dumps(doc_library) + "\n" + finished + "Doc-tests solidcraft_engine\n"
+            "     Running `rustdoc --crate-type lib --crate-name solidcraft_engine "
+            f"--test src/lib.rs --target {self.target} --test-args --format --test-args pretty`", [], []).encode()
         raw["metadata.json"] = json.dumps({
             "version": 1, "workspace_members": [p["id"] for p in packages], "packages": packages,
             "resolve": {"nodes": [{"id": p["id"], "features": [], "deps": []} for p in packages]},
