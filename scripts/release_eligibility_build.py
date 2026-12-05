@@ -209,24 +209,42 @@ def _compile_invocation(args, windows, workspace):
     return key, suffixes[0]
 
 
+def _validate_artifact_fields(record, section, **fields):
+    require(isinstance(record, dict) and record.keys() == fields.keys(),
+            f"unexpected fields in Cargo compiler artifact {section}")
+    for key, expected in fields.items():
+        allowed = expected if isinstance(expected, tuple) else (expected,)
+        # In JSON a boolean is not a number, even though bool subclasses int.
+        require(type(record[key]) in allowed, f"invalid Cargo compiler artifact {section}.{key} type")
+
+
 def _validate_compile_artifact(event):
-    item, profile = event.get("target"), event.get("profile")
-    require(isinstance(item, dict) and isinstance(item.get("name"), str)
-            and re.fullmatch(r"[\w-]+", item["name"], re.ASCII)
-            and isinstance(item.get("src_path"), str) and item["src_path"]
-            and isinstance(item.get("kind"), list) and len(item["kind"]) == 1
-            and item["kind"][0] in ("lib", "test", "proc-macro", "custom-build"),
+    # This is the observed Cargo artifact shape. Nullable fields still appear
+    # in the event; unmeasured provider fields are not part of the registry.
+    _validate_artifact_fields(
+        event, "event", reason=str, package_id=str, manifest_path=str, target=dict, profile=dict,
+        features=list, filenames=list, executable=(str, type(None)), fresh=bool,
+    )
+    item, profile = event["target"], event["profile"]
+    _validate_artifact_fields(
+        item, "target", kind=list, crate_types=list, name=str, src_path=str, edition=str,
+        doc=bool, doctest=bool, test=bool,
+    )
+    _validate_artifact_fields(
+        profile, "profile", opt_level=str, debuginfo=(int, str),
+        debug_assertions=bool, overflow_checks=bool, test=bool,
+    )
+    require(re.fullmatch(r"[\w-]+", item["name"], re.ASCII) and item["src_path"]
+            and len(item["kind"]) == 1 and item["kind"][0] in ("lib", "test", "proc-macro", "custom-build")
+            and item["crate_types"] and all(isinstance(crate, str) and crate for crate in item["crate_types"]),
             "invalid Cargo compiler artifact target")
-    require(isinstance(profile, dict) and isinstance(profile.get("test"), bool)
-            and (item["kind"] != ["test"] or profile["test"])
+    require((item["kind"] != ["test"] or profile["test"])
             and (item["kind"] != ["custom-build"] or not profile["test"]),
             "invalid Cargo compiler artifact test profile")
-    require(isinstance(event.get("fresh"), bool), "compiler artifact has no boolean fresh flag")
-    require(isinstance(event.get("package_id"), str) and isinstance(event.get("features"), list)
+    require(event["package_id"] and event["manifest_path"]
             and all(isinstance(feature, str) for feature in event["features"]),
-            "invalid Cargo compiler artifact package or features")
-    require(isinstance(event.get("filenames"), list) and event["filenames"]
-            and all(isinstance(name, str) and name for name in event["filenames"]),
+            "invalid Cargo compiler artifact package, manifest, or features")
+    require(event["filenames"] and all(isinstance(name, str) and name for name in event["filenames"]),
             "compiler artifact has no output filenames or invalid filenames")
 
 
@@ -269,9 +287,12 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
     invoked = defaultdict(list)
     for index, command in enumerate(commands):
         args = compiler_argv(command, "rustc", target, program=program)
-        if args is not None:
-            key, suffix = _compile_invocation(args, windows, workspace)
-            invoked[key].append((index, args, suffix))
+        if args is None:
+            # The unpinned recognizer can reject an unexpected rustc, but never supply evidence.
+            require(compiler_argv(command, "rustc", target) is None, "unexpected unpinned rustc invocation")
+            continue
+        key, suffix = _compile_invocation(args, windows, workspace)
+        invoked[key].append((index, args, suffix))
 
     output_sets = {}
     claimed_paths = set()

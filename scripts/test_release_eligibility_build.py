@@ -51,7 +51,7 @@ def unit_event(name="solidcraft_geom", *, source="/candidate/geom/src/lib.rs", o
                kind="lib", fresh=False, package=PACKAGE):
     return {
         "reason": "compiler-artifact", "package_id": package, "manifest_path": "/candidate/geom/Cargo.toml",
-        "target": {"name": name, "kind": [kind], "crate_types": ["bin" if kind == "custom-build" else kind],
+        "target": {"name": name, "kind": [kind], "crate_types": ["bin" if kind in ("custom-build", "test") else kind],
                    "src_path": source, "edition": "2024", "doc": True, "doctest": True, "test": True},
         "profile": {**CI_PROFILE, "test": False}, "features": [], "filenames": outputs,
         "executable": None, "fresh": fresh,
@@ -123,6 +123,12 @@ class CompileObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
             self.observe("/tools/wrapper " + unit_command(), unit_event())
 
+    def test_extra_unpinned_rustc_is_rejected_even_when_the_pinned_invocation_matches(self):
+        command = unit_command()
+        for unpinned in ("/other/bin/rustc", "rustc"):
+            with self.subTest(unpinned=unpinned), self.assertRaisesRegex(BuildEvidenceError, "unpinned rustc"):
+                self.observe(command, unit_event(), command.replace(PINNED_RUSTC, unpinned, 1))
+
     def test_response_file_after_valid_rustc_options_is_rejected(self):
         for response in ("@args", "'@another args.txt'"):
             with self.subTest(response=response), self.assertRaises(BuildEvidenceError):
@@ -146,19 +152,43 @@ class CompileObservationTests(unittest.TestCase):
             with self.subTest(ending=ending), self.assertRaises(BuildEvidenceError):
                 self.observe(unit_command(), unit_event(outputs=[output]))
 
-    def test_malformed_kind_and_profile_are_rejected_cold_and_cached(self):
-        for changed in (
-            {**unit_event(), "target": {**unit_event()["target"], "kind": "lib"}},
-            {**unit_event(), "profile": {**unit_event()["profile"], "test": 0}},
+    def test_malformed_artifact_fields_are_rejected_cold_and_cached(self):
+        event = unit_event()
+        mutations = [
+            ("executable", {**event, "executable": True}),
+            ("manifest_path", {**event, "manifest_path": None}),
+            ("unknown provider field", {**event, "provider_metadata": {"unreviewed": True}}),
+            ("missing nullable executable", {name: value for name, value in event.items() if name != "executable"}),
+        ]
+        for section, replacements in (
+            ("target", {"kind": "lib", "crate_types": "lib", "name": 1, "src_path": False, "edition": 2024,
+                        "doc": 1, "doctest": 0, "test": 1}),
+            ("profile", {"test": 0, "opt_level": 1, "debuginfo": False, "debug_assertions": 1, "overflow_checks": 1}),
         ):
-            with self.subTest(stage="cold", event=changed), self.assertRaises(BuildEvidenceError):
+            for name, replacement in replacements.items():
+                mutations.append((f"{section}.{name}", {**event, section: {**event[section], name: replacement}}))
+        mutations.append(("target.crate_types entry", {**event, "target": {**event["target"], "crate_types": [0]}}))
+        for field, changed in mutations:
+            with self.subTest(stage="cold", field=field), self.assertRaises(BuildEvidenceError):
                 self.observe(unit_command(), changed)
             old = {tuple(sorted(GEOM_OUTPUTS)): {
                 "event": {key: value for key, value in changed.items() if key != "fresh"},
                 "argv": unit_command().split()[1:],
             }}
-            with self.subTest(stage="cached", event=changed), self.assertRaises(BuildEvidenceError):
+            with self.subTest(stage="cached", field=field), self.assertRaises(BuildEvidenceError):
                 self.observe({**changed, "fresh": True}, earlier=old)
+
+    def test_retained_profile_type_variants_and_nullable_executable_are_preserved(self):
+        lib = unit_event()
+        lib["profile"] = {**lib["profile"], "opt_level": "2", "debuginfo": 0}
+        executable = f"{NATIVE_DEPS}/suite{SUFFIX}"
+        test = unit_event("suite", kind="test", source="/candidate/geom/tests/suite.rs", outputs=[executable])
+        test["profile"] = CI_PROFILE
+        test["executable"] = executable
+        earlier = self.observe(unit_command(), lib,
+                               unit_command("suite", source="geom/tests/suite.rs") + " --test", test)
+        self.assertEqual(earlier[(executable,)]["event"]["executable"], executable)
+        self.assertEqual(self.observe({**lib, "fresh": True}, {**test, "fresh": True}, earlier=earlier), earlier)
 
     def test_macos_proc_macro_accepts_dylib_but_not_linux_or_windows_outputs(self):
         target = "aarch64-apple-darwin"
@@ -270,7 +300,7 @@ class CompileObservationTests(unittest.TestCase):
                 fr'-C extra-filename={SUFFIX} --out-dir "{deps}" --target {target}')
         for program in (r"C:\Tools\wrapper.exe rustc.exe", r"C:\Tools\wrapper.exe .\rustc.exe",
                         r"C:\Unpinned\rustc.exe", "rustc.exe"):
-            with self.subTest(program=program), self.assertRaisesRegex(BuildEvidenceError, "no matching"):
+            with self.subTest(program=program), self.assertRaisesRegex(BuildEvidenceError, "no matching|unpinned rustc"):
                 self.observe(f"{program} {args}", event, target=target, workspace="C:/Candidate")
 
     def test_windows_artifact_aliases_do_not_add_outputs(self):
