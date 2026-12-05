@@ -120,12 +120,13 @@ class CompileObservationTests(unittest.TestCase):
                 self.observe(*rows)
 
     def test_compiler_name_as_an_absolute_wrapper_argument_does_not_count(self):
-        with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
+        with self.assertRaisesRegex(BuildEvidenceError, "unpinned rustc"):
             self.observe("/tools/wrapper " + unit_command(), unit_event())
 
     def test_extra_unpinned_rustc_is_rejected_even_when_the_pinned_invocation_matches(self):
         command = unit_command()
-        for unpinned in ("/other/bin/rustc", "rustc"):
+        for unpinned in ("/other/bin/rustc", "rustc", "./rustc", "tools/bin/rustc",
+                         "/opt/Rust Install/bin/rustc"):
             with self.subTest(unpinned=unpinned), self.assertRaisesRegex(BuildEvidenceError, "unpinned rustc"):
                 self.observe(command, unit_event(), command.replace(PINNED_RUSTC, unpinned, 1))
 
@@ -288,7 +289,7 @@ class CompileObservationTests(unittest.TestCase):
         self.assertEqual(next(iter(observed.values()))["event"]["filenames"], [output])
         with self.assertRaises(BuildEvidenceError):
             self.observe(command.replace("D:", "E:"), event, target=target, workspace="C:/Candidate")
-        with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
+        with self.assertRaisesRegex(BuildEvidenceError, "unpinned rustc"):
             self.observe(r"E:\tools\wrapper.exe " + command, event, target=target, workspace="C:/Candidate")
 
     def test_windows_wrapper_followed_by_relative_compiler_path_does_not_count(self):

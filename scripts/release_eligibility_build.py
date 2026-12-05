@@ -288,8 +288,10 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
     for index, command in enumerate(commands):
         args = compiler_argv(command, "rustc", target, program=program)
         if args is None:
-            # The unpinned recognizer can reject an unexpected rustc, but never supply evidence.
-            require(compiler_argv(command, "rustc", target) is None, "unexpected unpinned rustc invocation")
+            # This broader recognizer only rejects; it never supplies compiler evidence.
+            # Cargo prints program paths without quoting, including relative paths and spaces.
+            require(re.search(r"""(?:^|[/\\\s'"])rustc(?:\.exe)?(?=$|[\s'"])""", command, re.IGNORECASE)
+                    is None, "unexpected unpinned rustc invocation")
             continue
         key, suffix = _compile_invocation(args, windows, workspace)
         invoked[key].append((index, args, suffix))
