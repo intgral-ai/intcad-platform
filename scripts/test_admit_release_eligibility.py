@@ -12,7 +12,7 @@ from admit_release_eligibility import artifact_transport, verify_archive
 from release_eligibility import (
     EligibilityError, RECOVERY_PARENTS, RECOVERY_SUITE, REPO_ID, SUPPLEMENTS, WORKFLOW_REF, commands, read_listings, reconcile,
 )
-from release_eligibility_build import BuildEvidenceError, normalized_closure
+from release_eligibility_build import BuildEvidenceError, normalized_closure, observe_compile_units
 from release_eligibility_policy import inventory_digest
 
 
@@ -111,6 +111,7 @@ class ArtifactTransportTests(unittest.TestCase):
                                  "debug_assertions": False, "overflow_checks": True}, "fresh": False,
                      "executable": f"{deps}/{name}{suffix}",
                      "filenames": [f"{deps}/{name}{suffix}"]}
+            packages[-1]["targets"] = [event["target"]]
             extern = f" --extern dependency={dependency}" if kind == "lib" else ""
             invocation = (f"     Running `{paths['rustc']} --crate-name {name} --edition=2024 {crate}/{file} "
                           f"--test -C opt-level=1 -C debuginfo=line-tables-only -C overflow-checks=on "
@@ -135,16 +136,17 @@ class ArtifactTransportTests(unittest.TestCase):
                             ("doc-results.log", "--format --test-args pretty")):
             cold = stage == "doc-all.log"
             header = ((lib_compile("solidcraft_engine", "solidcraft-engine/src/lib.rs") if cold else "")
-                      + artifact(doc_library, not cold) + finished + "Doc-tests solidcraft_engine\n"
+                      + artifact(doc_library, not cold) + artifact(dep_event, True)
+                      + finished + "Doc-tests solidcraft_engine\n"
                       + f"     Running `{paths['rustdoc']} --crate-type lib --crate-name solidcraft_engine "
                         f"--test solidcraft-engine/src/lib.rs --test-run-directory {source}/solidcraft-engine "
-                        f"--target {self.target} --test-args {args}`")
+                        f"--target {self.target} --test-args {args} --extern dependency={dependency} -C embed-bitcode=no`")
             raw[stage] = (result(header, [], []) if stage == "doc-results.log"
                           else header + "\n0 tests, 0 benchmarks\n").encode()
         members = [p["id"] for p in packages]
         packages.append({"id": dep_pkg, "name": "dependency", "version": "1.0.0",
                          "source": "registry+https://github.com/rust-lang/crates.io-index",
-                         "manifest_path": dep_event["manifest_path"]})
+                         "manifest_path": dep_event["manifest_path"], "targets": [dep_event["target"]]})
         raw["metadata.json"] = json.dumps({
             "version": 1, "workspace_members": members, "packages": packages,
             "workspace_root": source, "target_directory": target_root, "build_directory": target_root,
@@ -187,10 +189,13 @@ class ArtifactTransportTests(unittest.TestCase):
                + "\n2026-12-05T19:10:00Z Platform compile paths: "
                + json.dumps(paths, sort_keys=True, separators=(",", ":")) + "\n")
 
-        def readback(record, joblog=log):
+        def readback(record, joblog=log, *, changes=None):
+            files = raw | (changes or {})
+            if changes:
+                record = record | {"files": {name: sha256(contents).hexdigest() for name, contents in files.items()}}
             blob = BytesIO()
             with ZipFile(blob, "w") as z:
-                for name, contents in raw.items():
+                for name, contents in files.items():
                     z.writestr(name, contents)
                 z.writestr("lane.json", json.dumps(record))
             archive = blob.getvalue()
@@ -225,11 +230,41 @@ class ArtifactTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(EligibilityError, "rustdoc toolchain differs"):
             readback(lane | {"tools": lane["tools"] | {"rustdoc": lane["tools"]["rustdoc"].replace(
                 self.target, "aarch64-apple-darwin")}})
+        doc_ignored = raw["doc-ignored.log"]
+        for label, stage, changed in (
+            ("dropped extern", "doc-ignored.log", doc_ignored.replace(f" --extern dependency={dependency}".encode(), b"")),
+            ("changed extern", "doc-ignored.log", doc_ignored.replace(b"--extern dependency=", b"--extern renamed=")),
+            ("changed codegen", "doc-results.log", raw["doc-results.log"].replace(b"embed-bitcode=no", b"embed-bitcode=yes")),
+        ):
+            with self.subTest(rustdoc=label), self.assertRaisesRegex(BuildEvidenceError, f"{stage}: rustdoc inputs differ"):
+                readback(lane, changes={stage: changed})
 
         selections = lane["measured"]["buildContext"]["compileSelections"]
+        dep_file = dep_event["target"]["src_path"].encode()
+        for alternate, forge_metadata, reason in (
+            (f"{dep_source}/src/unlisted.rs", False, "locked Cargo target"),
+            (f"{dep_source}/../../../../other/src/lib.rs", True, "source subtree"),
+        ):
+            changes = {stage: content.replace(dep_file, alternate.encode()) for stage, content in raw.items()
+                       if dep_file in content and (stage != "metadata.json" or forge_metadata)}
+            # Recompute the claimed registry digests from the matching tool and event records, so a stale
+            # summary cannot mask the missing source check at independent admission.
+            forged_packages, _ = normalized_closure(changes.get("metadata.json", raw["metadata.json"]))
+            registry, summaries = {}, []
+            for summary in selections:
+                stage = summary["stage"]
+                observed = observe_compile_units(changes.get(stage, raw[stage]), forged_packages, self.target,
+                                                 earlier=registry, workspace_root=source, target_root=target_root,
+                                                 rustc_path=paths["rustc"])
+                registry.update(observed)
+                summaries.append(summary | {"sha256": inventory_digest(sorted(observed.items()))})
+            measured = lane["measured"] | {"buildContext": lane["measured"]["buildContext"]
+                                                         | {"compileSelections": summaries}}
+            with self.subTest(source=alternate), self.assertRaisesRegex(BuildEvidenceError, reason):
+                readback(lane | {"measured": measured}, changes=changes)
         self.assertEqual([(row["stage"], row["units"], row["reused"]) for row in selections], [
             ("compile-native.log", 3, 0), ("native-all.log", 3, 3), ("native-ignored.log", 3, 3),
-            ("native-results.log", 3, 3), ("doc-all.log", 1, 0), ("doc-ignored.log", 1, 1), ("doc-results.log", 1, 1),
+            ("native-results.log", 3, 3), ("doc-all.log", 2, 1), ("doc-ignored.log", 2, 2), ("doc-results.log", 2, 2),
             ("compile-supplement-boolean.log", 1, 1), ("supplement-boolean.log", 1, 1),
             ("compile-supplement-bounds.log", 2, 2), ("supplement-bounds.log", 2, 2),
         ])

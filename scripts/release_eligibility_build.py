@@ -56,7 +56,8 @@ def normalized_closure(raw):
                 "kinds": sorted(edge["dep_kinds"], key=lambda k: (k["kind"] or "", k["target"] or "")),
             })
         dependencies.sort(key=lambda edge: (edge["name"], edge["package"]))
-        result[pid] = {"package": keys[pid], "features": features, "manifest": packages[pid]["manifest_path"]}
+        result[pid] = {"package": keys[pid], "features": features, "manifest": packages[pid]["manifest_path"],
+                       "targets": packages[pid].get("targets")}
         graph.append({"package": keys[pid], "features": features, "dependencies": dependencies})
     graph.sort(key=lambda node: node["package"])
     return result, inventory_digest({"members": sorted(keys[p] for p in members), "graph": graph})
@@ -367,6 +368,36 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
     return observations
 
 
+def validate_compile_sources(observations, packages, target, *, workspace_root, cargo_home):
+    """Bind observed unit sources to their package and Cargo's resolved target metadata."""
+    windows = target.endswith("-windows-msvc")
+    workspace = _compile_path(workspace_root, windows)
+    home = _compile_path(cargo_home, windows)
+    for observation in observations.values():
+        event = observation["event"]
+        package = packages[event["package_id"]]
+        origin = package["package"][0]
+        if origin == "workspace":
+            allowed = workspace
+        elif origin.startswith(("registry+", "sparse+")):
+            allowed = home / "registry" / "src"
+        elif origin.startswith("git+"):
+            allowed = home / "git" / "checkouts"
+        else:
+            raise BuildEvidenceError(f"unsupported source origin for Cargo package: {event['package_id']}")
+        item = event["target"]
+        source = _compile_path(item["src_path"], windows)
+        package_root = _compile_path(package["manifest"], windows).parent
+        require(package_root.is_relative_to(allowed) and source != package_root and source.is_relative_to(package_root),
+                f"compile unit is outside its package source subtree: {event['package_id']} {source}")
+        targets = package["targets"]
+        require(isinstance(targets, list) and sum(
+            isinstance(entry, dict) and entry.get("name") == item["name"] and entry.get("kind") == item["kind"]
+            and isinstance(entry.get("src_path"), str) and _compile_path(entry["src_path"], windows) == source
+            for entry in targets
+        ) == 1, f"compile unit does not match a unique locked Cargo target: {event['package_id']} {item['name']}")
+
+
 def matches_test_codegen(args):
     expected = {"opt-level": ["1"], "debuginfo": ["line-tables-only"],
                 "overflow-checks": ["on"], "debug-assertions": []}
@@ -424,6 +455,7 @@ def test_units(raw, packages, target, expected_suites, *, previously=None, obser
 
 def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--format", "pretty"),
                   rustdoc_path=None, workspace_root=None):
+    """Return each suite's decoded argv split around the approved libtest argument block."""
     events, _ = cargo_messages(raw)
     artifacts, paths = compiler_artifacts(events, packages if packages is not None else {})
     units = {}
@@ -466,7 +498,13 @@ def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--
                     and tuple(option_values(args, "--test-args")) == test_args,
                     "rustdoc cfg or test selection differs from the reviewed command")
             verify_extern_paths(args, paths)
-            units[suite] = inventory_digest(match[1])
+            indexes = option_indexes(args, "--test-args")
+            if indexes:
+                ends = [i + (2 if args[i] == "--test-args" else 1) for i in indexes]
+                require(ends[:-1] == indexes[1:], "rustdoc test arguments do not form one contiguous block")
+                units[suite] = (args[:indexes[0]], args[ends[-1]:])
+            else:
+                units[suite] = (args, [])
     require(units.keys() == expected_suites, "missing or unexpected rustdoc invocations")
     return units
 

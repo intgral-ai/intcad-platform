@@ -11,7 +11,7 @@ import re
 from eligibility_bounded_io import run_bounded
 from release_eligibility_build import (
     BuildEvidenceError, cargo_messages, normalized_closure, observe_compile_units, rustdoc_units, test_units,
-    verify_executed_binaries,
+    validate_compile_sources, verify_executed_binaries,
 )
 from release_eligibility_policy import ignored_dispositions, inventory_digest, verify_inventory
 from release_eligibility_results import reconcile_results, suite_header, verify_supplement
@@ -177,6 +177,8 @@ def replay_compile_selections(target, read, packages, paths):
             selection = observe_compile_units(raw, packages, target, earlier=registry,
                                               workspace_root=paths["source"], target_root=paths["target"],
                                               rustc_path=paths["rustc"])
+            validate_compile_sources(selection, packages, target, workspace_root=paths["source"],
+                                     cargo_home=paths["cargoHome"])
             events, _ = cargo_messages(raw)
             reused = sum(event["fresh"] for event in events if event["reason"] == "compiler-artifact")
             if file in reuse_of and (selection != observed[reuse_of[file]] or reused != len(selection)):
@@ -209,10 +211,18 @@ def reconcile(policy, target, read, paths):
                         observations=observations["compile-native.log"])
     for file in ("native-all.log", "native-ignored.log", "native-results.log"):
         verify_executed_binaries(read(file), native)
+    doc_inputs = None
     for kind, args in (("all", ("--list",)), ("ignored", ("--list", "--ignored")),
                        ("results", ("--format", "pretty"))):
-        docs = rustdoc_units(read(f"doc-{kind}.log"), target, listings["doc-all"].keys(), packages,
-                             test_args=args, rustdoc_path=paths["rustdoc"], workspace_root=paths["source"])
+        file = f"doc-{kind}.log"
+        inputs = rustdoc_units(read(file), target, listings["doc-all"].keys(), packages,
+                               test_args=args, rustdoc_path=paths["rustdoc"], workspace_root=paths["source"])
+        if doc_inputs is None:
+            doc_inputs = inputs
+        elif inputs != doc_inputs:
+            changed = ", ".join(sorted(suite for suite in inputs if inputs[suite] != doc_inputs[suite]))
+            raise BuildEvidenceError(f"{file}: rustdoc inputs differ from doc-all.log: {changed}")
+    docs = {suite: inventory_digest(argv) for suite, argv in doc_inputs.items()}
     recovery = outcomes["native"].get(RECOVERY_SUITE, {})
     require(all(recovery.get(case) == "passed" for case in RECOVERY_PARENTS),
             "recovery subprocess evidence is missing")
