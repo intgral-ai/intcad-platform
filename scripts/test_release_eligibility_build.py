@@ -39,6 +39,178 @@ def compile_log(*, fresh=False, features=None, with_rustc=True):
     return "\n".join(lines).encode()
 
 
+NATIVE_DEPS = f"/build/{TARGET}/ci/deps"
+SUFFIX = "-0123456789abcdef"
+GEOM_OUTPUTS = [f"{NATIVE_DEPS}/libsolidcraft_geom{SUFFIX}.{ext}" for ext in ("rmeta", "rlib")]
+PEER_OUTPUT = f"{NATIVE_DEPS}/libpeer-fedcba9876543210.rlib"
+
+
+def unit_event(name="solidcraft_geom", *, source="/candidate/geom/src/lib.rs", outputs=GEOM_OUTPUTS,
+               kind="lib", fresh=False, package=PACKAGE):
+    return {
+        "reason": "compiler-artifact", "package_id": package, "manifest_path": "/candidate/geom/Cargo.toml",
+        "target": {"name": name, "kind": [kind], "crate_types": ["bin" if kind == "custom-build" else kind],
+                   "src_path": source, "edition": "2024", "doc": True, "doctest": True, "test": True},
+        "profile": {**CI_PROFILE, "test": False}, "features": [], "filenames": outputs,
+        "executable": None, "fresh": fresh,
+    }
+
+
+def unit_command(name="solidcraft_geom", *, source="geom/src/lib.rs", out=NATIVE_DEPS,
+                 suffix=SUFFIX, target=TARGET, extern=""):
+    return (f"rustc --crate-name {name} --edition=2024 {source} --emit=dep-info,metadata,link "
+            f"-C extra-filename={suffix} --out-dir {out}" + (f" --target {target}" if target else "")
+            + (f" --extern {extern}" if extern else ""))
+
+
+def unit_log(*rows):
+    lines = [json.dumps(row) if isinstance(row, dict) else f"     Running `{row}`" for row in rows]
+    return "\n".join([*lines, '{"reason":"build-finished","success":true}']).encode()
+
+
+class CompileObservationTests(unittest.TestCase):
+    def observe(self, *rows, earlier=None, target=TARGET, workspace="/candidate"):
+        return release_eligibility_build.observe_compile_units(
+            unit_log(*rows), self.packages, target, earlier=earlier, workspace_root=workspace,
+        )
+
+    def setUp(self):
+        self.packages, _ = normalized_closure(metadata())
+
+    def test_cold_records_sorted_paths_event_and_decoded_argv(self):
+        event, command = unit_event(), unit_command()
+        event["features"] = ["first"]
+        self.packages[PACKAGE]["features"] = ["first"]
+        expected = {
+            (f"{NATIVE_DEPS}/libsolidcraft_geom{SUFFIX}.rlib", f"{NATIVE_DEPS}/libsolidcraft_geom{SUFFIX}.rmeta"): {
+                "event": {key: value for key, value in event.items() if key != "fresh"},
+                "argv": ["--crate-name", "solidcraft_geom", "--edition=2024", "geom/src/lib.rs",
+                         "--emit=dep-info,metadata,link", "-C", f"extra-filename={SUFFIX}",
+                         "--out-dir", NATIVE_DEPS, "--target", TARGET],
+            },
+        }
+        self.assertEqual(self.observe(command, event), expected)
+
+    def test_fresh_replays_the_identical_registry_entry_only(self):
+        event = unit_event()
+        earlier = self.observe(unit_command(), event)
+        self.assertEqual(self.observe({**event, "fresh": True}, earlier=earlier), earlier)
+        for profile in ({**event["profile"], "opt_level": "3"}, {**event["profile"], "test": 0}):
+            with self.subTest(profile=profile), self.assertRaises(BuildEvidenceError):
+                self.observe({**event, "fresh": True, "profile": profile}, earlier=earlier)
+        with self.assertRaises(BuildEvidenceError):
+            self.observe({**event, "fresh": "true"}, earlier=earlier)
+
+    def test_rejects_missing_or_duplicate_compile_evidence(self):
+        event, command = unit_event(), unit_command()
+        for rows, diagnostic in (
+            ((command,), "orphan"),
+            ((event,), "no matching"),
+            ((command, command, event), "multiple matching"),
+            ((command, event, event), "overlap"),
+            ((command, "rustc @args", event), "unsupported"),
+            ((), "no compiler artifacts"),
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(BuildEvidenceError, diagnostic):
+                self.observe(*rows)
+
+    def test_compiler_name_as_an_absolute_wrapper_argument_does_not_count(self):
+        command = unit_command().replace("rustc ", "/toolchain/bin/rustc ", 1)
+        with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
+            self.observe("/tools/wrapper " + command, unit_event())
+
+    def test_rejects_empty_duplicate_or_overlapping_artifact_filenames(self):
+        for outputs, diagnostic in (([], "no output"), ([GEOM_OUTPUTS[0], GEOM_OUTPUTS[0]], "overlap"),
+                                    ([GEOM_OUTPUTS[0], f"{NATIVE_DEPS}/./" + GEOM_OUTPUTS[0].rsplit("/", 1)[1]],
+                                     "overlap")):
+            with self.subTest(outputs=outputs), self.assertRaisesRegex(BuildEvidenceError, diagnostic):
+                self.observe(unit_event(outputs=outputs))
+        with self.assertRaisesRegex(BuildEvidenceError, "overlap"):
+            self.observe(unit_event(), unit_event(outputs=[GEOM_OUTPUTS[0]]))
+
+    def test_one_invocation_cannot_satisfy_two_disjoint_artifact_events(self):
+        with self.assertRaisesRegex(BuildEvidenceError, "matched multiple"):
+            self.observe(unit_command(), *(unit_event(outputs=[path]) for path in GEOM_OUTPUTS))
+
+    def test_native_join_requires_source_directory_target_and_actual_filename_suffix(self):
+        for command in (
+            unit_command(name="other"),
+            unit_command(source="other/src/lib.rs"),
+            unit_command(out=NATIVE_DEPS.replace("/build/", "/different/")),
+            unit_command(target=None),
+            unit_command(target="aarch64-apple-darwin"),
+            unit_command().replace(f"--target {TARGET}", f"--target {TARGET} --target {TARGET}"),
+            unit_command(suffix="-fedcba9876543210"),
+            unit_command() + f" -C extra-filename={SUFFIX}",
+        ):
+            with self.subTest(command=command), self.assertRaises(BuildEvidenceError):
+                self.observe(command, unit_event())
+        with self.assertRaises(BuildEvidenceError):
+            bad_output = f"{NATIVE_DEPS}/libsolidcraft_geom{SUFFIX}0.rlib"
+            self.observe(unit_command(), unit_event(outputs=[GEOM_OUTPUTS[0], bad_output]))
+
+    def test_source_and_output_directory_are_compared_as_normalized_runner_paths(self):
+        normal = self.observe(unit_command(), unit_event())
+        via_dot_paths = self.observe(unit_command(source="geom/src/../src/lib.rs", out=NATIVE_DEPS + "/."),
+                                     unit_event())
+        self.assertEqual(list(normal), list(via_dot_paths))
+
+    def test_fresh_extern_must_be_in_the_current_selection(self):
+        peer = unit_event("peer", source="/candidate/geom/src/peer.rs", outputs=[PEER_OUTPUT])
+        command = unit_command("peer", source="geom/src/peer.rs", suffix="-fedcba9876543210")
+        geom = unit_event()
+        earlier = self.observe(command, peer, unit_command(extern=f"peer={PEER_OUTPUT}"), geom)
+        fresh_geom, fresh_peer = ({**event, "fresh": True} for event in (geom, peer))
+        self.assertEqual(self.observe(fresh_geom, fresh_peer, earlier=earlier), earlier)
+        with self.assertRaisesRegex(BuildEvidenceError, "extern is missing"):
+            self.observe(fresh_geom, earlier=earlier)
+        self.assertEqual(list(self.observe(fresh_peer, earlier=earlier)), [(PEER_OUTPUT,)])
+
+    def test_fresh_output_from_an_unrelated_directory_is_not_previously_measured(self):
+        earlier = self.observe(unit_command(), unit_event())
+        with self.assertRaisesRegex(BuildEvidenceError, "cached artifact"):
+            self.observe(unit_event(outputs=[p.replace("/build/", "/other/") for p in GEOM_OUTPUTS], fresh=True),
+                         earlier=earlier)
+
+    def test_host_proc_macro_build_script_and_host_dependency_use_host_placement(self):
+        macro = unit_event("derive", source="/candidate/geom/src/lib.rs", kind="proc-macro",
+                           outputs=[f"/build/ci/deps/libderive{SUFFIX}.so"])
+        macro_cmd = unit_command("derive", out="/build/ci/deps", target=None)
+        host_dep = unit_event("peer", source="/candidate/geom/src/peer.rs",
+                              outputs=[f"/build/ci/deps/libpeer{SUFFIX}.rlib"])
+        peer_cmd = unit_command("peer", source="geom/src/peer.rs", out="/build/ci/deps", target=None)
+        script_dir = f"/build/ci/build/geom{SUFFIX}"
+        script = unit_event("build-script-build", source="/registry/geom/build.rs", kind="custom-build",
+                            outputs=[f"{script_dir}/build-script-build"])
+        script_cmd = unit_command("build_script_build", source="/registry/geom/build.rs", out=script_dir,
+                                  target=None)
+        measured = self.observe(macro_cmd, peer_cmd, script_cmd, macro, host_dep, script)
+        self.assertEqual(measured[(f"{script_dir}/build-script-build",)]["argv"][1], "build_script_build")
+        self.assertEqual(len(measured), 3)
+        for command, artifact in ((macro_cmd + f" --target {TARGET}", macro),
+                                  (script_cmd.replace(script_dir, script_dir + "0"), script),
+                                  (script_cmd.replace("/registry/geom/build.rs", "/other/geom/build.rs"), script),
+                                  (script_cmd.replace("build_script_build", "other_script"), script),
+                                  (script_cmd, {**script, "filenames": [f"{script_dir}/other-build"]})):
+            with self.subTest(command=command, artifact=artifact), self.assertRaises(BuildEvidenceError):
+                self.observe(command, artifact)
+
+    def test_windows_runner_paths_keep_drives_and_require_the_same_output_directory(self):
+        target = "x86_64-pc-windows-msvc"
+        deps = fr"D:\Build Space\{target}\ci\deps"
+        output = fr"{deps}\libsolidcraft_geom{SUFFIX}.rlib"
+        event = unit_event(source=r"C:\Candidate\geom\src\lib.rs", outputs=[output])
+        command = (r'C:\Program Files\Rust\bin\rustc.exe --crate-name solidcraft_geom --edition=2024 '
+                   fr'geom\src\lib.rs -C extra-filename={SUFFIX} --out-dir "{deps}" --target {target}')
+        observed = self.observe(command, event, target=target, workspace="C:/Candidate")
+        self.assertEqual(list(observed), [(f"D:/Build Space/{target}/ci/deps/libsolidcraft_geom{SUFFIX}.rlib",)])
+        self.assertEqual(next(iter(observed.values()))["event"]["filenames"], [output])
+        with self.assertRaises(BuildEvidenceError):
+            self.observe(command.replace("D:", "E:"), event, target=target, workspace="C:/Candidate")
+        with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
+            self.observe(r"E:\tools\wrapper.exe " + command, event, target=target, workspace="C:/Candidate")
+
+
 class BuildEvidenceTests(unittest.TestCase):
     def test_closure_normalizes_only_workspace_path_and_keeps_effective_features(self):
         _, before = normalized_closure(metadata())
