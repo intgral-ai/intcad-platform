@@ -16,6 +16,11 @@
       "x86_64-unknown-linux-gnu": 15947893405
     }
   },
+  "dependencyContexts": {
+    "aarch64-apple-darwin": "d2e7037f9f867f447027824993ece0f9261237cf335ee0679db75eeedfcc8159",
+    "x86_64-pc-windows-msvc": "70ffdac84bae58e753b495657c7cfc3ef168ace48039312c3b155f38c43c6c37",
+    "x86_64-unknown-linux-gnu": "0bfb7e0e7a91aa9f651409156f989e4358170843f1862f114b50e156e7f3e162"
+  },
   "targets": {
     "aarch64-apple-darwin": {
       "native-all": {"cases": 6746, "suites": 31, "sha256": "0eac47888674b3945a0966a97cc27a0c0e682f9057a2e0daa6c45accd2abee0e"},

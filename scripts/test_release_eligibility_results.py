@@ -28,6 +28,15 @@ class ReleaseResultsTests(unittest.TestCase):
                 reconcile_results({SUITE: ["foo::a", "foo::b"]}, {SUITE: ["foo::b"]},
                                   report(rows, passed=1, ignored=1))
 
+    def test_slow_test_warning_is_not_a_result_but_still_requires_one(self):
+        raw = report(["test foo::a ... ok"], passed=1, ignored=0)
+        progress = b"test foo::a has been running for over 60 seconds\n"
+        self.assertEqual(reconcile_results({SUITE: ["foo::a"]}, {SUITE: []},
+                                           raw.replace(b"test foo::a", progress + b"test foo::a")),
+                         {SUITE: {"foo::a": "passed"}})
+        with self.assertRaises(ResultError):
+            reconcile_results({SUITE: ["foo::a"]}, {SUITE: []}, raw.replace(b"test foo::a ... ok", progress))
+
     def test_required_supplement_never_uses_zero_cases_or_the_normal_ignored_row(self):
         verify_supplement(SUITE, "foo::a", report(["test foo::a ... ok"], passed=1, ignored=0, filtered=16))
         for raw in (report([], passed=0, ignored=0, filtered=16),

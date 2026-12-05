@@ -37,6 +37,7 @@ def parse_results(raw):
     suite = None
     announced = None
     rows = {}
+    progressing = set()
     for line in raw.decode("utf-8").splitlines():
         header = suite_header(line)
         if header is not None:
@@ -49,17 +50,23 @@ def parse_results(raw):
             require(suite is not None and announced is not None and case[1] not in rows,
                     "missing suite or duplicate result case")
             rows[case[1]] = "passed" if case[2] == "ok" else "ignored"
+        elif (progress := re.fullmatch(r"test (.+) has been running for over \d+ seconds", line)):
+            require(suite is not None and announced is not None, "test progress outside a running suite")
+            progressing.add(progress[1])
         elif line.startswith("test result:"):
             summary = SUMMARY.fullmatch(line)
             require(suite is not None and summary is not None, "failed or malformed test summary")
             passed, failed, ignored, measured, omitted = map(int, summary.groups())
             totals = Counter(rows.values())
             require(announced == len(rows) and passed == totals["passed"] and ignored == totals["ignored"]
-                    and failed == measured == 0, "suite results disagree with test counts")
+                    and failed == measured == 0
+                    and all(rows.get(case) == "passed" for case in progressing),
+                    "suite results disagree with test counts")
             suites[suite], filtered[suite] = rows, omitted
             suite = None
             announced = None
             rows = {}
+            progressing.clear()
         elif line.startswith("test "):
             raise ResultError("failed or unrecognized runtime case outcome")
     require(suite is None and suites, "no complete test result or unfinished suite")

@@ -8,14 +8,17 @@ from pathlib import Path
 import platform
 import re
 
+from eligibility_bounded_io import run_bounded
+from release_eligibility_build import normalized_closure, rustdoc_units, test_units, verify_executed_binaries
 from release_eligibility_policy import ignored_dispositions, verify_inventory
 from release_eligibility_results import reconcile_results, suite_header, verify_supplement
 from release_test_inventory import (
-    LOCK, SOURCE, TARGETS, TREE, capture, check_runtime, check_source, query, source_facts, stages,
+    LOCK, SOURCE, TARGETS, TREE, check_runtime, check_source, query, source_facts, stages,
 )
 
 
 REPO_ID = 1472230006
+EVIDENCE_LIMIT = 64 * 1024 * 1024
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/release-eligibility.yml@refs/heads/main"
 SUPPLEMENTS = {
     "supplement-boolean.log": ("boolean_props [tests/boolean_props.rs]", "crossing_cylinders_union_moved_far",
@@ -46,11 +49,14 @@ def commands(target):
     base = ("cargo", "test", "--locked", "--offline", "--profile", "ci")
     native = ("--workspace", "--lib", "--tests", "--target", target)
     docs = ("--workspace", "--doc", "--target", target)
-    order["compile-native.log"] = (*base, *native, "--no-run", "--verbose")
+    verbose = ("--verbose", "--message-format=json-render-diagnostics")
+    order["compile-native.log"] = (*base, *native, "--no-run", *verbose)
     order.update(stages(target)[2:])
     for kind, selection in (("native", native), ("doc", docs)):
-        order[f"{kind}-results.log"] = (*base, *selection, "--no-fail-fast", "--", "--format", "pretty")
+        order[f"{kind}-results.log"] = (*base, *selection, "--no-fail-fast",
+                                         *(verbose if kind == "doc" else ()), "--", "--format", "pretty")
     for file, (_, case, selection) in SUPPLEMENTS.items():
+        order["compile-" + file] = (*base, *selection, "--target", target, "--no-run", *verbose)
         order[file] = (*base, *selection, "--target", target, "--", case, "--ignored", "--exact")
     return order
 
@@ -91,13 +97,23 @@ def reconcile(policy, target, read):
             "required supplements do not match the reviewed scope")
     outcomes = {kind: reconcile_results(listings[kind + "-all"], listings[kind + "-ignored"],
                                         read(kind + "-results.log")) for kind in ("native", "doc")}
+    packages, graph = normalized_closure(read("metadata.json"))
+    require(graph == policy["dependencyContexts"][target], "locked Cargo closure differs from policy")
+    native = test_units(read("compile-native.log"), packages, target, listings["native-all"].keys())
+    verify_executed_binaries(read("native-results.log"), native)
+    docs = rustdoc_units(read("doc-results.log"), target, listings["doc-all"].keys(), packages)
     recovery = outcomes["native"].get(RECOVERY_SUITE, {})
     require(all(recovery.get(case) == "passed" for case in RECOVERY_PARENTS),
             "recovery subprocess evidence is missing")
+    contexts = {}
     for file, (suite, case, _) in SUPPLEMENTS.items():
+        compiled = test_units(read("compile-" + file), packages, target, {suite}, previously=native)
+        verify_executed_binaries(read(file), compiled)
         verify_supplement(suite, case, read(file))
+        contexts[file] = compiled
     return {
         "outcomes": outcomes,
+        "buildContext": {"lockedClosureSha256": graph, "native": native, "docs": docs, "supplements": contexts},
         "supplements": {file: {"suite": suite, "case": case, "status": "passed"}
                         for file, (suite, case, _) in SUPPLEMENTS.items()},
         "recoveryParentProofs": list(RECOVERY_PARENTS),
@@ -127,6 +143,16 @@ def read_policy(control):
     return policy, sha256(raw).hexdigest()
 
 
+def capture(command, source, env, path, *, merge_stderr, limit):
+    with path.open("xb") as stdout:
+        if merge_stderr:
+            code = run_bounded(command, stdout=stdout, stderr=stdout, limit=limit, cwd=source, env=env)
+        else:
+            with path.with_suffix(".stderr.log").open("xb") as stderr:
+                code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
+    require(code == 0, f"{path.name} failed with exit {code}")
+
+
 def collect(source, output, target, env):
     control = Path(__file__).resolve().parent.parent
     context = check_controller(env, query(control, "git", "rev-parse", "HEAD"))
@@ -151,8 +177,9 @@ def collect(source, output, target, env):
     for file, command in commands(target).items():
         if file == "native-results.log":
             verify_inventory(policy, target, read_listings(read))
+        remaining = EVIDENCE_LIMIT - sum(p.stat().st_size for p in output.iterdir())
         capture(command, source, child | {"CARGO_NET_OFFLINE": "false" if file == "fetch.log" else "true"},
-                output / file, merge_stderr=file != "metadata.json")
+                output / file, merge_stderr=file != "metadata.json", limit=remaining)
     check_source(*source_facts(source))
     measured = reconcile(policy, target, read)
     record = {
@@ -166,7 +193,10 @@ def collect(source, output, target, env):
         "measured": measured,
         "files": {p.name: sha256(p.read_bytes()).hexdigest() for p in sorted(output.iterdir())},
     }
-    (output / "lane.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    raw = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
+    require(sum(p.stat().st_size for p in output.iterdir()) + len(raw) <= EVIDENCE_LIMIT,
+            "native evidence budget exceeded")
+    (output / "lane.json").write_bytes(raw)
 
 
 def aggregate(context, policy_sha256, receipts):

@@ -1,15 +1,18 @@
 """Test the provider transport and same-attempt qualification boundary."""
 
+from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 import json
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from admit_release_eligibility import artifact_transport, verify_archive
 from release_eligibility import (
     EligibilityError, RECOVERY_PARENTS, RECOVERY_SUITE, REPO_ID, SUPPLEMENTS, WORKFLOW_REF, commands, read_listings, reconcile,
 )
+from release_eligibility_build import BuildEvidenceError, normalized_closure
 from release_eligibility_policy import inventory_digest
 
 
@@ -42,6 +45,18 @@ class ArtifactTransportTests(unittest.TestCase):
             with self.subTest(job=job, artifact=meta["id"], log=log), self.assertRaises(EligibilityError):
                 artifact_transport(self.context, self.target, job, meta, log, raw)
 
+    def test_provider_expiry_works_with_python_310_isoformat(self):
+        class Python310Datetime(datetime):
+            @classmethod
+            def fromisoformat(cls, value):
+                if value.endswith("Z"):
+                    raise ValueError("Python 3.10 does not accept a trailing Z")
+                return super().fromisoformat(value)
+
+        with patch("admit_release_eligibility.datetime", Python310Datetime):
+            self.assertEqual(artifact_transport(self.context, self.target, self.job, self.metadata,
+                                                self.log, self.raw), self.metadata["digest"])
+
     def test_reconciles_actual_archive_members_and_rejects_fabricated_summary(self):
         native = {
             "boolean_props [tests/boolean_props.rs]": ("Running tests/boolean_props.rs (/deps/boolean_props-0123456789abcdef)",
@@ -66,10 +81,36 @@ class ArtifactTransportTests(unittest.TestCase):
         raw["native-results.log"] = "".join(result(header, [*ignored, *passed], ignored)
                                               for header, ignored, passed in native.values()).encode()
         raw["doc-all.log"] = raw["doc-ignored.log"] = b"Doc-tests solidcraft_engine\n0 tests, 0 benchmarks\n"
-        raw["doc-results.log"] = result("Doc-tests solidcraft_engine", [], []).encode()
+        finished = '{"reason":"build-finished","success":true}\n'
+        raw["doc-results.log"] = result(
+            finished + "Doc-tests solidcraft_engine\n     Running `rustdoc --crate-name solidcraft_engine "
+            f"--test src/lib.rs --target {self.target}`", [], []).encode()
+        packages, build_units = [], {}
+        for suite, (name, source, crate) in zip(native, (
+            ("boolean_props", "tests/boolean_props.rs", "solidcraft-kernel"),
+            ("solidcraft_engine", "src/lib.rs", "solidcraft-engine"),
+        ), strict=True):
+            pkg = f"path+file:///candidate/{crate}#{crate}@0.1.3"
+            packages.append({"id": pkg, "name": crate, "version": "0.1.3", "source": None,
+                             "manifest_path": f"/candidate/{crate}/Cargo.toml"})
+            event = {"reason": "compiler-artifact", "package_id": pkg, "features": [],
+                     "target": {"name": name, "kind": ["test"], "src_path": f"/candidate/{crate}/{source}"},
+                     "profile": {"test": True}, "fresh": False,
+                     "executable": f"/deps/{name}-0123456789abcdef"}
+            invocation = f"     Running `rustc --crate-name {name} --test --target {self.target}`\n"
+            build_units[suite] = (event, invocation)
+        raw["metadata.json"] = json.dumps({
+            "version": 1, "workspace_members": [p["id"] for p in packages], "packages": packages,
+            "resolve": {"nodes": [{"id": p["id"], "features": [], "deps": []} for p in packages]},
+        }).encode()
+        raw["compile-native.log"] = ("".join(cmd + json.dumps(unit) + "\n"
+                                               for unit, cmd in build_units.values()) + finished).encode()
         for file, (suite, case, _) in SUPPLEMENTS.items():
             raw[file] = result(native[suite][0], [case], [], 1).encode()
+            unit, _ = build_units[suite]
+            raw["compile-" + file] = (json.dumps(unit | {"fresh": True}) + "\n" + finished).encode()
         policy = {"source": {"revision": "fixture"},
+                  "dependencyContexts": {self.target: normalized_closure(raw["metadata.json"])[1]},
                   "targets": {self.target: {stage: {"sha256": inventory_digest(suites), "suites": len(suites),
                                                    "cases": sum(map(len, suites.values()))}
                                             for stage, suites in read_listings(raw.__getitem__).items()}},
@@ -102,3 +143,6 @@ class ArtifactTransportTests(unittest.TestCase):
         self.assertEqual(readback(lane)["conclusion"], "success")
         with self.assertRaisesRegex(EligibilityError, "result evidence differs"):
             readback(lane | {"measured": {"outcomes": {}}})
+        raw["compile-native.log"] = b"fixture"
+        with self.assertRaisesRegex(BuildEvidenceError, "missing successful Cargo build event"):
+            readback(lane | {"files": lane["files"] | {"compile-native.log": sha256(raw["compile-native.log"]).hexdigest()}})

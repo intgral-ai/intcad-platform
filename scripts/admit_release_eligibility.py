@@ -8,11 +8,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 from zipfile import BadZipFile, ZipFile
 
+from eligibility_bounded_io import run_bounded
 from release_eligibility import (
-    REPO_ID, TARGETS, WORKFLOW_REF, aggregate, check_controller, commands, read_policy, reconcile, require,
+    EVIDENCE_LIMIT, REPO_ID, TARGETS, WORKFLOW_REF, aggregate, check_controller, commands, read_policy, reconcile, require,
 )
 from release_test_inventory import RUST_COMMIT, query
 
@@ -20,7 +20,6 @@ from release_test_inventory import RUST_COMMIT, query
 API = "repos/intgral-ai/intcad-platform/actions"
 JOB_PREFIX = "Native regression ("
 GATE_JOB = "Bind three native results"
-ARTIFACT_LIMIT = 64 * 1024 * 1024
 IMAGE_NAMES = {
     "ubuntu22": ("ubuntu-22.04",), "macos15": ("macos-15-arm64",),
     "win25": ("windows-2025",), "win25-vs2026": ("windows-2025", "windows-2025-vs2026"),
@@ -33,6 +32,9 @@ def artifact_name(context, target):
 
 def artifact_transport(context, target, job, artifact, joblog, raw):
     _, _, expected_label, _ = TARGETS[target]
+    expires = artifact["expires_at"]
+    if expires.endswith("Z"):
+        expires = expires[:-1] + "+00:00"
     require(job["name"] == f"{JOB_PREFIX}{target})" and job["labels"] == [expected_label]
             and job["run_id"] == context["runId"] and job["run_attempt"] == context["runAttempt"] == 1
             and job["status"] == "completed" and job["conclusion"] == "success",
@@ -42,12 +44,12 @@ def artifact_transport(context, target, job, artifact, joblog, raw):
                 "id": context["runId"], "repository_id": REPO_ID, "head_repository_id": REPO_ID,
                 "head_branch": "main", "head_sha": context["controlSha"],
             } and artifact["expired"] is False
-            and datetime.fromisoformat(artifact["expires_at"]) > datetime.now(timezone.utc),
+            and datetime.fromisoformat(expires) > datetime.now(timezone.utc),
             "artifact scope or retention mismatch")
     require(re.search(rf"\bArtifact ID is {artifact['id']}\b", joblog), "job did not report that artifact upload")
     digest = "sha256:" + sha256(raw).hexdigest()
     require(artifact["digest"] == digest and artifact["size_in_bytes"] == len(raw)
-            and len(raw) <= ARTIFACT_LIMIT, "archive bytes do not match the provider digest and size")
+            and len(raw) <= EVIDENCE_LIMIT, "archive bytes do not match the provider digest and size")
     return digest
 
 
@@ -56,7 +58,7 @@ def verify_archive(context, policy, pin, target, job, artifact, joblog, raw):
     with ZipFile(BytesIO(raw)) as z:
         names = set(commands(target)) | {"metadata.stderr.log"}
         require(len(z.namelist()) == len(names) + 1 and set(z.namelist()) == names | {"lane.json"}
-                and sum(entry.file_size for entry in z.infolist()) <= ARTIFACT_LIMIT,
+                and sum(entry.file_size for entry in z.infolist()) <= EVIDENCE_LIMIT,
                 "native archive membership or expanded size is invalid")
         record = z.read("lane.json")
         lane = json.loads(record)
@@ -92,10 +94,12 @@ def verify_archive(context, policy, pin, target, job, artifact, joblog, raw):
     }
 
 
-def provider(path):
-    result = subprocess.run(("gh", "api", "--allow-escape-sequences", f"{API}/{path}"), capture_output=True)
-    require(result.returncode == 0, "provider read failed")
-    return result.stdout
+def provider(path, *, limit=1024 * 1024):
+    stdout, stderr = BytesIO(), BytesIO()
+    status = run_bounded(("gh", "api", "--allow-escape-sequences", f"{API}/{path}"),
+                         stdout=stdout, stderr=stderr, limit=limit)
+    require(status == 0, "provider read failed")
+    return stdout.getvalue()
 
 
 def provider_json(path):
@@ -126,12 +130,13 @@ def admit(context, policy, pin, output):
         artifact = by_artifact[artifact_name(context, target)]
         aid, jid = artifact["id"], job["id"]
         require(type(aid) is int and aid > 0 and type(jid) is int and jid > 0
-                and 0 < artifact["size_in_bytes"] <= ARTIFACT_LIMIT, "invalid provider identity or size")
+                and 0 < artifact["size_in_bytes"] <= EVIDENCE_LIMIT, "invalid provider identity or size")
         meta = provider_json(f"artifacts/{aid}")
         require(all(meta[k] == artifact[k] for k in ("id", "name", "digest", "size_in_bytes", "expired", "expires_at")),
                 "provider by-ID artifact metadata differs")
         log = provider(f"jobs/{jid}/logs").decode("utf-8", errors="replace")
-        receipts.append(verify_archive(context, policy, pin, target, job, meta, log, provider(f"artifacts/{aid}/zip")))
+        archive = provider(f"artifacts/{aid}/zip", limit=meta["size_in_bytes"])
+        receipts.append(verify_archive(context, policy, pin, target, job, meta, log, archive))
     record = aggregate(context, pin, receipts)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(record, stream, sort_keys=True, indent=2)
