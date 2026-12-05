@@ -46,6 +46,13 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(put["Body"]).hexdigest(), DIGEST)
         self.assertEqual(result["object"], self.receipt["objects"][0])
 
+    def test_build_only_returns_admitted_raw_bytes_without_provider(self):
+        result = driver.build_candidate(self.root, WORKFLOW, 41, self.build)
+        self.assertEqual(result.object, self.receipt["objects"][0])
+        self.assertEqual(result.data, OBJ)
+        self.assertEqual(json.loads(result.receipt), self.receipt)
+        self.assertEqual(self.events, ["build"])
+
     def test_damaged_or_linked_build_output_never_requests_sessions(self):
         for linked in (False, True):
             self.events = []

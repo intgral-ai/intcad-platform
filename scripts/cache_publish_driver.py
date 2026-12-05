@@ -1,6 +1,7 @@
 """Trusted handoff from a completed isolated Platform build to the publisher."""
 
 from contextlib import ExitStack
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -15,6 +16,15 @@ from cache_publish import PublishError, _admit, _strict_json, publish_seed, requ
 RECEIPT_LIMIT = 64 * 1024
 DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+@dataclass(frozen=True)
+class Candidate:
+    receipt: bytes
+    receipt_sha256: str
+    prefix: str
+    object: dict
+    data: bytes
 
 
 def isolated_command(root):
@@ -137,7 +147,7 @@ def _read_object(root_fd):
             "sha256": hashlib.sha256(data).hexdigest()}, data
 
 
-def run_publish(root, workflow_sha, run, build, sessions):
+def build_candidate(root, workflow_sha, run, build):
     """Read bounded immutable copies after the build and before requesting sessions.
 
     The trusted caller owns the parent of root and must ensure that build()
@@ -160,5 +170,11 @@ def run_publish(root, workflow_sha, run, build, sessions):
     digest = hashlib.sha256(receipt).hexdigest()
     prefix, _, admitted = _admit(receipt, digest, workflow_sha, run, data)
     require(admitted == obj, "receipt stock key differs from build object")
-    writer, reader = sessions(prefix, prefix + obj["suffix"])
-    return publish_seed(writer, reader, receipt, digest, workflow_sha, run, data)
+    return Candidate(receipt, digest, prefix, obj, data)
+
+
+def run_publish(root, workflow_sha, run, build, sessions):
+    candidate = build_candidate(root, workflow_sha, run, build)
+    writer, reader = sessions(candidate.prefix, candidate.prefix + candidate.object["suffix"])
+    return publish_seed(writer, reader, candidate.receipt, candidate.receipt_sha256,
+                        workflow_sha, run, candidate.data)

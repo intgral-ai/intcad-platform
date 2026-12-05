@@ -1,9 +1,9 @@
-name: Platform cache publication admission
+name: Platform cache publication qualification
 
 on:
   workflow_dispatch:
 
-# Admission only. No OIDC, provider credentials, PUT, or raw artifact upload
+# Build qualification only. No OIDC, provider credentials, PUT, or raw artifact upload
 # until the exact-role transfer and hosted build are independently reviewed.
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
       github.run_attempt == 1 && vars.CACHE_PUBLISH_ENABLED == 'true'
     environment: platform-cache-publication
     runs-on: ubuntu-22.04
-    timeout-minutes: 3
+    timeout-minutes: 12
     env:
       CACHE_PUBLISH_ENABLED: ${{ vars.CACHE_PUBLISH_ENABLED }}
       CACHE_PUBLISH_APPROVED_SHA: ${{ vars.CACHE_PUBLISH_APPROVED_SHA }}
@@ -48,3 +48,14 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -EB scripts/cache_publish_entry.py --check-admission
+      - name: Stage public inputs and qualify the isolated build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          stage=$(mktemp -d "$RUNNER_TEMP/platform-cache.XXXXXXXX")
+          bash scripts/cache-fixture/stage-publisher.sh "$stage"
+          python3 -EB scripts/cache_publish_entry.py --build-only-stage "$stage"

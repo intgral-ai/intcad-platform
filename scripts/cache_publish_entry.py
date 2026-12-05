@@ -7,11 +7,15 @@ does not mint credentials or enable the workflow.
 
 import argparse
 import os
+from pathlib import Path
 import re
 
 from cache_publish import PublishError, require
+from cache_publish_driver import build_candidate, run_isolated_build
+from cache_publish_sessions import require_temporary_credentials
 
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/cache-publish.yml@refs/heads/main"
+QUALIFIED_SUFFIX = "3/2/d/32dad12969aa44dd19be21d397d58b4c37d0db0cb93a9b5bfcac5e90ce0691b1"
 
 
 def run_authorized(env, controller):
@@ -42,9 +46,7 @@ def run_authorized(env, controller):
 
 def s3_client(client, config, credentials):
     """Construct a regional S3 client from one explicit temporary session."""
-    fields = ("AccessKeyId", "SecretAccessKey", "SessionToken")
-    require(all(isinstance(credentials.get(key), str) and credentials[key] for key in fields),
-            "an explicit temporary cache session is required")
+    require_temporary_credentials(credentials)
     s3 = client(
         "s3", aws_access_key_id=credentials["AccessKeyId"],
         aws_secret_access_key=credentials["SecretAccessKey"], aws_session_token=credentials["SessionToken"],
@@ -66,11 +68,23 @@ def s3_client(client, config, credentials):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check a protected publication run without cloud access")
-    parser.add_argument("--check-admission", action="store_true", required=True)
-    parser.parse_args()
+    parser = argparse.ArgumentParser(description="Qualify a protected publication run without cloud access")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-admission", action="store_true")
+    mode.add_argument("--build-only-stage", type=Path)
+    args = parser.parse_args()
+
+    def controller(sha, run):
+        if args.check_admission:
+            print("Admission passed; no cloud operations enabled.")
+            return
+        result = build_candidate(args.build_only_stage, sha, run,
+                                 lambda root: run_isolated_build(root, sha, run))
+        require(result.object["suffix"] == QUALIFIED_SUFFIX, "isolated build changed the qualified stock key")
+        print(f"Isolated stock object verified locally ({result.object['bytes']} bytes); no cloud operations enabled.")
+
     try:
-        run_authorized(os.environ, lambda _sha, _run: print("Admission passed; no cloud operations enabled."))
+        run_authorized(os.environ, controller)
     except PublishError as error:
         parser.exit(1, f"{error}\n")
 
