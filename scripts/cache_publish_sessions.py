@@ -19,6 +19,10 @@ def require_temporary_credentials(credentials):
             "an explicit temporary cache session is required")
 
 
+def valid_role_arn(role):
+    return isinstance(role, str) and re.fullmatch(fr"arn:aws:iam::{OWNER}:role/[\w+=,.@/-]+", role, re.ASCII)
+
+
 def scoped_sessions(sts, make_client, token, write_role, read_role, run, prefix, key):
     """Issue two 15-minute sessions using an injected, trusted STS client."""
     require(type(run) is int and 0 < run < 10**20, "invalid cache producer run")
@@ -30,9 +34,7 @@ def scoped_sessions(sts, make_client, token, write_role, read_role, run, prefix,
     require(re.fullmatch(r"[a-f0-9]{64}", stock)
             and key == f"{prefix}{stock[0]}/{stock[1]}/{stock[2]}/{stock}",
             "invalid original cache key")
-    require(all(isinstance(role, str) and re.fullmatch(fr"arn:aws:iam::{OWNER}:role/[\w+=,.@/-]+",
-                                                       role, re.ASCII)
-                for role in (write_role, read_role)), "invalid owner-approved role")
+    require(all(valid_role_arn(role) for role in (write_role, read_role)), "invalid owner-approved role")
     require(isinstance(token, str) and bool(token), "missing protected workflow identity")
     resource = f"{BUCKET_ARN}/{key}"
 

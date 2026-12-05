@@ -60,7 +60,8 @@ def run_isolated_build(root, workflow_sha, run):
     """Run the staged build and generate its typed receipt after namespace exit."""
     with (root / "sandbox.log").open("xb") as log:
         subprocess.run(isolated_command(root), check=True, timeout=540,
-                       stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                       stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                       env={"PATH": "/usr/bin:/bin"})
     # Do not let the receipt generator follow paths written by the build.
     # Its inputs are bounded regular files copied after sandbox teardown.
     root_fd = os.open(root, DIR_FLAGS)
