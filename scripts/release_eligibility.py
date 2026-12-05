@@ -179,6 +179,10 @@ def collect(source, output, target, env):
     build.mkdir()
     child = dict(env, CARGO_HOME=str(home), CARGO_TARGET_DIR=str(build), CARGO_TERM_COLOR="never",
                  LC_ALL="C", LANG="C")
+    # Cargo's display uses its POSIX argument quoting on Windows if MSYSTEM exists.
+    # Use the native Windows display format for independent readback.
+    if target.endswith("-windows-msvc"):
+        child.pop("MSYSTEM", None)
     read = lambda name: (output / name).read_bytes()
     for file, command in commands(target).items():
         if file == "native-results.log":

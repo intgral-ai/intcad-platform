@@ -97,8 +97,10 @@ class ArtifactTransportTests(unittest.TestCase):
                      "target": {"name": name, "kind": ["test"], "src_path": f"/candidate/{crate}/{source}"},
                      "profile": {"test": True, "opt_level": "1", "debuginfo": "line-tables-only",
                                  "debug_assertions": False, "overflow_checks": True}, "fresh": False,
-                     "executable": f"/deps/{name}-0123456789abcdef"}
-            invocation = f"     Running `rustc --crate-name {name} --test --target {self.target}`\n"
+                     "executable": f"/deps/{name}-0123456789abcdef",
+                     "filenames": [f"/deps/{name}-0123456789abcdef"]}
+            invocation = (f"     Running `rustc --crate-name {name} --test -C opt-level=1 "
+                          f"-C debuginfo=line-tables-only -C overflow-checks=on --target {self.target}`\n")
             build_units[suite] = (event, invocation)
         raw["metadata.json"] = json.dumps({
             "version": 1, "workspace_members": [p["id"] for p in packages], "packages": packages,

@@ -3,6 +3,7 @@
 import json
 from pathlib import PurePosixPath
 import re
+import shlex
 
 from release_eligibility_policy import inventory_digest
 from release_eligibility_results import suite_header
@@ -70,22 +71,98 @@ def cargo_messages(raw):
     return events, invocations
 
 
-def flag(command, name, value=None):
-    argument = rf"\s+[\"']?{re.escape(value)}[\"']?" if value else ""
-    return re.search(rf"(?:^|\s){re.escape(name)}{argument}(?:\s|$)", command) is not None
+def windows_args(text):
+    """Decode the quoted or bare arguments printed by Cargo on native Windows."""
+    token = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|([^" \t]+))(?:[ \t]+|$)')
+    args = []
+    offset = 0
+    while offset < len(text):
+        match = token.match(text, offset)
+        require(match is not None, "malformed Windows compiler arguments")
+        quoted, bare = match.groups()
+        args.append(bare if quoted is None else re.sub(r'\\+(?="|$)', lambda m: "\\" * (len(m[0]) // 2), quoted))
+        offset = match.end()
+    return args
 
 
-def compiler(command, tool):
-    return re.search(rf"\b{tool}(?:\.exe)?[\"']?\s", command) is not None
+def compiler_argv(command, tool, target):
+    # Cargo escapes each argument, but prints the executable path verbatim.
+    program = rf"(?:(?:[A-Za-z]:[\\/]|/)(?:[^`]*?[\\/])?)?{re.escape(tool)}(?:\.exe)?"
+    match = re.fullmatch(rf"{program} ([-].*)", command)
+    if match is None:
+        return None
+    if target.endswith("-windows-msvc"):
+        return windows_args(match[1])
+    try:
+        return shlex.split(match[1])
+    except ValueError as exc:
+        raise BuildEvidenceError("malformed POSIX compiler arguments") from exc
+
+
+def option_indexes(args, name):
+    return [i for i, arg in enumerate(args) if arg == name or arg.startswith(name + "=")]
+
+
+def flag(args, name, value=None):
+    indices = option_indexes(args, name)
+    if len(indices) != 1:
+        return False
+    i, = indices
+    if value is None:
+        return args[i] == name
+    return args[i] == f"{name}={value}" or args[i:i + 2] == [name, value]
+
+
+def compiler_artifacts(events, packages):
+    artifacts = [event for event in events if event["reason"] == "compiler-artifact"]
+    for artifact in artifacts:
+        package = packages.get(artifact["package_id"])
+        require(package is not None and set(artifact["features"]) <= set(package["features"]),
+                "compiled dependency or feature is outside the locked resolution")
+    paths = {path.replace("\\", "/") for artifact in artifacts for path in artifact["filenames"]}
+    return artifacts, paths
+
+
+def verify_extern_paths(args, paths):
+    for index in option_indexes(args, "--extern"):
+        token = args[index]
+        operand = token.split("=", 1)[1] if token != "--extern" else (
+            args[index + 1] if index + 1 < len(args) else "")
+        if operand == "proc_macro":  # Provided by the pinned compiler's sysroot.
+            continue
+        name, sep, path = operand.partition("=")
+        require(name and sep and path.replace("\\", "/") in paths,
+                "compiler extern is missing its artifact in this Cargo selection")
+
+
+def matches_test_codegen(args):
+    expected = {"opt-level": ["1"], "debuginfo": ["line-tables-only"],
+                "overflow-checks": ["on"], "debug-assertions": []}
+    observed = {name: [] for name in expected}
+    for index, arg in enumerate(args):
+        if arg in {"-C", "--codegen"}:
+            value = args[index + 1] if index + 1 < len(args) else ""
+        elif arg.startswith("-C"):
+            value = arg[2:]
+        elif arg.startswith("--codegen="):
+            value = arg.removeprefix("--codegen=")
+        else:
+            continue
+        name, _, option = value.partition("=")
+        if name in observed:
+            observed[name].append(option)
+    return observed == expected
 
 
 def test_units(raw, packages, target, expected_suites, *, previously=None):
     events, invoked = cargo_messages(raw)
+    compilers = [args for command in invoked if (args := compiler_argv(command, "rustc", target)) is not None]
+    artifacts, paths = compiler_artifacts(events, packages)
+    for args in compilers:
+        verify_extern_paths(args, paths)
     units = {}
-    for artifact in (a for a in events if a["reason"] == "compiler-artifact"):
-        package = packages.get(artifact["package_id"])
-        require(package is not None and set(artifact["features"]) <= set(package["features"]),
-                "compiled dependency or feature is outside the locked resolution")
+    for artifact in artifacts:
+        package = packages[artifact["package_id"]]
         if not artifact["profile"]["test"] or artifact.get("executable") is None:
             continue
         require(artifact["profile"] == CI_TEST_PROFILE, "test unit differs from the reviewed ci profile")
@@ -104,10 +181,10 @@ def test_units(raw, packages, target, expected_suites, *, previously=None):
             require(previously is not None and previously.get(suite) == unit,
                     "cached test executable has no matching measured build context")
         else:
-            require(any(compiler(c, "rustc") and flag(c, "--crate-name", item["name"].replace("-", "_"))
-                        and flag(c, "--test") and (flag(c, "--target", target)
-                        or ("proc-macro" in item["kind"] and not flag(c, "--target")))
-                        for c in invoked), "test executable has no matching native rustc invocation")
+            require(any(flag(args, "--crate-name", item["name"].replace("-", "_"))
+                        and flag(args, "--test") and matches_test_codegen(args) and (flag(args, "--target", target)
+                        or ("proc-macro" in item["kind"] and not option_indexes(args, "--target")))
+                        for args in compilers), "test executable has no matching native rustc invocation")
         units[suite] = unit
     require(units.keys() == expected_suites, "missing or unexpected compiled test suites")
     return units
@@ -115,20 +192,18 @@ def test_units(raw, packages, target, expected_suites, *, previously=None):
 
 def rustdoc_units(raw, target, expected_suites, packages=None):
     events, _ = cargo_messages(raw)
-    if packages is not None:
-        for artifact in (a for a in events if a["reason"] == "compiler-artifact"):
-            package = packages.get(artifact["package_id"])
-            require(package is not None and set(artifact["features"]) <= set(package["features"]),
-                    "doctest dependency or feature is outside the locked resolution")
+    _, paths = compiler_artifacts(events, packages if packages is not None else {})
     units = {}
     suite = None
     for line in raw.decode("utf-8").splitlines():
         if line.lstrip().startswith("Doc-tests "):
             suite = suite_header(line)
-        elif (match := re.fullmatch(r"\s*Running `(.+)`", line)) and compiler(match[1], "rustdoc"):
-            require(suite is not None and suite not in units and flag(match[1], "--crate-name", suite)
-                    and flag(match[1], "--test") and flag(match[1], "--target", target),
+        elif (match := re.fullmatch(r"\s*Running `(.+)`", line)) and (
+                args := compiler_argv(match[1], "rustdoc", target)) is not None:
+            require(suite is not None and suite not in units and flag(args, "--crate-name", suite)
+                    and flag(args, "--test") and flag(args, "--target", target),
                     "rustdoc invocation does not belong to the exact native doc suite")
+            verify_extern_paths(args, paths)
             units[suite] = inventory_digest(match[1])
     require(units.keys() == expected_suites, "missing or unexpected rustdoc invocations")
     return units

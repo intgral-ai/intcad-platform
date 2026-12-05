@@ -4,6 +4,7 @@ import json
 import unittest
 
 from release_eligibility import EligibilityError, check_build_environment
+import release_eligibility_build
 from release_eligibility_build import (
     BuildEvidenceError, normalized_closure, rustdoc_units, test_units, verify_executed_binaries,
 )
@@ -30,8 +31,10 @@ def compile_log(*, fresh=False, features=None, with_rustc=True):
         "target": {"name": "solidcraft_geom", "kind": ["lib"], "src_path": "/candidate/geom/src/lib.rs"},
         "profile": CI_PROFILE, "features": features or [], "fresh": fresh,
         "executable": "/build/deps/solidcraft_geom-0123456789abcdef",
+        "filenames": ["/build/deps/solidcraft_geom-0123456789abcdef"],
     }
-    lines = ["     Running `rustc --crate-name solidcraft_geom crates/geom/src/lib.rs --test --target " + TARGET + "`"] if with_rustc else []
+    lines = ["     Running `rustc --crate-name solidcraft_geom crates/geom/src/lib.rs --test "
+             "-C opt-level=1 -C debuginfo=line-tables-only -C overflow-checks=on --target " + TARGET + "`"] if with_rustc else []
     lines.extend((json.dumps(cargo_event), '{"reason":"build-finished","success":true}'))
     return "\n".join(lines).encode()
 
@@ -91,3 +94,42 @@ class BuildEvidenceTests(unittest.TestCase):
         }.items():
             with self.subTest(key=key), self.assertRaises(EligibilityError):
                 check_build_environment({key: value})
+
+    def test_compiler_arguments_decode_cargo_windows_display(self):
+        command = (r'C:\Program Files\Rust\bin\rustc.exe --crate-name solidcraft_geom '
+                   r'--cfg "feature=\"exact\"" --out-dir "C:\Build Space\\"')
+        self.assertEqual(
+            release_eligibility_build.compiler_argv(command, "rustc", "x86_64-pc-windows-msvc"),
+            ["--crate-name", "solidcraft_geom", "--cfg", 'feature="exact"', "--out-dir", "C:\\Build Space\\"],
+        )
+
+    def test_native_test_does_not_accept_a_second_target_setting(self):
+        packages, _ = normalized_closure(metadata())
+        raw = compile_log().replace(TARGET.encode() + b"`", TARGET.encode() + b" --target aarch64-apple-darwin`")
+        with self.assertRaises(BuildEvidenceError):
+            test_units(raw, packages, TARGET, {"solidcraft_geom [src/lib.rs]"})
+
+    def test_build_command_must_start_with_the_compiler_not_encode_it_as_an_argument(self):
+        packages, _ = normalized_closure(metadata())
+        raw = compile_log().replace(b"Running `rustc", b"Running `echo rustc")
+        with self.assertRaises(BuildEvidenceError):
+            test_units(raw, packages, TARGET, {"solidcraft_geom [src/lib.rs]"})
+
+    def test_fresh_compiler_externs_require_dependency_artifacts_in_this_selection(self):
+        packages, _ = normalized_closure(metadata())
+        dependency = "registry+https://example.invalid/index#peer@1.0.0"
+        packages[dependency] = {"package": ["registry+https://example.invalid/index", "peer", "1.0.0"],
+                                "features": [], "manifest": "/registry/peer/Cargo.toml"}
+        event = {"reason": "compiler-artifact", "package_id": dependency, "features": [],
+                 "profile": {"test": False}, "filenames": ["/build/deps/libpeer.rlib"]}
+        raw = compile_log().replace(b"`\n{", b" --extern peer=/build/deps/libpeer.rlib`\n{")
+        test_units(json.dumps(event).encode() + b"\n" + raw, packages, TARGET, {"solidcraft_geom [src/lib.rs]"})
+        with self.assertRaises(BuildEvidenceError):
+            test_units(raw, packages, TARGET, {"solidcraft_geom [src/lib.rs]"})
+
+    def test_native_test_codegen_does_not_override_profile(self):
+        packages, _ = normalized_closure(metadata())
+        for suffix in (b"-Copt-level=3", b"-C opt-level=3", b"--codegen=opt-level=3", b"-Cdebug-assertions=on"):
+            with self.subTest(suffix=suffix), self.assertRaises(BuildEvidenceError):
+                raw = compile_log().replace(b"`\n{", b" " + suffix + b"`\n{")
+                test_units(raw, packages, TARGET, {"solidcraft_geom [src/lib.rs]"})
