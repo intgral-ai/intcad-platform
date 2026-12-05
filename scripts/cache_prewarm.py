@@ -60,6 +60,25 @@ def compile_context(metadata, artifacts, request):
             "invocation_sha256": hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()}
 
 
+def make_receipt(stats, lock, metadata, artifacts, request, run_id, workflow_sha, obj):
+    if run_id <= 0 or not re.fullmatch(r"[a-f0-9]{40}", workflow_sha):
+        raise ValueError("invalid run identity")
+    stats = stats["stats"]
+    if (stats["compile_requests"] != 1 or stats["cache_writes"] != 1
+        or stats["compilations"] != 1 or stats["cache_misses"]["counts"] != {"Rust": 1}
+        or stats["cache_hits"]["counts"] or stats["cache_errors"]["counts"]
+        or any(stats[name] for name in
+               ("cache_read_errors", "cache_write_errors", "cache_timeouts", "compile_fails"))):
+        raise ValueError("expected one clean producer miss and write")
+    return {
+        "schema": 1, "repository_id": 1472230006, "run_id": run_id, "attempt": 1,
+        "workflow_sha": workflow_sha, "platform_revision": PLATFORM_REV,
+        "lock_sha256": hashlib.sha256(lock).hexdigest(),
+        "rust": "1.99.1", "sccache": "0.18.0", "compile": compile_context(metadata, artifacts, request),
+        "objects": [obj],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     for arg in ("cache", "stats", "lock", "metadata", "artifacts", "request"):
@@ -67,25 +86,16 @@ def main():
     parser.add_argument("run_id", type=int)
     parser.add_argument("workflow_sha")
     args = parser.parse_args()
-    if args.run_id <= 0 or not re.fullmatch(r"[a-f0-9]{40}", args.workflow_sha):
-        parser.error("invalid run identity")
-    stats = json.loads(args.stats.read_text())["stats"]
-    if (stats["compile_requests"] != 1 or stats["cache_writes"] != 1
-        or stats["compilations"] != 1 or stats["cache_misses"]["counts"] != {"Rust": 1}
-        or stats["cache_hits"]["counts"] or stats["cache_errors"]["counts"]
-        or any(stats[name] for name in
-               ("cache_read_errors", "cache_write_errors", "cache_timeouts", "compile_fails"))):
-        parser.error("expected one clean producer miss and write")
-    context = compile_context(json.loads(args.metadata.read_text()),
-                              [json.loads(line) for line in args.artifacts.read_text().splitlines()],
-                              json.loads(args.request.read_text()))
-    print(json.dumps({
-        "schema": 1, "repository_id": 1472230006, "run_id": args.run_id, "attempt": 1,
-        "workflow_sha": args.workflow_sha, "platform_revision": PLATFORM_REV,
-        "lock_sha256": hashlib.sha256(args.lock.read_bytes()).hexdigest(),
-        "rust": "1.99.1", "sccache": "0.18.0", "compile": context,
-        "objects": [inventory(args.cache)],
-    }, sort_keys=True, separators=(",", ":")))
+    try:
+        receipt = make_receipt(
+            json.loads(args.stats.read_bytes()), args.lock.read_bytes(),
+            json.loads(args.metadata.read_bytes()),
+            [json.loads(line) for line in args.artifacts.read_text().splitlines()],
+            json.loads(args.request.read_bytes()), args.run_id, args.workflow_sha, inventory(args.cache),
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
 
 
 if __name__ == "__main__":
