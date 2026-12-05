@@ -118,6 +118,28 @@ class EntryTests(unittest.TestCase):
                 with self.assertRaisesRegex(PublishError, "OIDC claims"):
                     entry.publish_live(SimpleNamespace(), "a" * 40, 42, self.env)
 
+    @unittest.skipIf(Session is None, "botocore is required for send-boundary verification")
+    def test_sts_wrong_host_stops_before_oidc_token_can_be_sent(self):
+        sdk = Session()
+        create = sdk.create_client
+        transport = Mock()
+
+        def endpoint(service, **kwargs):
+            self.assertEqual(kwargs["endpoint_url"], "https://sts.eu-west-2.amazonaws.com")
+            self.assertEqual(kwargs["config"].proxies, {})
+            kwargs["endpoint_url"] = "https://127.0.0.1:8443"
+            client = create(service, **kwargs)
+            client._endpoint.http_session.send = transport
+            return client
+
+        candidate = SimpleNamespace(prefix=f"shared/d2/sccache/int1501/{'0' * 64}/run-42-1/",
+                                    object={"suffix": SUFFIX})
+        with (patch.object(entry, "github_token", return_value=self.claim_token()),
+              patch("botocore.session.Session", return_value=sdk), patch.object(sdk, "create_client", endpoint)):
+            with self.assertRaisesRegex(PublishError, "AWS destination"):
+                entry.publish_live(candidate, "a" * 40, 42, self.env)
+        transport.assert_not_called()
+
     @unittest.skipIf(Session is None, "botocore is required for live-adapter composition")
     def test_live_adapter_composes_one_platform_session_and_create_only_handoff(self):
         context = {"platform_revision": REV, "lock_sha256": "2" * 64, "compile": {
@@ -274,10 +296,15 @@ class EntryTests(unittest.TestCase):
         client, config = Mock(), Mock()
         credentials = {"AccessKeyId": "temporary-key", "SecretAccessKey": "secret", "SessionToken": "token"}
         self.assertIs(entry.s3_client(client, config, credentials), client.return_value)
-        config.assert_called_once_with(region_name="eu-west-2", retries={"mode": "standard", "total_max_attempts": 1},
-                                      connect_timeout=5, read_timeout=15, ignore_configured_endpoint_urls=True)
+        config.assert_called_once_with(
+            region_name="eu-west-2", retries={"mode": "standard", "total_max_attempts": 1},
+            connect_timeout=5, read_timeout=15, ignore_configured_endpoint_urls=True, proxies={},
+            use_fips_endpoint=False, use_dualstack_endpoint=False, s3={"addressing_style": "path"},
+        )
         client.assert_called_once_with("s3", aws_access_key_id="temporary-key", aws_secret_access_key="secret",
-                                       aws_session_token="token", config=config.return_value)
+                                       aws_session_token="token", config=config.return_value,
+                                       endpoint_url="https://s3.eu-west-2.amazonaws.com",
+                                       verify="/etc/ssl/certs/ca-certificates.crt")
         client.reset_mock()
         with self.assertRaises(PublishError):
             entry.s3_client(client, config, credentials | {"SessionToken": ""})
@@ -311,15 +338,16 @@ class EntryTests(unittest.TestCase):
                 thread.start()
                 try:
                     def client(*args, **kwargs):
-                        return Session().create_client(*args, **kwargs,
-                                                       endpoint_url=f"http://127.0.0.1:{server.server_port}")
+                        kwargs["endpoint_url"] = f"http://127.0.0.1:{server.server_port}"
+                        return Session().create_client(*args, **kwargs)
 
-                    writer = entry.s3_client(client, Config, {
-                        "AccessKeyId": "test", "SecretAccessKey": "local-test", "SessionToken": "fake",
-                    })
-                    with self.assertRaises((BotoCoreError, ClientError, PublishError)):
-                        writer.put_object(Bucket="loopback-bucket", Key="original", Body=b"object",
-                                          ContentLength=6, IfNoneMatch="*")
+                    with patch.object(entry, "require_aws_destination", return_value=None):
+                        writer = entry.s3_client(client, Config, {
+                            "AccessKeyId": "test", "SecretAccessKey": "local-test", "SessionToken": "fake",
+                        })
+                        with self.assertRaises((BotoCoreError, ClientError, PublishError)):
+                            writer.put_object(Bucket="loopback-bucket", Key="original", Body=b"object",
+                                              ContentLength=6, IfNoneMatch="*")
                     self.assertEqual(attempts, [b"object"])
                 finally:
                     server.shutdown()

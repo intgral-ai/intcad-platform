@@ -122,7 +122,7 @@ jobs:
           python3 -EB scripts/cache_publish_entry.py --check-admission
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap python3.10-venv
-          mkdir -m 700 "$RUNNER_TEMP/platform-cache-live"
+          mkdir -m 700 "$RUNNER_TEMP/platform-cache-live" "$RUNNER_TEMP/platform-cache-aws-home"
           bash scripts/cache-fixture/stage-publisher.sh "$RUNNER_TEMP/platform-cache-live"
           python3 -m venv "$RUNNER_TEMP/platform-cache-sdk"
           env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/platform-cache-live/fetch-home" \
@@ -130,9 +130,21 @@ jobs:
             install --no-cache-dir --index-url https://pypi.org/simple --require-hashes \
             --only-binary=:all: -r scripts/cache-fixture/publisher-requirements.txt
       - name: Compile offline and create pending Client readback
+        shell: bash
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/platform-cache-sdk/bin/python" -EB scripts/cache_publish_entry.py \
+          clean=(env -i PATH=/usr/bin:/bin "HOME=$RUNNER_TEMP/platform-cache-aws-home"
+            AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null BOTO_CONFIG=/dev/null
+            AWS_EC2_METADATA_DISABLED=true)
+          for name in GITHUB_REPOSITORY GITHUB_REPOSITORY_ID GITHUB_REF GITHUB_REF_PROTECTED \
+            GITHUB_WORKFLOW_REF GITHUB_EVENT_NAME GITHUB_RUN_ATTEMPT GITHUB_RUN_ID GITHUB_ACTOR_ID \
+            GITHUB_SHA GITHUB_WORKFLOW_SHA CACHE_PUBLISH_ENABLED CACHE_PUBLISH_LIVE_ENABLED \
+            CACHE_PUBLISH_APPROVED_SHA CACHE_PUBLISH_APPROVED_ACTOR_ID CACHE_PUBLISH_HOSTED_SHA \
+            CACHE_PUBLISH_AUTHORITY_SHA CACHE_PUBLISH_HOST_OIDC_BOUNDARY CACHE_PUBLISH_AUTHORITY_DIGEST \
+            ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN; do
+            clean+=("$name=${!name}")
+          done
+          "${clean[@]}" "$RUNNER_TEMP/platform-cache-sdk/bin/python" -EB scripts/cache_publish_entry.py \
             --publish-stage "$RUNNER_TEMP/platform-cache-live" \
             --receipt-dir "$RUNNER_TEMP/platform-cache-receipts"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

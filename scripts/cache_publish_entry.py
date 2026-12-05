@@ -3,6 +3,7 @@
 import argparse
 import base64
 import binascii
+from functools import partial
 import hashlib
 import json
 import os
@@ -19,6 +20,11 @@ WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/cache-publish.yml@r
 PLATFORM_SUBJECT = "repo:intgral-ai@317688259/intcad-platform@1472230006:ref:refs/heads/main"
 QUALIFIED_SUFFIX = "3/2/d/32dad12969aa44dd19be21d397d58b4c37d0db0cb93a9b5bfcac5e90ce0691b1"
 HOST_OIDC_BOUNDARY = "trusted-setup-v1"
+AWS_ENDPOINTS = {"sts": "sts.eu-west-2.amazonaws.com", "s3": "s3.eu-west-2.amazonaws.com"}
+SYSTEM_CA = "/etc/ssl/certs/ca-certificates.crt"
+AWS_SETTINGS = {"region_name": "eu-west-2", "retries": {"mode": "standard", "total_max_attempts": 1},
+                "connect_timeout": 5, "read_timeout": 15, "ignore_configured_endpoint_urls": True,
+                "proxies": {}, "use_fips_endpoint": False, "use_dualstack_endpoint": False}
 
 
 def run_authorized(env, controller):
@@ -109,14 +115,20 @@ def require_platform_claims(token, env, sha, run):
             "GitHub OIDC claims do not match the admitted Platform run")
 
 
+def require_aws_destination(service, request, **_kwargs):
+    target = urlsplit(request.url)
+    require(target.scheme == "https" and target.netloc == AWS_ENDPOINTS[service] and not target.fragment,
+            "unexpected AWS destination")
+
+
 def s3_client(client, config, credentials):
     """Construct a regional S3 client from one explicit temporary session."""
     require_temporary_credentials(credentials)
     s3 = client(
-        "s3", aws_access_key_id=credentials["AccessKeyId"],
+        "s3", endpoint_url=f"https://{AWS_ENDPOINTS['s3']}", verify=SYSTEM_CA,
+        aws_access_key_id=credentials["AccessKeyId"],
         aws_secret_access_key=credentials["SecretAccessKey"], aws_session_token=credentials["SessionToken"],
-        config=config(region_name="eu-west-2", retries={"mode": "standard", "total_max_attempts": 1},
-                      connect_timeout=5, read_timeout=15, ignore_configured_endpoint_urls=True),
+        config=config(s3={"addressing_style": "path"}, **AWS_SETTINGS),
     )
     # S3 region redirects use an independent botocore handler, not the
     # configured standard retry budget. Enforce the limit at the send boundary
@@ -128,6 +140,7 @@ def s3_client(client, config, credentials):
         require(not attempted, "a second cache PUT is forbidden")
         attempted = True
 
+    s3.meta.events.register_first("before-send.s3", partial(require_aws_destination, "s3"))
     s3.meta.events.register_first("before-send.s3.PutObject", single_put)
     return s3
 
@@ -142,10 +155,10 @@ def publish_live(candidate, sha, run, env):
 
     session = Session()
     sts = session.create_client(
-        "sts", config=Config(signature_version=UNSIGNED, region_name="eu-west-2",
-                             retries={"mode": "standard", "total_max_attempts": 1},
-                             connect_timeout=5, read_timeout=15, ignore_configured_endpoint_urls=True),
+        "sts", endpoint_url=f"https://{AWS_ENDPOINTS['sts']}", verify=SYSTEM_CA,
+        config=Config(signature_version=UNSIGNED, **AWS_SETTINGS),
     )
+    sts.meta.events.register_first("before-send.sts", partial(require_aws_destination, "sts"))
     writer = scoped_platform_writer(
         sts, lambda credentials: s3_client(session.create_client, Config, credentials),
         token, run, candidate.prefix, candidate.prefix + candidate.object["suffix"],
