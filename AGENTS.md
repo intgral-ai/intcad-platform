@@ -6,6 +6,14 @@ release or a grant of rights to redistribute assets.
 
 ## Shared: Find the applicable guidance
 
+- Start with Platform GitHub Issues and PRs for Platform tasks and evidence.
+  Use the [engineering workflow](https://github.com/intgral-ai/intcad-doc/blob/main/docs/system/repository-workflow.md)
+  with authorized access. Use Fast Path for clear, low-risk work and
+  Spec-driven Path when a separate design is needed.
+  Linear is for product coordination; authorized Docs holds maintained PRDs,
+  Specs, and Plans. Confirm scope, applicable design revision, and blockers.
+  Report access gaps privately. Keep restricted tasks, links, and evidence
+  private. Choose tools that satisfy the Platform checks below.
 - Check the remote, branch, full commit, and working-tree status before editing.
   Follow the instructions in the checkout you change.
 - Before changing documented behavior, open the
