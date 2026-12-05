@@ -153,20 +153,26 @@ def capture(command, source, env, path, *, merge_stderr, limit):
     require(code == 0, f"{path.name} failed with exit {code}")
 
 
+def check_build_environment(env):
+    for key in env:
+        name = key.upper()
+        if name == "CARGO_HOME":
+            continue  # Always replaced with a newly created directory.
+        require(not (name.startswith(("CARGO_", "RUSTC_", "RUSTDOC_"))
+                     or name in {"CARGO", "RUSTC", "RUSTDOC", "RUSTFLAGS", "RUSTDOCFLAGS"}),
+                f"unexpected compiler or Cargo override: {name}")
+
+
 def collect(source, output, target, env):
     control = Path(__file__).resolve().parent.parent
     context = check_controller(env, query(control, "git", "rev-parse", "HEAD"))
     policy, pin = read_policy(control)
     check_source(*source_facts(source))
+    check_build_environment(env)
     rustc, cargo, rustdoc = (query(source, "rustc", "-vV"), query(source, "cargo", "--version"),
                              query(source, "rustdoc", "--version"))
     distro = platform.freedesktop_os_release() if platform.system() == "Linux" else {}
     check_runtime(env, target, rustc, cargo, rustdoc, distro.get("ID"), distro.get("VERSION_ID"))
-    require(not any(value for key, value in env.items()
-                    if key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_")) or key in {
-                        "RUSTC", "RUSTDOC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                        "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
-                    }), "unexpected compiler or Cargo profile override")
     output.mkdir()
     home, build = (output.with_name(output.name + "-cargo"), output.with_name(output.name + "-target"))
     home.mkdir()

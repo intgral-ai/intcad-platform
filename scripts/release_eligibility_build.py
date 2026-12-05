@@ -8,6 +8,12 @@ from release_eligibility_policy import inventory_digest
 from release_eligibility_results import suite_header
 
 
+CI_TEST_PROFILE = {
+    "test": True, "opt_level": "1", "debuginfo": "line-tables-only",
+    "debug_assertions": False, "overflow_checks": True,
+}
+
+
 class BuildEvidenceError(ValueError):
     """Cargo did not supply the build evidence required for the selection."""
 
@@ -82,11 +88,12 @@ def test_units(raw, packages, target, expected_suites, *, previously=None):
                 "compiled dependency or feature is outside the locked resolution")
         if not artifact["profile"]["test"] or artifact.get("executable") is None:
             continue
+        require(artifact["profile"] == CI_TEST_PROFILE, "test unit differs from the reviewed ci profile")
         item = artifact["target"]
         path = PurePosixPath(item["src_path"].replace("\\", "/"))
         root = PurePosixPath(package["manifest"].replace("\\", "/")).parent
-        executable = PurePosixPath(artifact["executable"].replace("\\", "/")).name
-        stem, n = re.subn(r"-[0-9a-f]{16}(?:\.exe)?$", "", executable)
+        executable = artifact["executable"].replace("\\", "/")
+        stem, n = re.subn(r"-[0-9a-f]{16}(?:\.exe)?$", "", PurePosixPath(executable).name)
         suite = f"{stem} [{path.relative_to(root)}]"
         require(n == 1 and suite not in units, "duplicate or malformed test executable")
         unit = {
@@ -133,6 +140,6 @@ def verify_executed_binaries(raw, units):
         if (header := re.fullmatch(r"\s*Running (?:unittests )?.+ \((.+)\)", line)):
             suite = suite_header(line)
             require(suite not in observed, "test executable ran more than once")
-            observed[suite] = header[1].replace("\\", "/").rsplit("/", 1)[-1]
+            observed[suite] = header[1].replace("\\", "/")
     require(observed == {suite: unit["executable"] for suite, unit in units.items()},
             "executed binaries differ from measured builds")

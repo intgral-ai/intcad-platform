@@ -95,7 +95,8 @@ class ArtifactTransportTests(unittest.TestCase):
                              "manifest_path": f"/candidate/{crate}/Cargo.toml"})
             event = {"reason": "compiler-artifact", "package_id": pkg, "features": [],
                      "target": {"name": name, "kind": ["test"], "src_path": f"/candidate/{crate}/{source}"},
-                     "profile": {"test": True}, "fresh": False,
+                     "profile": {"test": True, "opt_level": "1", "debuginfo": "line-tables-only",
+                                 "debug_assertions": False, "overflow_checks": True}, "fresh": False,
                      "executable": f"/deps/{name}-0123456789abcdef"}
             invocation = f"     Running `rustc --crate-name {name} --test --target {self.target}`\n"
             build_units[suite] = (event, invocation)
