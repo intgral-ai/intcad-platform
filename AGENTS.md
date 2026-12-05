@@ -18,6 +18,10 @@ release or a grant of rights to redistribute assets.
   [Wiki design](https://intcad-doc-wiki-staging.up.railway.app/proposals/documentation-wiki-v1-design/)
   at `docs/proposals/documentation-wiki-v1-design.md`, including its
   supersession notice. A proposal is not implementation evidence.
+- Before writing or reviewing maintained technical documentation, read the
+  [documentation maintenance standard](https://github.com/intgral-ai/intcad-doc/blob/main/docs/system/repository-workflow.md#documentation-navigability-standard).
+  In the handoff, name the sections reviewed and evidence checked, and report
+  any gaps. If you cannot read the standard, say so; do not claim compliance.
 - In the private handoff, record the Docs source commit and the head SHA of
   any Docs PR you reviewed. If you cite the [hosted Wiki](https://intcad-doc-wiki-staging.up.railway.app/),
   separately record the revision you read from `/revision.txt` after sign-in.
