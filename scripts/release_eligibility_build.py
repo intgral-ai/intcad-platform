@@ -88,14 +88,16 @@ def windows_args(text):
     return args
 
 
-def compiler_argv(command, tool, target):
+def compiler_argv(command, tool, target, *, program=None):
     # Cargo escapes each argument, but prints the executable path verbatim.
     windows = target.endswith("-windows-msvc")
-    # A Windows drive path can include spaces (e.g. Program Files), but not
-    # another drive. POSIX toolchain paths in this format are space-free.
-    directory = r"[A-Za-z]:[\\/](?:[^:`\"\t]*?[\\/])?" if windows else r"/(?:[^\s`]*?/)?"
-    program = rf"(?:{directory})?{re.escape(tool)}(?:\.exe)?"
-    match = re.fullmatch(rf"{program}(?: (.*))?", command)
+    if program is not None:
+        executable = re.escape(program)
+    else:
+        # Legacy suite checks do not yet supply a pinned executable path.
+        directory = r"[A-Za-z]:[\\/](?:[^:`\"\t]*?[\\/])?" if windows else r"/(?:[^\s`]*?/)?"
+        executable = rf"(?:{directory})?{re.escape(tool)}(?:\.exe)?"
+    match = re.fullmatch(rf"{executable}(?: (.*))?", command)
     if match is None:
         return None
     text = match[1] or ""
@@ -167,8 +169,23 @@ def _codegen_options(args):
 
 def _compile_path(text, windows, *, root=None):
     # These are paths on the recording runner, not on the machine replaying the log.
-    path_type, normalize = (PureWindowsPath, ntpath.normpath) if windows else (PurePosixPath, posixpath.normpath)
-    path = path_type(str(text).replace("\\", "/"))
+    text = str(text)
+    require(text and "\0" not in text, "empty or invalid Cargo compiler path")
+    if windows:
+        path_type, normalize = PureWindowsPath, ntpath.normpath
+        path = path_type(text)
+        require(not path.anchor or re.fullmatch(r"[A-Za-z]:", path.drive),
+                f"unsupported Windows drive path: {text}")
+        # Refuse Win32 names that can alias other files after trimming or ADS lookup.
+        components = path.parts[1:] if path.anchor else path.parts
+        require(all(part == ".." or not (part.endswith((".", " ")) or re.search(r'[<>:"|?*]', part))
+                    for part in components),
+                f"ambiguous Windows path component: {text}")
+    else:
+        path_type, normalize = PurePosixPath, posixpath.normpath
+        require("\\" not in text, f"unsupported POSIX compiler path: {text}")
+        # Linux and macOS resolve repeated leading slashes as a single root.
+        path = path_type("/" + text.lstrip("/") if text.startswith("/") else text)
     if root is not None and not path.anchor:
         path = root / path
     require(path.is_absolute(), f"expected absolute Cargo compiler path: {text}")
@@ -181,29 +198,77 @@ def _compile_invocation(args, windows, workspace):
     require(len(args) >= 4 and args[0] == "--crate-name" and flag(args, "--crate-name", args[1])
             and args[2].startswith("--edition=") and args[3].endswith(".rs") and not args[3].startswith(("-", "@")),
             "unsupported Cargo rustc command prefix")
+    require(not any(arg.startswith("@") for arg in args), "unsupported rustc response-file argument")
     directories = option_values(args, "--out-dir")
     suffixes = [value.removeprefix("extra-filename=") for value in _codegen_options(args)
                 if value.startswith("extra-filename=")]
-    require(len(directories) == 1 and len(suffixes) == 1 and suffixes[0].startswith("-") and len(suffixes[0]) > 1,
+    require(len(directories) == 1 and len(suffixes) == 1 and re.fullmatch(r"-[0-9a-f]{16}", suffixes[0]),
             "rustc invocation needs one output directory and extra-filename suffix")
     key = (args[1], _compile_path(args[3], windows, root=workspace),
            _compile_path(directories[0], windows), tuple(option_values(args, "--target")))
     return key, suffixes[0]
 
 
-def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root):
+def _validate_compile_artifact(event):
+    item, profile = event.get("target"), event.get("profile")
+    require(isinstance(item, dict) and isinstance(item.get("name"), str)
+            and re.fullmatch(r"[\w-]+", item["name"], re.ASCII)
+            and isinstance(item.get("src_path"), str) and item["src_path"]
+            and isinstance(item.get("kind"), list) and len(item["kind"]) == 1
+            and item["kind"][0] in ("lib", "test", "proc-macro", "custom-build"),
+            "invalid Cargo compiler artifact target")
+    require(isinstance(profile, dict) and isinstance(profile.get("test"), bool)
+            and (item["kind"] != ["test"] or profile["test"])
+            and (item["kind"] != ["custom-build"] or not profile["test"]),
+            "invalid Cargo compiler artifact test profile")
+    require(isinstance(event.get("fresh"), bool), "compiler artifact has no boolean fresh flag")
+    require(isinstance(event.get("package_id"), str) and isinstance(event.get("features"), list)
+            and all(isinstance(feature, str) for feature in event["features"]),
+            "invalid Cargo compiler artifact package or features")
+    require(isinstance(event.get("filenames"), list) and event["filenames"]
+            and all(isinstance(name, str) and name for name in event["filenames"]),
+            "compiler artifact has no output filenames or invalid filenames")
+
+
+def _compile_output_names(crate, suffix, kind, test, runner):
+    if kind == "custom-build":
+        return {"build-script-build.exe" if runner == "windows-msvc" else "build-script-build"}
+    if test:
+        endings = {"linux-gnu": ("",), "apple-darwin": ("", ".dSYM"), "windows-msvc": (".exe", ".pdb")}
+        return {crate + suffix + ending for ending in endings[runner]}
+    if kind == "proc-macro":
+        if runner == "windows-msvc":
+            return {crate + suffix + ending for ending in (".dll", ".dll.lib", ".dll.exp", ".pdb")}
+        endings = (".dylib", ".dylib.dSYM") if runner == "apple-darwin" else (".so",)
+        return {"lib" + crate + suffix + ending for ending in endings}
+    return {"lib" + crate + suffix + ending for ending in (".rlib", ".rmeta")}
+
+
+def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root, target_root, rustc_path):
     """Map sorted tuples of slash-normalized output paths to ``event`` and ``argv``.
 
+    Pass the runner's isolated Cargo target root and exact displayed rustc path.
     ``earlier`` is a registry from previous observations on the same runner.
     Its entries may supply argv for identical fresh events, not selection members.
     """
     events, commands = cargo_messages(raw)
+    for event in events:
+        if event["reason"] == "compiler-artifact":
+            _validate_compile_artifact(event)
     artifacts, paths = compiler_artifacts(events, packages)
-    windows = target.endswith("-windows-msvc")
+    match = re.fullmatch(r"[a-z0-9_-]+-(linux-gnu|apple-darwin|windows-msvc)", target)
+    require(match is not None, f"unsupported Cargo compile target: {target}")
+    runner = match[1]
+    windows = runner == "windows-msvc"
     workspace = _compile_path(workspace_root, windows)
+    root = _compile_path(target_root, windows)
+    program = str(rustc_path)
+    require(_compile_path(program, windows).name == ("rustc.exe" if windows else "rustc"),
+            "expected an absolute pinned rustc path")
+
     invoked = defaultdict(list)
     for index, command in enumerate(commands):
-        args = compiler_argv(command, "rustc", target)
+        args = compiler_argv(command, "rustc", target, program=program)
         if args is not None:
             key, suffix = _compile_invocation(args, windows, workspace)
             invoked[key].append((index, args, suffix))
@@ -211,12 +276,11 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
     output_sets = {}
     claimed_paths = set()
     for event in artifacts:
-        filenames = tuple(sorted(path.replace("\\", "/") for path in event["filenames"]))
-        require(filenames, "compiler artifact has no output filenames")
-        outputs = {_compile_path(path, windows) for path in filenames}
-        require(len(outputs) == len(filenames) and claimed_paths.isdisjoint(outputs),
-                f"duplicate or overlapping compiler artifact outputs: {filenames}")
+        outputs = {_compile_path(path, windows) for path in event["filenames"]}
+        require(len(outputs) == len(event["filenames"]) and claimed_paths.isdisjoint(outputs),
+                f"duplicate or overlapping compiler artifact outputs: {event['filenames']}")
         claimed_paths.update(outputs)
+        filenames = tuple(sorted(path.as_posix() for path in outputs))
         output_sets[filenames] = (event, outputs)
 
     observations = {}
@@ -228,23 +292,19 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
         directories = {path.parent for path in outputs}
         require(len(directories) == 1, f"compiler artifact outputs span multiple directories: {filenames}")
         directory, = directories
-        custom_build = item["kind"] == ["custom-build"]
-        # Cargo uses [<target>/]<profile>/deps for these compile units and
-        # <profile>/build/<unit> for host build-script aliases.
-        if custom_build:
-            alias = "build-script-build.exe" if windows else "build-script-build"
-            require(item["name"] == "build-script-build" and {path.name for path in outputs} == {alias}
-                    and directory.parent.name == "build" and directory.parent.parent.parent.name != target,
+        kind, = item["kind"]
+        if kind == "custom-build":
+            require(item["name"] == "build-script-build" and directory.parent == root / "ci" / "build",
                     f"unsupported Cargo build-script output: {filenames}")
             native = False
         else:
-            native = directory.parent.parent.name == target
-            require(directory.name == "deps" and not (native and "proc-macro" in item["kind"]),
+            native = directory == root / target / "ci" / "deps"
+            require((native and kind != "proc-macro") or directory == root / "ci" / "deps",
                     f"unsupported Cargo compile output placement: {filenames}")
         key = (crate, source, directory, (target,) if native else ())
-        stems = {path.name.partition(".")[0] for path in outputs}
+        names = {path.name for path in outputs}
+        test = event["profile"]["test"]
 
-        require(isinstance(event.get("fresh"), bool), f"compiler artifact has no boolean fresh flag: {filenames}")
         measured = {name: value for name, value in event.items() if name != "fresh"}
         if event["fresh"]:
             prior = earlier.get(filenames) if earlier is not None else None
@@ -254,11 +314,11 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
                     f"cached artifact has no identical earlier measurement: {filenames}")
             args = prior["argv"]
             prior_key, suffix = _compile_invocation(args, windows, workspace)
-            require(prior_key == key and (custom_build or stems <= {crate + suffix, "lib" + crate + suffix}),
+            require(prior_key == key and names <= _compile_output_names(crate, suffix, kind, test, runner),
                     f"cached artifact differs from the earlier rustc invocation: {filenames}")
         else:
             matches = [(index, args) for index, args, suffix in invoked[key]
-                       if custom_build or stems <= {crate + suffix, "lib" + crate + suffix}]
+                       if names <= _compile_output_names(crate, suffix, kind, test, runner)]
             require(matches, f"no matching rustc invocation for compiler artifact: {filenames}")
             require(len(matches) == 1, f"multiple matching rustc invocations for compiler artifact: {filenames}")
             (index, args), = matches

@@ -40,6 +40,8 @@ def compile_log(*, fresh=False, features=None, with_rustc=True):
 
 
 NATIVE_DEPS = f"/build/{TARGET}/ci/deps"
+PINNED_RUSTC = "/toolchain/bin/rustc"
+WINDOWS_RUSTC = r"C:\Program Files\Rust\bin\rustc.exe"
 SUFFIX = "-0123456789abcdef"
 GEOM_OUTPUTS = [f"{NATIVE_DEPS}/libsolidcraft_geom{SUFFIX}.{ext}" for ext in ("rmeta", "rlib")]
 PEER_OUTPUT = f"{NATIVE_DEPS}/libpeer-fedcba9876543210.rlib"
@@ -58,7 +60,7 @@ def unit_event(name="solidcraft_geom", *, source="/candidate/geom/src/lib.rs", o
 
 def unit_command(name="solidcraft_geom", *, source="geom/src/lib.rs", out=NATIVE_DEPS,
                  suffix=SUFFIX, target=TARGET, extern=""):
-    return (f"rustc --crate-name {name} --edition=2024 {source} --emit=dep-info,metadata,link "
+    return (f"{PINNED_RUSTC} --crate-name {name} --edition=2024 {source} --emit=dep-info,metadata,link "
             f"-C extra-filename={suffix} --out-dir {out}" + (f" --target {target}" if target else "")
             + (f" --extern {extern}" if extern else ""))
 
@@ -70,8 +72,11 @@ def unit_log(*rows):
 
 class CompileObservationTests(unittest.TestCase):
     def observe(self, *rows, earlier=None, target=TARGET, workspace="/candidate"):
+        windows = target.endswith("-windows-msvc")
         return release_eligibility_build.observe_compile_units(
             unit_log(*rows), self.packages, target, earlier=earlier, workspace_root=workspace,
+            target_root=r"D:\Build Space" if windows else "/build",
+            rustc_path=WINDOWS_RUSTC if windows else PINNED_RUSTC,
         )
 
     def setUp(self):
@@ -108,16 +113,62 @@ class CompileObservationTests(unittest.TestCase):
             ((event,), "no matching"),
             ((command, command, event), "multiple matching"),
             ((command, event, event), "overlap"),
-            ((command, "rustc @args", event), "unsupported"),
+            ((command, f"{PINNED_RUSTC} @args", event), "unsupported"),
             ((), "no compiler artifacts"),
         ):
             with self.subTest(rows=rows), self.assertRaisesRegex(BuildEvidenceError, diagnostic):
                 self.observe(*rows)
 
     def test_compiler_name_as_an_absolute_wrapper_argument_does_not_count(self):
-        command = unit_command().replace("rustc ", "/toolchain/bin/rustc ", 1)
         with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
-            self.observe("/tools/wrapper " + command, unit_event())
+            self.observe("/tools/wrapper " + unit_command(), unit_event())
+
+    def test_response_file_after_valid_rustc_options_is_rejected(self):
+        for response in ("@args", "'@another args.txt'"):
+            with self.subTest(response=response), self.assertRaises(BuildEvidenceError):
+                self.observe(f"{unit_command()} {response}", unit_event())
+
+    def test_linux_double_slash_root_does_not_hide_an_overlapping_output(self):
+        path = GEOM_OUTPUTS[0]
+        with self.assertRaisesRegex(BuildEvidenceError, "overlap"):
+            self.observe(unit_command(), unit_event(outputs=[path]),
+                         unit_command(out="/" + NATIVE_DEPS), unit_event(outputs=["/" + path]))
+
+    def test_other_target_and_outside_root_are_not_host_placements(self):
+        for directory in ("/build/aarch64-apple-darwin/ci/deps", "/another/ci/deps"):
+            output = f"{directory}/libsolidcraft_geom{SUFFIX}.rlib"
+            with self.subTest(directory=directory), self.assertRaises(BuildEvidenceError):
+                self.observe(unit_command(out=directory, target=None), unit_event(outputs=[output]))
+
+    def test_native_output_requires_a_supported_exact_ending(self):
+        for ending in (".extra.rlib", ".rlib.extra", ".dylib", ".dll", ""):
+            output = f"{NATIVE_DEPS}/libsolidcraft_geom{SUFFIX}{ending}"
+            with self.subTest(ending=ending), self.assertRaises(BuildEvidenceError):
+                self.observe(unit_command(), unit_event(outputs=[output]))
+
+    def test_malformed_kind_and_profile_are_rejected_cold_and_cached(self):
+        for changed in (
+            {**unit_event(), "target": {**unit_event()["target"], "kind": "lib"}},
+            {**unit_event(), "profile": {**unit_event()["profile"], "test": 0}},
+        ):
+            with self.subTest(stage="cold", event=changed), self.assertRaises(BuildEvidenceError):
+                self.observe(unit_command(), changed)
+            old = {tuple(sorted(GEOM_OUTPUTS)): {
+                "event": {key: value for key, value in changed.items() if key != "fresh"},
+                "argv": unit_command().split()[1:],
+            }}
+            with self.subTest(stage="cached", event=changed), self.assertRaises(BuildEvidenceError):
+                self.observe({**changed, "fresh": True}, earlier=old)
+
+    def test_macos_proc_macro_accepts_dylib_but_not_linux_or_windows_outputs(self):
+        target = "aarch64-apple-darwin"
+        command = unit_command("derive", out="/build/ci/deps", target=None)
+        prefix = f"/build/ci/deps/libderive{SUFFIX}"
+        macro = unit_event("derive", kind="proc-macro", outputs=[prefix + ".dylib"])
+        self.assertEqual(list(self.observe(command, macro, target=target)), [(prefix + ".dylib",)])
+        for ending in (".so", ".dll", ".extra.dylib"):
+            with self.subTest(ending=ending), self.assertRaises(BuildEvidenceError):
+                self.observe(command, {**macro, "filenames": [prefix + ending]}, target=target)
 
     def test_rejects_empty_duplicate_or_overlapping_artifact_filenames(self):
         for outputs, diagnostic in (([], "no output"), ([GEOM_OUTPUTS[0], GEOM_OUTPUTS[0]], "overlap"),
@@ -168,7 +219,7 @@ class CompileObservationTests(unittest.TestCase):
 
     def test_fresh_output_from_an_unrelated_directory_is_not_previously_measured(self):
         earlier = self.observe(unit_command(), unit_event())
-        with self.assertRaisesRegex(BuildEvidenceError, "cached artifact"):
+        with self.assertRaisesRegex(BuildEvidenceError, "compile output placement"):
             self.observe(unit_event(outputs=[p.replace("/build/", "/other/") for p in GEOM_OUTPUTS], fresh=True),
                          earlier=earlier)
 
@@ -209,6 +260,42 @@ class CompileObservationTests(unittest.TestCase):
             self.observe(command.replace("D:", "E:"), event, target=target, workspace="C:/Candidate")
         with self.assertRaisesRegex(BuildEvidenceError, "no matching"):
             self.observe(r"E:\tools\wrapper.exe " + command, event, target=target, workspace="C:/Candidate")
+
+    def test_windows_wrapper_followed_by_relative_compiler_path_does_not_count(self):
+        target = "x86_64-pc-windows-msvc"
+        deps = fr"D:\Build Space\{target}\ci\deps"
+        event = unit_event(source=r"C:\Candidate\geom\src\lib.rs",
+                           outputs=[fr"{deps}\libsolidcraft_geom{SUFFIX}.rlib"])
+        args = (r'--crate-name solidcraft_geom --edition=2024 geom\src\lib.rs '
+                fr'-C extra-filename={SUFFIX} --out-dir "{deps}" --target {target}')
+        for program in (r"C:\Tools\wrapper.exe rustc.exe", r"C:\Tools\wrapper.exe .\rustc.exe",
+                        r"C:\Unpinned\rustc.exe", "rustc.exe"):
+            with self.subTest(program=program), self.assertRaisesRegex(BuildEvidenceError, "no matching"):
+                self.observe(f"{program} {args}", event, target=target, workspace="C:/Candidate")
+
+    def test_windows_artifact_aliases_do_not_add_outputs(self):
+        target = "x86_64-pc-windows-msvc"
+        deps = fr"D:\Build Space\{target}\ci\deps"
+        output = fr"{deps}\libsolidcraft_geom{SUFFIX}.rlib"
+        command = (r'C:\Program Files\Rust\bin\rustc.exe --crate-name solidcraft_geom --edition=2024 '
+                   fr'geom\src\lib.rs -C extra-filename={SUFFIX} --out-dir "{deps}" --target {target}')
+        for alias in (output + ".", output + " ", output.lower().replace("\\", "/")):
+            event = unit_event(source=r"C:\Candidate\geom\src\lib.rs", outputs=[output, alias])
+            with self.subTest(alias=alias), self.assertRaises(BuildEvidenceError):
+                self.observe(command, event, target=target, workspace="C:/Candidate")
+
+    def test_windows_proc_macro_accepts_named_import_library_not_unknown_extension(self):
+        target = "x86_64-pc-windows-msvc"
+        prefix = fr"D:\Build Space\ci\deps\derive{SUFFIX}"
+        outputs = [prefix + ending for ending in (".dll", ".dll.lib", ".pdb")]
+        event = unit_event("derive", kind="proc-macro", source=r"C:\Candidate\geom\src\lib.rs", outputs=outputs)
+        command = (r'C:\Program Files\Rust\bin\rustc.exe --crate-name derive --edition=2024 '
+                   fr'geom\src\lib.rs -C extra-filename={SUFFIX} --out-dir "D:\Build Space\ci\deps"')
+        measured = self.observe(command, event, target=target, workspace="C:/Candidate")
+        self.assertEqual(list(measured), [tuple(path.replace("\\", "/") for path in outputs)])
+        with self.assertRaises(BuildEvidenceError):
+            self.observe(command, {**event, "filenames": [prefix + ".dll.extra.lib"]},
+                         target=target, workspace="C:/Candidate")
 
 
 class BuildEvidenceTests(unittest.TestCase):
