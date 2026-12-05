@@ -17,9 +17,9 @@ RUST = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/release-test-inventory.yml@refs/heads/main"
 TARGETS = {
-    "x86_64-unknown-linux-gnu": ("Linux", "X64"),
-    "x86_64-pc-windows-msvc": ("Windows", "X64"),
-    "aarch64-apple-darwin": ("macOS", "ARM64"),
+    "x86_64-unknown-linux-gnu": ("Linux", "X64", "ubuntu-22.04", {"ubuntu22"}),
+    "x86_64-pc-windows-msvc": ("Windows", "X64", "windows-2025", {"win25", "win25-vs2026"}),
+    "aarch64-apple-darwin": ("macOS", "ARM64", "macos-15", {"macos15"}),
 }
 
 
@@ -57,9 +57,14 @@ def check_source(revision, tree, lock, status):
 
 
 def check_runtime(env, target, rustc, cargo, rustdoc, distro=None, version=None):
-    require(target in TARGETS and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and (env.get("RUNNER_OS"), env.get("RUNNER_ARCH")) == TARGETS[target],
+    require(target in TARGETS, "unsupported inventory target")
+    os_, arch, label, images = TARGETS[target]
+    require(env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and (env.get("RUNNER_OS"), env.get("RUNNER_ARCH")) == (os_, arch),
             "expected a native GitHub-hosted runner")
+    require(env.get("INVENTORY_RUNNER_LABEL") == label, "runner label does not match the target")
+    require(env.get("ImageOS") in images and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", env.get("ImageVersion", "")),
+            "runner image identity missing or mismatched")
     fields = dict(line.split(": ", 1) for line in rustc.splitlines() if ": " in line)
     require(fields.get("host") == target and fields.get("release") == RUST
             and fields.get("commit-hash") == RUST_COMMIT
@@ -153,7 +158,8 @@ def collect(source, output, target, env):
         "profile": "ci",
         "runner": {
             "environment": env["RUNNER_ENVIRONMENT"], "os": env["RUNNER_OS"], "arch": env["RUNNER_ARCH"],
-            "osVersion": platform.version(), "imageOS": env.get("ImageOS"), "imageVersion": env.get("ImageVersion"),
+            "requestedLabel": env["INVENTORY_RUNNER_LABEL"], "osVersion": platform.version(),
+            "imageOS": env["ImageOS"], "imageVersion": env["ImageVersion"],
         },
         "tools": {"rustc": rustc, "cargo": cargo, "rustdoc": rustdoc},
         "commands": commands,

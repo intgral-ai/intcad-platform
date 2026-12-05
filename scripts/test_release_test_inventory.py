@@ -24,6 +24,9 @@ class ReleaseTestInventoryTests(unittest.TestCase):
             "RUNNER_ENVIRONMENT": "github-hosted",
             "RUNNER_OS": "Linux",
             "RUNNER_ARCH": "X64",
+            "INVENTORY_RUNNER_LABEL": "ubuntu-22.04",
+            "ImageOS": "ubuntu22",
+            "ImageVersion": "20261125.1.0",
         }
         self.rustc = (
             "rustc 1.99.1 (58cf8f9c3 2026-10-13)\n"
@@ -79,18 +82,32 @@ class ReleaseTestInventoryTests(unittest.TestCase):
                                             "rustdoc 1.99.1 (test)", distro, version)
 
     def test_windows_and_macos_are_not_aliases_for_linux(self):
-        for os_, arch, target in (
-            ("Windows", "X64", "x86_64-pc-windows-msvc"),
-            ("macOS", "ARM64", "aarch64-apple-darwin"),
+        for os_, arch, target, label, image in (
+            ("Windows", "X64", "x86_64-pc-windows-msvc", "windows-2025", "win25-vs2026"),
+            ("macOS", "ARM64", "aarch64-apple-darwin", "macos-15", "macos15"),
         ):
             with self.subTest(target=target):
-                env = self.env | {"RUNNER_OS": os_, "RUNNER_ARCH": arch}
+                env = self.env | {"RUNNER_OS": os_, "RUNNER_ARCH": arch,
+                                  "INVENTORY_RUNNER_LABEL": label, "ImageOS": image}
                 rustc = self.rustc.replace(self.target, target)
                 inventory.check_runtime(env, target, rustc, "cargo 1.99.1 (test)",
                                         "rustdoc 1.99.1 (test)")
                 with self.assertRaises(inventory.InventoryError):
                     inventory.check_runtime(env, target, self.rustc, "cargo 1.99.1 (test)",
                                             "rustdoc 1.99.1 (test)")
+
+    def test_runner_label_and_image_identity_must_match(self):
+        for changes in (
+            {"INVENTORY_RUNNER_LABEL": "ubuntu-latest"},
+            {"ImageOS": "ubuntu24"},
+            {"ImageOS": ""},
+            {"ImageVersion": ""},
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(inventory.InventoryError, "runner (label|image)"):
+                    inventory.check_runtime(self.env | changes, self.target, self.rustc,
+                                            "cargo 1.99.1 (test)", "rustdoc 1.99.1 (test)",
+                                            "ubuntu", "22.04")
 
     def test_only_one_online_fetch_and_all_four_list_only_commands(self):
         stages = inventory.stages(self.target)
