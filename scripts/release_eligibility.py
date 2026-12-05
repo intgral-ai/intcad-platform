@@ -112,14 +112,14 @@ def runner_path(text, target):
     return path
 
 
-def validate_recording_paths(paths, target):
+def validate_recording_paths(paths, target, *, output_name=OUTPUT_NAME):
     fields = {"workspace", "runnerTemp", "source", "target", "cargoHome", "rustc", "rustdoc"}
     require(isinstance(paths, dict) and paths.keys() == fields, "missing native recording paths")
     p = {name: runner_path(text, target) for name, text in paths.items()}
     require(not p["workspace"].is_relative_to(p["runnerTemp"]) and not p["runnerTemp"].is_relative_to(p["workspace"])
             and p["source"] == p["workspace"] / SOURCE_NAME
-            and p["target"] == p["runnerTemp"] / (OUTPUT_NAME + "-target")
-            and p["cargoHome"] == p["runnerTemp"] / (OUTPUT_NAME + "-cargo"),
+            and p["target"] == p["runnerTemp"] / (output_name + "-target")
+            and p["cargoHome"] == p["runnerTemp"] / (output_name + "-cargo"),
             "native recording paths do not match the fixed controller layout")
     ext = ".exe" if target.endswith("-windows-msvc") else ""
     bin_dir = p["rustc"].parent
@@ -145,8 +145,8 @@ def validate_tool_versions(tools, target):
                 f"native {name} toolchain differs")
 
 
-def validate_metadata_paths(raw, packages, target, paths):
-    roots = validate_recording_paths(paths, target)
+def validate_metadata_paths(raw, packages, target, paths, *, output_name=OUTPUT_NAME):
+    roots = validate_recording_paths(paths, target, output_name=output_name)
     meta = json.loads(raw)
     require(all(runner_path(meta.get(key), target) == roots[root] for key, root in (
         ("workspace_root", "source"), ("target_directory", "target"), ("build_directory", "target"),
@@ -156,6 +156,21 @@ def validate_metadata_paths(raw, packages, target, paths):
         root = roots["source" if package["package"][0] == "workspace" else "cargoHome"]
         require(manifest.name == "Cargo.toml" and manifest != root and manifest.is_relative_to(root),
                 "Cargo package manifest is outside the recorded checkout or Cargo home")
+
+
+def observe_selection(file, raw, packages, target, paths, registry):
+    try:
+        selection = observe_compile_units(raw, packages, target, earlier=registry,
+                                          workspace_root=paths["source"], target_root=paths["target"],
+                                          rustc_path=paths["rustc"])
+        validate_compile_sources(selection, packages, target, workspace_root=paths["source"],
+                                 cargo_home=paths["cargoHome"])
+        events, _ = cargo_messages(raw)
+        reused = sum(event["fresh"] for event in events if event["reason"] == "compiler-artifact")
+    except BuildEvidenceError as exc:
+        raise BuildEvidenceError(f"{file}: {exc}") from exc
+    return selection, {"stage": file, "units": len(selection), "reused": reused,
+                       "sha256": inventory_digest(sorted(selection.items()))}
 
 
 def replay_compile_selections(target, read, packages, paths):
@@ -170,26 +185,15 @@ def replay_compile_selections(target, read, packages, paths):
     for file in commands(target):
         if file in ("fetch.log", "metadata.json"):
             continue
-        try:
-            if file not in measured and reuse_of.get(file) not in observed:
-                raise BuildEvidenceError("missing preceding measured Cargo selection")
-            raw = read(file)
-            selection = observe_compile_units(raw, packages, target, earlier=registry,
-                                              workspace_root=paths["source"], target_root=paths["target"],
-                                              rustc_path=paths["rustc"])
-            validate_compile_sources(selection, packages, target, workspace_root=paths["source"],
-                                     cargo_home=paths["cargoHome"])
-            events, _ = cargo_messages(raw)
-            reused = sum(event["fresh"] for event in events if event["reason"] == "compiler-artifact")
-            if file in reuse_of and (selection != observed[reuse_of[file]] or reused != len(selection)):
-                raise BuildEvidenceError("Cargo selection rebuilt or changed measured compile units")
-        except BuildEvidenceError as exc:
-            raise BuildEvidenceError(f"{file}: {exc}") from exc
+        if file not in measured and reuse_of.get(file) not in observed:
+            raise BuildEvidenceError(f"{file}: missing preceding measured Cargo selection")
+        selection, summary = observe_selection(file, read(file), packages, target, paths, registry)
+        if file in reuse_of and (selection != observed[reuse_of[file]] or summary["reused"] != len(selection)):
+            raise BuildEvidenceError(f"{file}: Cargo selection rebuilt or changed measured compile units")
         if file in measured:
             observed[file] = selection
             registry.update(selection)
-        summaries.append({"stage": file, "units": len(selection), "reused": reused,
-                          "sha256": inventory_digest(sorted(selection.items()))})
+        summaries.append(summary)
     return observed, summaries
 
 
