@@ -1,0 +1,75 @@
+name: Public cache producer qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-public-cache-producer
+  cancel-in-progress: false
+
+jobs:
+  producer:
+    if: >-
+      github.repository == 'intgral-ai/intcad-platform' &&
+      github.repository_id == '1472230006' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Pin source, toolchain and build paths
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.35'
+          rustup toolchain install 1.99.1 --profile minimal
+          toolchain=$(dirname "$(dirname "$(rustup which --toolchain 1.99.1 rustc)")")
+          sudo ln -s "$toolchain" /tools
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /src/desktop /cargo /target /cache
+          cp -a scripts/cache-fixture/{Cargo.toml,Cargo.lock,src} /src/desktop/
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 \
+            -o "$RUNNER_TEMP/sccache.tar.gz" \
+            https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-x86_64-unknown-linux-musl.tar.gz
+          echo "45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89  $RUNNER_TEMP/sccache.tar.gz" | sha256sum --strict -c
+          tar -xOf "$RUNNER_TEMP/sccache.tar.gz" sccache-v0.18.0-x86_64-unknown-linux-musl/sccache > "$RUNNER_TEMP/sccache"
+          chmod 500 "$RUNNER_TEMP/sccache"
+          test "$("$RUNNER_TEMP/sccache" --version)" = 'sccache 0.18.0'
+      - name: Build the public Git consumer and write a typed receipt
+        working-directory: /src/desktop
+        run: |
+          set -euo pipefail
+          export CARGO_HOME=/cargo CARGO_TARGET_DIR=/target CARGO_INCREMENTAL=0 RUSTC=/tools/bin/rustc
+          export SCCACHE_DIR=/cache SCCACHE_SERVER_UDS="$RUNNER_TEMP/sccache.sock" SCCACHE_CACHE_SIZE=16M
+          export SCCACHE_BINARY="$RUNNER_TEMP/sccache"
+          export PREWARM_REQUEST="$RUNNER_TEMP/prewarm-request.json"
+          export RUSTC_WRAPPER="$GITHUB_WORKSPACE/scripts/cache-fixture/rustc-wrapper"
+          CARGO_NET_OFFLINE=false /tools/bin/cargo fetch --locked --target x86_64-unknown-linux-gnu
+          # This value is included in the stock Rust cache key.
+          export CARGO_NET_OFFLINE=true
+          /tools/bin/cargo metadata --locked --offline --format-version 1 \
+            --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/metadata.json"
+          "$SCCACHE_BINARY" --start-server
+          trap '"$SCCACHE_BINARY" --stop-server >/dev/null 2>&1 || true' EXIT
+          /tools/bin/cargo build --locked --offline --release --target x86_64-unknown-linux-gnu \
+            --message-format=json > "$RUNNER_TEMP/artifacts.jsonl"
+          "$SCCACHE_BINARY" --show-stats --stats-format json > "$RUNNER_TEMP/stats.json"
+          "$SCCACHE_BINARY" --stop-server >/dev/null
+          python3 "$GITHUB_WORKSPACE/scripts/cache_prewarm.py" /cache "$RUNNER_TEMP/stats.json" \
+            Cargo.lock "$RUNNER_TEMP/metadata.json" "$RUNNER_TEMP/artifacts.jsonl" \
+            "$PREWARM_REQUEST" "$GITHUB_RUN_ID" "$GITHUB_SHA" > "$RUNNER_TEMP/prewarm.json"
+      # No S3 permissions or publication until the provider boundary is reviewed.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-prewarm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prewarm.json
+          if-no-files-found: error
+          retention-days: 7
