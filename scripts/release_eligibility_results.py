@@ -60,6 +60,8 @@ def parse_results(raw):
             suite = None
             announced = None
             rows = {}
+        elif line.startswith("test "):
+            raise ResultError("failed or unrecognized runtime case outcome")
     require(suite is None and suites, "no complete test result or unfinished suite")
     return suites, filtered
 

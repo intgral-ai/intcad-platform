@@ -41,6 +41,8 @@ class ReleaseResultsTests(unittest.TestCase):
         cases = {SUITE: ["foo::a"], "geom [src/lib.rs]": []}
         with self.assertRaises(ResultError):
             reconcile_results(cases, {suite: [] for suite in cases}, raw)
-        for wrong in (raw.replace(b"0 filtered out", b"1 filtered out"), raw.replace(b"1 passed", b"0 passed")):
+        for wrong in (raw.replace(b"0 filtered out", b"1 filtered out"),
+                      raw.replace(b"1 passed", b"0 passed"),
+                      raw.replace(b"test foo::a ... ok", b"test foo::a ... ok\ntest foo::b ... FAILED")):
             with self.subTest(wrong=wrong), self.assertRaises(ResultError):
                 reconcile_results({SUITE: ["foo::a"]}, {SUITE: []}, wrong)
