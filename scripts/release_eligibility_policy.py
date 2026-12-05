@@ -47,8 +47,10 @@ def ignored_dispositions(policy, target):
     return result
 
 
-def verify_inventory(policy, target, listings):
-    require(target in policy["targets"] and set(listings) == STAGES, "incorrect inventory target or stages")
+def verify_inventory(policy, target, listings, *, native_only=False):
+    kinds = ("native",) if native_only else ("native", "doc")
+    stages = {f"{kind}-{mode}" for kind in kinds for mode in ("all", "ignored")}
+    require(target in policy["targets"] and set(listings) == stages, "incorrect inventory target or stages")
     expected = policy["targets"][target]
     require(set(expected) == STAGES, "incorrect policy stages")
     for stage, suites in listings.items():
@@ -60,11 +62,12 @@ def verify_inventory(policy, target, listings):
         require(measured == expected[stage], f"{stage}: inventory identity differs from policy")
 
     observed = set()
-    for kind in ("native", "doc"):
+    for kind in kinds:
         all_cases, ignored_cases = listings[kind + "-all"], listings[kind + "-ignored"]
         require(all_cases.keys() == ignored_cases.keys(), f"{kind}: ignored listing lacks exact suites")
         for suite, cases in ignored_cases.items():
             require(set(cases) <= set(all_cases[suite]), f"{kind}: ignored case not in the full inventory")
             observed.update((kind + "-ignored", suite, case.replace("\\", "/") if kind == "doc" else case)
                             for case in cases)
-    require(observed == set(ignored_dispositions(policy, target)), "ignored cases and dispositions differ")
+    expected_ignored = {key for key in ignored_dispositions(policy, target) if key[0] in stages}
+    require(observed == expected_ignored, "ignored cases and dispositions differ")

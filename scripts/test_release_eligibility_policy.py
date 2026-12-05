@@ -33,6 +33,15 @@ class PolicyTests(unittest.TestCase):
     def test_valid_inventory_and_portable_doc_disposition(self):
         verify_inventory(self.policy, self.target, self.listings)
 
+    def test_native_gate_checks_both_listings_and_dispositions_before_docs_exist(self):
+        native = {stage: suites for stage, suites in self.listings.items() if stage.startswith("native-")}
+        verify_inventory(self.policy, self.target, native, native_only=True)
+        with self.assertRaises(PolicyError):
+            verify_inventory(self.policy, self.target, {"native-all": native["native-all"]}, native_only=True)
+        with self.assertRaises(PolicyError):
+            verify_inventory(self.policy | {"ignored": self.policy["ignored"][1:]}, self.target,
+                             native, native_only=True)
+
     def test_same_count_substitution_and_missing_stage_fail(self):
         listings = deepcopy(self.listings)
         listings["native-all"]["engine [src/lib.rs]"] = ["optional", "unreviewed"]

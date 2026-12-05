@@ -109,6 +109,16 @@ def compiler_argv(command, tool, target, *, program=None):
         raise BuildEvidenceError("malformed POSIX compiler arguments") from exc
 
 
+def pinned_compiler_argv(command, tool, target, program):
+    args = compiler_argv(command, tool, target, program=program)
+    if args is None:
+        # Cargo prints program paths verbatim, including relative paths and spaces.
+        # This broad recognizer never supplies evidence.
+        require(re.search(rf"""(?:^|[/\\\s'"]){tool}(?:\.exe)?(?=$|[\s'"])""", command, re.IGNORECASE)
+                is None, f"unexpected unpinned {tool} invocation")
+    return args
+
+
 def option_indexes(args, name):
     return [i for i, arg in enumerate(args) if arg == name or arg.startswith(name + "=")]
 
@@ -286,12 +296,8 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
 
     invoked = defaultdict(list)
     for index, command in enumerate(commands):
-        args = compiler_argv(command, "rustc", target, program=program)
+        args = pinned_compiler_argv(command, "rustc", target, program)
         if args is None:
-            # This broader recognizer only rejects; it never supplies compiler evidence.
-            # Cargo prints program paths without quoting, including relative paths and spaces.
-            require(re.search(r"""(?:^|[/\\\s'"])rustc(?:\.exe)?(?=$|[\s'"])""", command, re.IGNORECASE)
-                    is None, "unexpected unpinned rustc invocation")
             continue
         key, suffix = _compile_invocation(args, windows, workspace)
         invoked[key].append((index, args, suffix))
@@ -299,7 +305,11 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
     output_sets = {}
     claimed_paths = set()
     for event in artifacts:
+        require(event["manifest_path"] == packages[event["package_id"]]["manifest"],
+                "compiler artifact manifest differs from locked Cargo metadata")
         outputs = {_compile_path(path, windows) for path in event["filenames"]}
+        require(event["executable"] is None or event["executable"] in event["filenames"],
+                "compiler artifact executable is not among its measured outputs")
         require(len(outputs) == len(event["filenames"]) and claimed_paths.isdisjoint(outputs),
                 f"duplicate or overlapping compiler artifact outputs: {event['filenames']}")
         claimed_paths.update(outputs)
@@ -368,9 +378,10 @@ def matches_test_codegen(args):
     return observed == expected
 
 
-def test_units(raw, packages, target, expected_suites, *, previously=None):
+def test_units(raw, packages, target, expected_suites, *, previously=None, observations=None):
     events, invoked = cargo_messages(raw)
-    compilers = [args for command in invoked if (args := compiler_argv(command, "rustc", target)) is not None]
+    compilers = ([args for command in invoked if (args := compiler_argv(command, "rustc", target)) is not None]
+                 if observations is None else [])
     artifacts, paths = compiler_artifacts(events, packages)
     for args in compilers:
         verify_extern_paths(args, paths)
@@ -391,20 +402,28 @@ def test_units(raw, packages, target, expected_suites, *, previously=None):
             "package": list(package["package"]), "features": sorted(artifact["features"]),
             "profile": artifact["profile"], "executable": executable,
         }
-        if artifact["fresh"]:
+        if observations is not None:
+            key = tuple(sorted(_compile_path(name, target.endswith("-windows-msvc")).as_posix()
+                               for name in artifact["filenames"]))
+            measured_compilers = [observations[key]["argv"]]
+        elif artifact["fresh"]:
             require(previously is not None and previously.get(suite) == unit,
-                    "cached test executable has no matching measured build context")
+                     "cached test executable has no matching measured build context")
+            measured_compilers = None
         else:
+            measured_compilers = compilers
+        if measured_compilers is not None:
             require(any(flag(args, "--crate-name", item["name"].replace("-", "_"))
-                        and flag(args, "--test") and matches_test_codegen(args) and (flag(args, "--target", target)
-                        or ("proc-macro" in item["kind"] and not option_indexes(args, "--target")))
-                        for args in compilers), "test executable has no matching native rustc invocation")
+                         and flag(args, "--test") and matches_test_codegen(args) and (flag(args, "--target", target)
+                         or ("proc-macro" in item["kind"] and not option_indexes(args, "--target")))
+                         for args in measured_compilers), "test executable has no matching native rustc invocation")
         units[suite] = unit
     require(units.keys() == expected_suites, "missing or unexpected compiled test suites")
     return units
 
 
-def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--format", "pretty")):
+def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--format", "pretty"),
+                  rustdoc_path=None, workspace_root=None):
     events, _ = cargo_messages(raw)
     artifacts, paths = compiler_artifacts(events, packages if packages is not None else {})
     units = {}
@@ -412,8 +431,13 @@ def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--
     for line in raw.decode("utf-8").splitlines():
         if line.lstrip().startswith("Doc-tests "):
             suite = suite_header(line)
-        elif (match := re.fullmatch(r"\s*Running `(.+)`", line)) and (
-                args := compiler_argv(match[1], "rustdoc", target)) is not None:
+        elif match := re.fullmatch(r"\s*Running `(.+)`", line):
+            args = (compiler_argv(match[1], "rustdoc", target) if rustdoc_path is None
+                    else pinned_compiler_argv(match[1], "rustdoc", target, rustdoc_path))
+            if args is None:
+                continue
+            if rustdoc_path is not None:
+                require(not any(arg.startswith("@") for arg in args), "unsupported rustdoc response-file argument")
             host_proc_macro = suite == "solidcraft_derive"
             kind = "proc-macro" if host_proc_macro else "lib"
             target_matches = not option_indexes(args, "--target") if host_proc_macro else flag(args, "--target", target)
@@ -427,6 +451,17 @@ def rustdoc_units(raw, target, expected_suites, packages=None, *, test_args=("--
                             and packages[unit["package_id"]]["package"][0] == "workspace"]
                 require(len(compiled) == 1, "doctest has no unique workspace library artifact")
                 features = compiled[0]["features"]
+                if workspace_root is not None:
+                    windows = target.endswith("-windows-msvc")
+                    workspace = _compile_path(workspace_root, windows)
+                    test_file = args[args.index("--test") + 1:][:1]
+                    run_dirs = option_values(args, "--test-run-directory")
+                    require(len(test_file) == 1 and not test_file[0].startswith("-")
+                            and _compile_path(test_file[0], windows, root=workspace)
+                            == _compile_path(compiled[0]["target"]["src_path"], windows)
+                            and len(run_dirs) == 1 and _compile_path(run_dirs[0], windows)
+                            == _compile_path(compiled[0]["manifest_path"], windows).parent,
+                            "rustdoc source or test directory differs from the workspace library artifact")
             require(sorted(option_values(args, "--cfg")) == sorted(f'feature="{x}"' for x in features)
                     and tuple(option_values(args, "--test-args")) == test_args,
                     "rustdoc cfg or test selection differs from the reviewed command")

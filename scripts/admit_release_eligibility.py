@@ -12,9 +12,10 @@ from zipfile import BadZipFile, ZipFile
 
 from eligibility_bounded_io import run_bounded
 from release_eligibility import (
-    EVIDENCE_LIMIT, REPO_ID, TARGETS, WORKFLOW_REF, aggregate, check_controller, commands, read_policy, reconcile, require,
+    EVIDENCE_LIMIT, PATH_PROOF_PREFIX, REPO_ID, TARGETS, WORKFLOW_REF, aggregate, check_controller, commands, path_proof,
+    read_policy, reconcile, require, validate_recording_paths, validate_tool_versions,
 )
-from release_test_inventory import RUST_COMMIT, query
+from release_test_inventory import query
 
 
 API = "repos/intgral-ai/intcad-platform/actions"
@@ -78,16 +79,16 @@ def verify_archive(context, policy, pin, target, job, artifact, joblog, raw):
                 and any(re.search(rf"\bImage: {re.escape(image)}\s*\n[^\n]*\bVersion: "
                                   rf"{re.escape(runner['ImageVersion'])}\s*$", joblog, re.M)
                         for image in IMAGE_NAMES[runner["ImageOS"]]), "provider job image does not match native record")
-        require(f"host: {target}" in lane["tools"]["rustc"].splitlines()
-                and "release: 1.99.1" in lane["tools"]["rustc"].splitlines()
-                and f"commit-hash: {RUST_COMMIT}" in lane["tools"]["rustc"].splitlines()
-                and lane["tools"]["cargo"].split()[:2] == ["cargo", "1.99.1"]
-                and lane["tools"]["rustdoc"].split()[:2] == ["rustdoc", "1.99.1"],
-                "native toolchain differs")
+        validate_tool_versions(lane["tools"], target)
+        lines = [re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ", "", line)
+                 for line in joblog.splitlines()]
+        require([line for line in lines if line.startswith(PATH_PROOF_PREFIX)] == [path_proof(lane["paths"])],
+                "native path provenance differs from the provider job log")
+        validate_recording_paths(lane["paths"], target)
         require(set(lane["files"]) == names and all(
             sha256(z.read(name)).hexdigest() == expected for name, expected in lane["files"].items()),
             "native member digest differs")
-        require(lane["measured"] == reconcile(policy, target, z.read), "native result evidence differs")
+        require(lane["measured"] == reconcile(policy, target, z.read, lane["paths"]), "native result evidence differs")
     return {
         **context, "target": target, "policySha256": pin, "conclusion": job["conclusion"], "jobId": job["id"],
         "artifactId": artifact["id"], "artifactSha256": digest, "recordSha256": sha256(record).hexdigest(),

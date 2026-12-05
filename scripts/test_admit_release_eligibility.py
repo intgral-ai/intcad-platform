@@ -58,10 +58,18 @@ class ArtifactTransportTests(unittest.TestCase):
                                                 self.log, self.raw), self.metadata["digest"])
 
     def test_reconciles_actual_archive_members_and_rejects_fabricated_summary(self):
+        workspace, runner_temp = "/runner/work/platform/platform", "/runner/work/_temp"
+        source, output = workspace + "/platform-source", runner_temp + "/platform-regression"
+        cargo_home, target_root = output + "-cargo", output + "-target"
+        deps = f"{target_root}/{self.target}/ci/deps"
+        rust_bin = f"/home/runner/.rustup/toolchains/1.99.1-{self.target}/bin"
+        paths = {"workspace": workspace, "runnerTemp": runner_temp, "source": source, "target": target_root,
+                 "cargoHome": cargo_home, "rustc": rust_bin + "/rustc", "rustdoc": rust_bin + "/rustdoc"}
+        suffix = "-0123456789abcdef"
         native = {
-            "boolean_props [tests/boolean_props.rs]": ("Running tests/boolean_props.rs (/deps/boolean_props-0123456789abcdef)",
-                                                       ["crossing_cylinders_union_moved_far"], []),
-            RECOVERY_SUITE: ("Running unittests src/lib.rs (/deps/solidcraft_engine-0123456789abcdef)",
+            "boolean_props [tests/boolean_props.rs]": (f"Running tests/boolean_props.rs ({deps}/boolean_props{suffix})",
+                                                        ["crossing_cylinders_union_moved_far"], []),
+            RECOVERY_SUITE: (f"Running unittests src/lib.rs ({deps}/solidcraft_engine{suffix})",
                              ["measure_surface_tests::a_cylinders_bounding_box_is_its_exact_one"], RECOVERY_PARENTS),
         }
 
@@ -83,40 +91,77 @@ class ArtifactTransportTests(unittest.TestCase):
         raw["doc-all.log"] = raw["doc-ignored.log"] = b"Doc-tests solidcraft_engine\n0 tests, 0 benchmarks\n"
         finished = '{"reason":"build-finished","success":true}\n'
         packages, build_units = [], {}
-        for suite, (name, source, crate) in zip(native, (
-            ("boolean_props", "tests/boolean_props.rs", "solidcraft-kernel"),
-            ("solidcraft_engine", "src/lib.rs", "solidcraft-engine"),
+        dep_source = f"{cargo_home}/registry/src/index/dependency-1.0.0"
+        dep_pkg = "registry+https://github.com/rust-lang/crates.io-index#dependency@1.0.0"
+        dependency = f"{deps}/libdependency{suffix}.rlib"
+        for suite, (name, file, crate, kind) in zip(native, (
+            ("boolean_props", "tests/boolean_props.rs", "solidcraft-kernel", "test"),
+            ("solidcraft_engine", "src/lib.rs", "solidcraft-engine", "lib"),
         ), strict=True):
-            pkg = f"path+file:///candidate/{crate}#{crate}@0.1.3"
+            pkg = f"path+file://{source}/{crate}#{crate}@0.1.3"
+            manifest = f"{source}/{crate}/Cargo.toml"
             packages.append({"id": pkg, "name": crate, "version": "0.1.3", "source": None,
-                             "manifest_path": f"/candidate/{crate}/Cargo.toml"})
+                             "manifest_path": manifest})
             event = {"reason": "compiler-artifact", "package_id": pkg, "features": [],
-                     "target": {"name": name, "kind": ["test"], "src_path": f"/candidate/{crate}/{source}"},
+                     "manifest_path": manifest,
+                     "target": {"name": name, "kind": [kind], "src_path": f"{source}/{crate}/{file}",
+                                "crate_types": ["bin" if kind == "test" else "lib"], "edition": "2024",
+                                "doc": kind == "lib", "doctest": kind == "lib", "test": True},
                      "profile": {"test": True, "opt_level": "1", "debuginfo": "line-tables-only",
                                  "debug_assertions": False, "overflow_checks": True}, "fresh": False,
-                     "executable": f"/deps/{name}-0123456789abcdef",
-                     "filenames": [f"/deps/{name}-0123456789abcdef"]}
-            invocation = (f"     Running `rustc --crate-name {name} --test -C opt-level=1 "
-                          f"-C debuginfo=line-tables-only -C overflow-checks=on --target {self.target}`\n")
+                     "executable": f"{deps}/{name}{suffix}",
+                     "filenames": [f"{deps}/{name}{suffix}"]}
+            extern = f" --extern dependency={dependency}" if kind == "lib" else ""
+            invocation = (f"     Running `{paths['rustc']} --crate-name {name} --edition=2024 {crate}/{file} "
+                          f"--test -C opt-level=1 -C debuginfo=line-tables-only -C overflow-checks=on "
+                          f"--out-dir {deps} -C extra-filename={suffix} --target {self.target}{extern}`\n")
             build_units[suite] = (event, invocation)
         engine, _ = build_units[RECOVERY_SUITE]
-        doc_library = engine | {"target": engine["target"] | {"kind": ["lib"]},
-                                "profile": engine["profile"] | {"test": False}, "executable": None,
-                                "filenames": ["/deps/libsolidcraft_engine-0123456789abcdef.rlib"]}
-        raw["doc-results.log"] = result(
-            json.dumps(doc_library) + "\n" + finished + "Doc-tests solidcraft_engine\n"
-            "     Running `rustdoc --crate-type lib --crate-name solidcraft_engine "
-            f"--test src/lib.rs --target {self.target} --test-args --format --test-args pretty`", [], []).encode()
+        doc_library = engine | {"profile": engine["profile"] | {"test": False}, "executable": None,
+                                "filenames": [f"{deps}/libsolidcraft_engine{suffix}.rlib"]}
+        dep_event = doc_library | {
+            "package_id": dep_pkg, "manifest_path": f"{dep_source}/Cargo.toml", "filenames": [dependency],
+            "target": doc_library["target"] | {"name": "dependency", "src_path": f"{dep_source}/src/lib.rs"},
+        }
+
+        def artifact(event, fresh):
+            return json.dumps(event | {"fresh": fresh}) + "\n"
+
+        def lib_compile(name, file):
+            return (f"     Running `{paths['rustc']} --crate-name {name} --edition=2024 {file} "
+                    f"--out-dir {deps} -C extra-filename={suffix} --target {self.target}`\n")
+
+        for stage, args in (("doc-all.log", "--list"), ("doc-ignored.log", "--list --test-args --ignored"),
+                            ("doc-results.log", "--format --test-args pretty")):
+            cold = stage == "doc-all.log"
+            header = ((lib_compile("solidcraft_engine", "solidcraft-engine/src/lib.rs") if cold else "")
+                      + artifact(doc_library, not cold) + finished + "Doc-tests solidcraft_engine\n"
+                      + f"     Running `{paths['rustdoc']} --crate-type lib --crate-name solidcraft_engine "
+                        f"--test solidcraft-engine/src/lib.rs --test-run-directory {source}/solidcraft-engine "
+                        f"--target {self.target} --test-args {args}`")
+            raw[stage] = (result(header, [], []) if stage == "doc-results.log"
+                          else header + "\n0 tests, 0 benchmarks\n").encode()
+        members = [p["id"] for p in packages]
+        packages.append({"id": dep_pkg, "name": "dependency", "version": "1.0.0",
+                         "source": "registry+https://github.com/rust-lang/crates.io-index",
+                         "manifest_path": dep_event["manifest_path"]})
         raw["metadata.json"] = json.dumps({
-            "version": 1, "workspace_members": [p["id"] for p in packages], "packages": packages,
+            "version": 1, "workspace_members": members, "packages": packages,
+            "workspace_root": source, "target_directory": target_root, "build_directory": target_root,
             "resolve": {"nodes": [{"id": p["id"], "features": [], "deps": []} for p in packages]},
         }).encode()
-        raw["compile-native.log"] = ("".join(cmd + json.dumps(unit) + "\n"
-                                               for unit, cmd in build_units.values()) + finished).encode()
+        cold_dep = lib_compile("dependency", dep_event["target"]["src_path"]) + artifact(dep_event, False)
+        warm_dep = artifact(dep_event, True)
+        raw["compile-native.log"] = (cold_dep + "".join(cmd + artifact(unit, False)
+                                                       for unit, cmd in build_units.values()) + finished).encode()
+        warm_native = (warm_dep + "".join(artifact(unit, True) for unit, _ in build_units.values()) + finished).encode()
+        for stage in ("native-all.log", "native-ignored.log", "native-results.log"):
+            raw[stage] = warm_native + raw[stage]
         for file, (suite, case, _) in SUPPLEMENTS.items():
-            raw[file] = result(native[suite][0], [case], [], 1).encode()
             unit, _ = build_units[suite]
-            raw["compile-" + file] = (json.dumps(unit | {"fresh": True}) + "\n" + finished).encode()
+            compile_proof = (warm_dep if suite == RECOVERY_SUITE else "") + artifact(unit, True) + finished
+            raw["compile-" + file] = compile_proof.encode()
+            raw[file] = (compile_proof + result(native[suite][0], [case], [], 1)).encode()
         policy = {"source": {"revision": "fixture"},
                   "dependencyContexts": {self.target: normalized_closure(raw["metadata.json"])[1]},
                   "targets": {self.target: {stage: {"sha256": inventory_digest(suites), "suites": len(suites),
@@ -131,14 +176,18 @@ class ArtifactTransportTests(unittest.TestCase):
                 "source": policy["source"], "profile": "ci", "conclusion": "success",
                 "runner": {"RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
                            "INVENTORY_RUNNER_LABEL": "ubuntu-22.04", "ImageOS": "ubuntu22", "ImageVersion": "2026.1"},
-                "tools": {"rustc": (f"host: {self.target}\nrelease: 1.99.1\n"
-                                    "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67"), "cargo": "cargo 1.99.1",
-                          "rustdoc": "rustdoc 1.99.1"},
-                "commands": commands(self.target), "measured": reconcile(policy, self.target, raw.__getitem__),
+                 "tools": {"cargo": "cargo 1.99.1", **{
+                     tool: f"{tool} 1.99.1\nhost: {self.target}\nrelease: 1.99.1\n"
+                           "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67" for tool in ("rustc", "rustdoc")
+                 }},
+                 "paths": paths,
+                 "commands": commands(self.target), "measured": reconcile(policy, self.target, raw.__getitem__, paths),
                 "files": {name: sha256(contents).hexdigest() for name, contents in raw.items()}}
-        log = "Image: ubuntu-22.04\nVersion: 2026.1\n" + self.log
+        log = ("Image: ubuntu-22.04\nVersion: 2026.1\n" + self.log
+               + "\n2026-12-05T19:10:00Z Platform compile paths: "
+               + json.dumps(paths, sort_keys=True, separators=(",", ":")) + "\n")
 
-        def readback(record):
+        def readback(record, joblog=log):
             blob = BytesIO()
             with ZipFile(blob, "w") as z:
                 for name, contents in raw.items():
@@ -146,11 +195,43 @@ class ArtifactTransportTests(unittest.TestCase):
                 z.writestr("lane.json", json.dumps(record))
             archive = blob.getvalue()
             meta = self.metadata | {"digest": "sha256:" + sha256(archive).hexdigest(), "size_in_bytes": len(archive)}
-            return verify_archive(self.context, policy, pin, self.target, self.job, meta, log, archive)
+            return verify_archive(self.context, policy, pin, self.target, self.job, meta, joblog, archive)
 
         self.assertEqual(readback(lane)["conclusion"], "success")
         with self.assertRaisesRegex(EligibilityError, "result evidence differs"):
             readback(lane | {"measured": {"outcomes": {}}})
-        raw["compile-native.log"] = b"fixture"
-        with self.assertRaisesRegex(BuildEvidenceError, "missing successful Cargo build event"):
-            readback(lane | {"files": lane["files"] | {"compile-native.log": sha256(raw["compile-native.log"]).hexdigest()}})
+        for stage, contents, reason in (
+            ("compile-native.log", b"fixture", "missing successful Cargo build event"),
+            ("native-results.log", raw["native-results.log"].replace(warm_dep.encode(), b""), "extern is missing"),
+            ("compile-native.log", raw["compile-native.log"].replace(dep_event["manifest_path"].encode(),
+                                                                      b"/different/Cargo.toml"), "manifest"),
+            ("doc-all.log", raw["doc-all.log"].replace(paths["rustdoc"].encode(), b"/alternate/rustdoc"),
+             "unpinned rustdoc"),
+            ("doc-all.log", raw["doc-all.log"].replace(b"--test solidcraft-engine/src/lib.rs",
+                                                        b"--test other/src/lib.rs"), "rustdoc source"),
+            ("doc-all.log", raw["doc-ignored.log"], "no identical earlier measurement"),
+            ("supplement-bounds.log", raw["supplement-bounds.log"].replace(warm_dep.encode(), cold_dep.encode()),
+             "rebuilt"),
+        ):
+            original, raw[stage] = raw[stage], contents
+            with self.subTest(stage=stage, reason=reason), self.assertRaisesRegex(BuildEvidenceError, reason):
+                readback(lane | {"files": lane["files"] | {stage: sha256(contents).hexdigest()}})
+            raw[stage] = original
+        with self.assertRaisesRegex(EligibilityError, "path provenance"):
+            readback(lane | {"paths": paths | {"rustdoc": "/alternate/bin/rustdoc"}})
+        with self.assertRaisesRegex(EligibilityError, "pinned rustup toolchain"):
+            readback(lane | {"paths": paths | {"rustdoc": "/alternate/bin/rustdoc"}},
+                     log.replace(paths["rustdoc"], "/alternate/bin/rustdoc"))
+        with self.assertRaisesRegex(EligibilityError, "rustdoc toolchain differs"):
+            readback(lane | {"tools": lane["tools"] | {"rustdoc": lane["tools"]["rustdoc"].replace(
+                self.target, "aarch64-apple-darwin")}})
+
+        selections = lane["measured"]["buildContext"]["compileSelections"]
+        self.assertEqual([(row["stage"], row["units"], row["reused"]) for row in selections], [
+            ("compile-native.log", 3, 0), ("native-all.log", 3, 3), ("native-ignored.log", 3, 3),
+            ("native-results.log", 3, 3), ("doc-all.log", 1, 0), ("doc-ignored.log", 1, 1), ("doc-results.log", 1, 1),
+            ("compile-supplement-boolean.log", 1, 1), ("supplement-boolean.log", 1, 1),
+            ("compile-supplement-bounds.log", 2, 2), ("supplement-bounds.log", 2, 2),
+        ])
+        self.assertEqual(selections[0]["sha256"], selections[3]["sha256"])
+        self.assertNotEqual(selections[0]["sha256"], selections[4]["sha256"])

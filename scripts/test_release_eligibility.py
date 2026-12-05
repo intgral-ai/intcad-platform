@@ -1,7 +1,11 @@
 """Exercise qualification collection and the exact-three admission boundary."""
 
 from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import release_eligibility as eligibility
 
@@ -43,6 +47,10 @@ class EligibilityTests(unittest.TestCase):
         target = "x86_64-unknown-linux-gnu"
         commands = eligibility.commands(target)
         self.assertEqual(commands["fetch.log"], ("cargo", "fetch", "--locked", "--target", target))
+        self.assertEqual(list(commands)[2:9], [
+            "compile-native.log", "native-all.log", "native-ignored.log", "native-results.log",
+            "doc-all.log", "doc-ignored.log", "doc-results.log",
+        ])
         self.assertTrue(all("--offline" in cmd for file, cmd in commands.items() if file != "fetch.log"))
         self.assertIn("--verbose", commands["compile-native.log"])
         self.assertIn("--no-run", commands["compile-native.log"])
@@ -61,7 +69,80 @@ class EligibilityTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 self.assertIn("--verbose", commands[stage])
                 self.assertIn("--message-format=json-render-diagnostics", commands[stage])
-        for stage in ("native-results.log", "supplement-boolean.log", "supplement-bounds.log"):
+        for stage in ("native-all.log", "native-ignored.log", "native-results.log",
+                      "supplement-boolean.log", "supplement-bounds.log"):
             with self.subTest(stage=stage):
                 self.assertIn("--message-format=json-render-diagnostics", commands[stage])
                 self.assertNotIn("--verbose", commands[stage])
+
+    def test_collector_uses_explicit_toolchain_programs_and_records_runner_roots(self):
+        target = "x86_64-unknown-linux-gnu"
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            controller, runner_temp = root / "checkout", root / "temp"
+            source, output = controller / "platform-source", runner_temp / "platform-regression"
+            source.mkdir(parents=True)
+            runner_temp.mkdir()
+            tools = root / ".rustup" / "toolchains" / f"1.99.1-{target}" / "bin"
+            rustc, rustdoc = str(tools / "rustc"), str(tools / "rustdoc")
+            env = {
+                "GITHUB_WORKSPACE": str(controller), "RUNNER_TEMP": str(runner_temp),
+                "RUSTUP_TOOLCHAIN": "1.99.1", "RUNNER_ENVIRONMENT": "github-hosted",
+                "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "INVENTORY_RUNNER_LABEL": "ubuntu-22.04",
+                "ImageOS": "ubuntu22", "ImageVersion": "2026.1",
+            }
+            responses = {
+                ("git", "rev-parse", "HEAD"): "a" * 40,
+                ("rustup", "which", "--toolchain", "1.99.1", "rustc"): rustc,
+                ("rustup", "which", "--toolchain", "1.99.1", "rustdoc"): rustdoc,
+                ("cargo", "--version"): "cargo 1.99.1",
+            }
+            for program, name in ((rustc, "rustc"), (rustdoc, "rustdoc")):
+                responses[program, "-vV"] = (
+                    f"{name} 1.99.1\nhost: {target}\nrelease: 1.99.1\n"
+                    "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67"
+                )
+
+            listing_gates = []
+
+            def verify_listing_gate(policy, target, listings, **kwargs):
+                listing_gates.append(set(listings))
+
+            def capture_fixture(command, cwd, child, path, **kwargs):
+                self.assertEqual((cwd, child.get("RUSTC"), child.get("RUSTDOC")), (source, rustc, rustdoc))
+                self.assertEqual(child["CARGO_TARGET_DIR"], str(output.with_name("platform-regression-target")))
+                if path.name == "native-results.log":
+                    self.assertEqual(listing_gates, [{"native-all", "native-ignored"}])
+                if path.name == "doc-results.log":
+                    self.assertEqual(listing_gates[-1], {"native-all", "native-ignored", "doc-all", "doc-ignored"})
+                if path.name.endswith(("-all.log", "-ignored.log")):
+                    path.write_bytes(b"Doc-tests suite\n0 tests, 0 benchmarks\n")
+                else:
+                    path.write_bytes(b"fixture")
+
+            with (
+                patch.object(eligibility, "__file__", str(controller / "scripts/release_eligibility.py")),
+                patch.object(eligibility, "query", side_effect=lambda cwd, *args: responses[args]) as query,
+                patch.object(eligibility, "check_controller", return_value=self.context),
+                patch.object(eligibility, "read_policy", return_value=({"source": {}}, self.policy)),
+                patch.object(eligibility, "source_facts", return_value=(eligibility.SOURCE, eligibility.TREE,
+                                                                        eligibility.LOCK, "")),
+                patch.object(eligibility.platform, "system", return_value="Linux"),
+                patch.object(eligibility.platform, "freedesktop_os_release",
+                             return_value={"ID": "ubuntu", "VERSION_ID": "22.04"}),
+                patch.object(eligibility, "capture", side_effect=capture_fixture),
+                patch.object(eligibility, "verify_inventory", side_effect=verify_listing_gate),
+                patch.object(eligibility, "reconcile", return_value={}),
+                patch("builtins.print") as printed,
+            ):
+                with self.assertRaisesRegex(eligibility.EligibilityError, "unexpected compiler"):
+                    eligibility.collect(source, output, target, env | {"RUSTDOC": "/alternate/rustdoc"})
+                self.assertFalse(any(call.args[1] == "rustup" for call in query.call_args_list))
+                with self.assertRaisesRegex(eligibility.EligibilityError, "fixed native runner roots"):
+                    eligibility.collect(source, output, target, env | {"RUNNER_TEMP": "relative"})
+                self.assertFalse(output.exists())
+                eligibility.collect(source, output, target, env)
+            lane = json.loads((output / "lane.json").read_bytes())
+            self.assertEqual(lane["paths"]["source"], str(source))
+            self.assertEqual(lane["paths"]["rustdoc"], rustdoc)
+            self.assertIn(json.dumps(lane["paths"], sort_keys=True, separators=(",", ":")), printed.call_args.args[0])
