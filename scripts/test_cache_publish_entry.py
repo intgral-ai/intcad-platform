@@ -84,6 +84,16 @@ class EntryTests(unittest.TestCase):
         entry.run_live_authorized(self.live_approval(), controller)
         controller.assert_called_once_with("a" * 40, 42)
 
+    def test_owner_binding_does_not_override_distinct_roles(self):
+        env = self.live_approval()
+        role = env["CACHE_PUBLISH_WRITE_ROLE_ARN"]
+        sha = env["GITHUB_SHA"]
+        env.update(CACHE_PUBLISH_READ_ROLE_ARN=role,
+                   CACHE_PUBLISH_AUTHORITY_DIGEST=hashlib.sha256(
+                       f"trusted-setup-v1\n{sha}\n{role}\n{role}\n".encode()).hexdigest())
+        with self.assertRaisesRegex(PublishError, "distinct"):
+            entry.run_live_authorized(env, lambda *_: self.fail("controller should not run"))
+
     def test_github_token_rejects_other_host_or_audience_before_http(self):
         for url in ("http://pipelines.actions.githubusercontent.com/token",
                     "https://actions.githubusercontent.com.example.org/token",

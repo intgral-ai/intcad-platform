@@ -19,8 +19,11 @@ def require_temporary_credentials(credentials):
             "an explicit temporary cache session is required")
 
 
-def valid_role_arn(role):
-    return isinstance(role, str) and re.fullmatch(fr"arn:aws:iam::{OWNER}:role/[\w+=,.@/-]+", role, re.ASCII)
+def require_role_pair(write_role, read_role):
+    require(all(isinstance(role, str) and re.fullmatch(fr"arn:aws:iam::{OWNER}:role/[\w+=,.@/-]+",
+                                                       role, re.ASCII)
+                for role in (write_role, read_role)), "invalid owner-approved role pair")
+    require(write_role.lower() != read_role.lower(), "distinct writer and readback roles are required")
 
 
 def scoped_sessions(sts, make_client, token, write_role, read_role, run, prefix, key):
@@ -34,7 +37,7 @@ def scoped_sessions(sts, make_client, token, write_role, read_role, run, prefix,
     require(re.fullmatch(r"[a-f0-9]{64}", stock)
             and key == f"{prefix}{stock[0]}/{stock[1]}/{stock[2]}/{stock}",
             "invalid original cache key")
-    require(all(valid_role_arn(role) for role in (write_role, read_role)), "invalid owner-approved role")
+    require_role_pair(write_role, read_role)
     require(isinstance(token, str) and bool(token), "missing protected workflow identity")
     resource = f"{BUCKET_ARN}/{key}"
 

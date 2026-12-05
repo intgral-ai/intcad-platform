@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from cache_publish import PublishError, publish_seed, require
 from cache_publish_driver import build_candidate, run_isolated_build
-from cache_publish_sessions import require_temporary_credentials, scoped_sessions, valid_role_arn
+from cache_publish_sessions import require_role_pair, require_temporary_credentials, scoped_sessions
 
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/cache-publish.yml@refs/heads/main"
 QUALIFIED_SUFFIX = "3/2/d/32dad12969aa44dd19be21d397d58b4c37d0db0cb93a9b5bfcac5e90ce0691b1"
@@ -53,7 +53,7 @@ def run_live_authorized(env, controller):
         require(env.get("CACHE_PUBLISH_HOST_OIDC_BOUNDARY") == HOST_OIDC_BOUNDARY,
                 "job-wide OIDC capability and trusted setup are not approved")
         writer, reader = (env.get(f"CACHE_PUBLISH_{purpose}_ROLE_ARN") for purpose in ("WRITE", "READ"))
-        require(valid_role_arn(writer) and valid_role_arn(reader), "invalid owner-approved role pair")
+        require_role_pair(writer, reader)
         binding = hashlib.sha256(f"{HOST_OIDC_BOUNDARY}\n{sha}\n{writer}\n{reader}\n".encode()).hexdigest()
         require(env.get("CACHE_PUBLISH_AUTHORITY_DIGEST") == binding,
                 "configured role pair does not match the owner-approved binding")

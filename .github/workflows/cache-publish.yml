@@ -109,6 +109,7 @@ jobs:
              "$GITHUB_ACTOR_ID" == "$CACHE_PUBLISH_APPROVED_ACTOR_ID" ]]
           role='^arn:aws:iam::568714296605:role/[A-Za-z0-9_+=,.@/-]+$'
           [[ "$CACHE_PUBLISH_WRITE_ROLE_ARN" =~ $role && "$CACHE_PUBLISH_READ_ROLE_ARN" =~ $role ]]
+          [[ "${CACHE_PUBLISH_WRITE_ROLE_ARN,,}" != "${CACHE_PUBLISH_READ_ROLE_ARN,,}" ]]
           binding=$(printf '%s\n' "$CACHE_PUBLISH_HOST_OIDC_BOUNDARY" "$GITHUB_SHA" \
             "$CACHE_PUBLISH_WRITE_ROLE_ARN" "$CACHE_PUBLISH_READ_ROLE_ARN" | sha256sum)
           [[ "${binding%% *}" == "$CACHE_PUBLISH_AUTHORITY_DIGEST" ]]

@@ -16,6 +16,7 @@ except ImportError:
 PREFIX = "shared/d2/sccache/int1501/" + "a" * 64 + "/run-41-1/"
 KEY = PREFIX + "3/2/d/32dad12969aa44dd19be21d397d58b4c37d0db0cb93a9b5bfcac5e90ce0691b1"
 ROLE = "arn:aws:iam::568714296605:role/Existing-Platform-CI"
+READER_ROLE = "arn:aws:iam::568714296605:role/Existing-Platform-Readback"
 BUCKET_ARN = "arn:aws:s3:::intgral-intcad-ci-cache-568714296605-eu-west-2"
 
 
@@ -42,12 +43,12 @@ class SessionsTests(unittest.TestCase):
     def test_issue_two_distinct_sessions_with_disjoint_exact_policies(self):
         sts = STS()
         writer, reader = scoped_sessions(sts, lambda creds: creds["AccessKeyId"],
-                                         "mock.jwt", ROLE, ROLE, 41, PREFIX, KEY)
+                                         "mock.jwt", ROLE, READER_ROLE, 41, PREFIX, KEY)
         self.assertEqual((writer, reader), ("temporary-1", "temporary-2"))
         put, readback = sts.calls
         for call in sts.calls:
             self.assertEqual(call["DurationSeconds"], 900)
-            self.assertEqual(call["RoleArn"], ROLE)
+        self.assertEqual((put["RoleArn"], readback["RoleArn"]), (ROLE, READER_ROLE))
         self.assertNotEqual(put["RoleSessionName"], readback["RoleSessionName"])
         self.assertEqual(json.loads(put["Policy"])["Statement"], [{
             "Effect": "Allow", "Action": "s3:PutObject", "Resource": BUCKET_ARN + "/" + KEY,
@@ -70,15 +71,21 @@ class SessionsTests(unittest.TestCase):
             with self.subTest(role=role, run=run, prefix=prefix), self.assertRaises(PublishError):
                 sts = STS()
                 try:
-                    scoped_sessions(sts, dict, "mock.jwt", role, ROLE, run, prefix, key)
+                    scoped_sessions(sts, dict, "mock.jwt", role, READER_ROLE, run, prefix, key)
                 finally:
                     self.assertEqual(sts.calls, [])
+
+    def test_same_role_is_rejected_before_sts(self):
+        sts = STS()
+        with self.assertRaisesRegex(PublishError, "distinct"):
+            scoped_sessions(sts, dict, "mock.jwt", ROLE, ROLE, 41, PREFIX, KEY)
+        self.assertEqual(sts.calls, [])
 
     def test_same_issued_credential_cannot_create_adapters(self):
         sts = STS(repeat_key=True)
         created = []
         with self.assertRaises(PublishError):
-            scoped_sessions(sts, created.append, "mock.jwt", ROLE, ROLE, 41, PREFIX, KEY)
+            scoped_sessions(sts, created.append, "mock.jwt", ROLE, READER_ROLE, 41, PREFIX, KEY)
         self.assertEqual(created, [])
 
     def test_neither_client_is_created_if_second_session_fails_or_is_incomplete(self):
@@ -87,7 +94,7 @@ class SessionsTests(unittest.TestCase):
             with self.subTest(exception=exception):
                 created = []
                 with self.assertRaises(exception):
-                    scoped_sessions(sts, created.append, "mock.jwt", ROLE, ROLE, 41, PREFIX, KEY)
+                    scoped_sessions(sts, created.append, "mock.jwt", ROLE, READER_ROLE, 41, PREFIX, KEY)
                 self.assertEqual(len(sts.calls), 2)
                 self.assertEqual(created, [])
 
@@ -95,7 +102,7 @@ class SessionsTests(unittest.TestCase):
     def test_two_explicit_sessions_reach_actual_sdk_factory_without_network(self):
         sts = STS()
         writer, reader = scoped_sessions(sts, lambda creds: s3_client(Session().create_client, Config, creds),
-                                         "mock.jwt", ROLE, ROLE, 41, PREFIX, KEY)
+                                         "mock.jwt", ROLE, READER_ROLE, 41, PREFIX, KEY)
         self.assertIsNot(writer, reader)
         for number, client, operation in ((1, writer, "put_object"), (2, reader, "get_object")):
             signed = client.generate_presigned_url(operation, Params={"Bucket": BUCKET_ARN.removeprefix("arn:aws:s3:::"),
