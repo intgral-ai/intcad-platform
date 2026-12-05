@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlparse
 
 from cache_publish import PublishError
 from cache_publish_entry import s3_client
+import cache_publish_sessions as sessions
 from cache_publish_sessions import scoped_sessions
 
 try:
@@ -40,6 +41,30 @@ class STS:
 
 
 class SessionsTests(unittest.TestCase):
+    def test_platform_writer_uses_existing_role_and_never_requests_get(self):
+        sts = STS()
+        client = sessions.scoped_platform_writer(sts, lambda creds: creds["AccessKeyId"],
+                                                "mock.jwt", 41, PREFIX, KEY)
+        self.assertEqual(client, "temporary-1")
+        call, = sts.calls
+        self.assertEqual(call["RoleArn"], "arn:aws:iam::568714296605:role/IntCAD-Platform-CI-Cache")
+        self.assertEqual(call["DurationSeconds"], 900)
+        self.assertEqual(json.loads(call["Policy"])["Statement"], [
+            {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": BUCKET_ARN,
+             "Condition": {"StringEquals": {"s3:prefix": PREFIX}}},
+            {"Effect": "Allow", "Action": "s3:PutObject", "Resource": BUCKET_ARN + "/" + KEY,
+             "Condition": {"StringEquals": {"s3:if-none-match": "*",
+                                            "s3:x-amz-server-side-encryption": "AES256"}}},
+        ])
+
+    def test_platform_writer_rejects_private_scope_before_sts(self):
+        sts = STS()
+        with self.assertRaises(PublishError):
+            sessions.scoped_platform_writer(sts, dict, "mock.jwt", 41,
+                                            PREFIX.replace("shared/", "client-private/"),
+                                            KEY.replace("shared/", "client-private/"))
+        self.assertEqual(sts.calls, [])
+
     def test_issue_two_distinct_sessions_with_disjoint_exact_policies(self):
         sts = STS()
         writer, reader = scoped_sessions(sts, lambda creds: creds["AccessKeyId"],

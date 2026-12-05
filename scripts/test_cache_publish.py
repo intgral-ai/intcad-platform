@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+from types import SimpleNamespace
 import unittest
 
 import cache_publish
@@ -101,6 +102,34 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(put["ServerSideEncryption"], "AES256")
         self.assertEqual([op for op, _ in self.reader.calls], ["list", "list", "get", "list"])
         self.assertEqual(self.reader.calls[2][1]["IfMatch"], '"object"')
+
+    def test_pending_create_uses_list_put_only_and_binds_producer_receipt(self):
+        store = SimpleNamespace(list_objects_v2=self.reader.list_objects_v2, put_object=self.writer.put_object)
+        raw = json.dumps(self.receipt).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        result = cache_publish.create_pending_seed(store, raw, digest, WORKFLOW, 41, OBJ)
+        self.assertEqual(result, {
+            "schema": 1, "state": "pending-client-readback", "producer_run": 41,
+            "producer_workflow_sha": WORKFLOW, "receipt_sha256": digest,
+            "public_context_sha256": self.prefix.split("/")[4], "shared_prefix": self.prefix,
+            "object": self.receipt["objects"][0],
+        })
+        self.assertEqual([op for op, _ in self.reader.calls], ["list"])
+        put, = self.writer.calls
+        self.assertEqual((put["Key"], put["Body"], put["IfNoneMatch"], put["ServerSideEncryption"]),
+                         (self.prefix + SUFFIX, OBJ, "*", "AES256"))
+
+    def test_pending_create_does_not_retry_after_ambiguous_write(self):
+        def lost_response(**kwargs):
+            self.writer.put_object(**kwargs)
+            raise TimeoutError("response lost after put")
+
+        store = SimpleNamespace(list_objects_v2=self.reader.list_objects_v2, put_object=lost_response)
+        raw = json.dumps(self.receipt).encode()
+        with self.assertRaises(TimeoutError):
+            cache_publish.create_pending_seed(store, raw, hashlib.sha256(raw).hexdigest(), WORKFLOW, 41, OBJ)
+        self.assertEqual(len(self.writer.calls), 1)
+        self.assertEqual(self.objects, {self.prefix + SUFFIX: OBJ})
 
     def test_mismatched_producer_or_object_never_acquires_storage(self):
         for args in ({"digest": "0" * 64}, {"run": 42}, {"workflow": "0" * 40},
