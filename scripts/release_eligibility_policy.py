@@ -27,6 +27,7 @@ def inventory_digest(listing):
 
 def ignored_dispositions(policy, target):
     targets = set(policy["targets"])
+    require(target in targets, "unknown disposition target")
     result = {}
     for row in policy["ignored"]:
         stage, suite, case = row["stage"], row["suite"], row["case"]
