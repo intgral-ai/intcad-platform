@@ -261,7 +261,9 @@ def _validate_compile_artifact(event):
 
 def _compile_output_names(crate, suffix, kind, test, runner):
     if kind == "custom-build":
-        return {"build-script-build.exe" if runner == "windows-msvc" else "build-script-build"}
+        if runner == "windows-msvc":
+            return {"build-script-build.exe", "build_script_build.pdb"}
+        return {"build-script-build"}
     if test:
         endings = {"linux-gnu": ("",), "apple-darwin": ("", ".dSYM"), "windows-msvc": (".exe", ".pdb")}
         return {crate + suffix + ending for ending in endings[runner]}
@@ -337,6 +339,9 @@ def observe_compile_units(raw, packages, target, *, earlier=None, workspace_root
                     f"unsupported Cargo compile output placement: {filenames}")
         key = (crate, source, directory, (target,) if native else ())
         names = {path.name for path in outputs}
+        if kind == "custom-build":
+            primary = "build-script-build.exe" if windows else "build-script-build"
+            require(primary in names, f"Cargo build-script output is missing its executable: {filenames}")
         test = event["profile"]["test"]
 
         measured = {name: value for name, value in event.items() if name != "fresh"}
