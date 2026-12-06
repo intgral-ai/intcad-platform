@@ -350,7 +350,8 @@ mod tests {
         for k in keys {
             assert_eq!(properties[k], format!("{k} text"), "{k}");
         }
-        assert_eq!(properties.as_object().map(Map::len), Some(keys.len()), "{properties}");
+        // Process and finish (#20) are listed though not set.
+        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 2), "{properties}");
         let refused = s.execute("document.metadata.set", &json!({"key": "colour", "value": "red"})).unwrap_err().to_string();
         assert!(refused.contains("`colour` is not a design property: Intcad's are project, part_number,"), "{refused}");
     }

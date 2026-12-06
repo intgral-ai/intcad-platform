@@ -216,6 +216,7 @@ fn instance_copy_uses_selected_source_transform() {
 #[test]
 fn instance_world_move_under_rotated_parent_uses_selected_path() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (_, parent) = created(&mut s, "Parent");
     run(&mut s, "occurrence.move", json!({"occurrence": parent, "axis": [0,0,1], "angle": "90 deg"}));
     let (_, child) = created(&mut s, "Child");
@@ -229,6 +230,7 @@ fn instance_world_move_under_rotated_parent_uses_selected_path() {
 #[test]
 fn instance_authoring_at_second_placement_keeps_definition_shared() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (component, first) = created(&mut s, "Block");
     let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20,0,0]}))["occurrence"].as_u64().unwrap();
     run(&mut s, "component.activate", json!({"component": component, "occurrence": second, "path": [second]}));
@@ -639,6 +641,7 @@ fn context_new_child_uses_inactive_parent_placement() {
 #[test]
 fn paste_new_uses_selected_pending_placement() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (component, first) = created(&mut s, "Part");
     run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1}));
     let second = run(&mut s, "occurrence.copy", json!({"occurrence":first,"translate":[20,0,0]}))["occurrence"].as_u64().unwrap();
@@ -807,6 +810,7 @@ fn a_linked_design_brings_its_bodies_in_and_follows_edits_to_the_part_file() {
     saved_box_design(&part, 30.0);
     // When an assembly inserts it as a linked component, the plate's body is in the assembly.
     let mut assembly = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut assembly);
     let inserted = assembly.execute(INSERT_DESIGN, &json!({"path": part, "translate": [50, 0, 0]}));
     let inserted = inserted.unwrap_or_else(|e| panic!("{INSERT_DESIGN}: {e}"));
     let occurrence = inserted["occurrence"].as_u64().unwrap_or_else(|| panic!("no occurrence in {inserted}"));
@@ -919,6 +923,7 @@ fn component_list_gives_each_component_only_its_own_contents() {
 #[test]
 fn matrix_move_turns_a_quarter_and_moves() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (_, occ) = created(&mut s, "Block");
     run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1}));
     // 90 degrees about Z, then (10, 20, 30): (x, y, z) goes to (10 - y, 20 + x, 30 + z).
@@ -1266,6 +1271,7 @@ fn a_hole_at_a_point_on_a_nested_step_parts_face_drills_it() {
 #[test]
 fn pasted_bodies_go_into_the_component_where_the_body_is() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
     let (component, occurrence) = created(&mut s, "A");
     run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [100,0,0]}));
@@ -1289,6 +1295,7 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
 #[test]
 fn components_paste_in_place_into_another_component() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (part, part_occurrence) = created(&mut s, "Part");
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2}));
     run(&mut s, "occurrence.move", json!({"occurrence": part_occurrence, "translate": [50,0,0]}));
@@ -1313,6 +1320,7 @@ fn components_paste_in_place_into_another_component() {
 #[test]
 fn a_component_pasted_into_an_instanced_component_goes_into_every_instance() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (_, part_occurrence) = created(&mut s, "Part");
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -1334,6 +1342,7 @@ fn a_component_pasted_into_an_instanced_component_goes_into_every_instance() {
 #[test]
 fn a_body_pasted_into_an_instanced_component_goes_into_every_instance() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube"}));
     let (plate, first) = created(&mut s, "Plate");
     let second = run(&mut s, "occurrence.copy", json!({"component": plate, "translate": [0,100,0]}))["occurrence"].as_u64().unwrap();
@@ -1350,6 +1359,7 @@ fn a_body_pasted_into_an_instanced_component_goes_into_every_instance() {
 #[test]
 fn reparent_keeps_the_world_position_and_follows_paths() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (parent_component, parent) = created(&mut s, "Parent");
     run(&mut s, "occurrence.move", json!({"occurrence": parent, "translate": [100,0,0], "axis": [0,0,1], "angle": "90 deg"}));
     let (_, child) = created(&mut s, "Child");
@@ -1433,6 +1443,7 @@ fn reparent_carries_a_face_sketch_made_through_another_placement_of_the_parent()
 #[test]
 fn reparent_refuses_cycles_and_moves_out_of_a_named_instance() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (parent_component, parent) = created(&mut s, "Parent");
     let (child_component, child) = created(&mut s, "Child");
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2}));

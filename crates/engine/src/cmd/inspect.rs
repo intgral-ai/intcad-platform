@@ -14,6 +14,7 @@ use crate::params::{bad, bool_, str_, string_list};
 use crate::schema::inspect::{
     BodyListParams, FaceCylinder, ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams,
 };
+use crate::schema::mass_properties::MassStatus;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -35,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .key("I")
         .noundo()
-        .params("bodies?: [names] (default all); names_only?: bool (each world body's name and its definition's, nothing measured) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies; area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; or items: [1-2 selections] (face/edge: type, body, point; index optional) → length/area/volume; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle"),
+        .params("bodies?: [names] (default all); names_only?: bool (each world body's name and its definition's, nothing measured) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies; area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; mass_status per body and in total (measured, assumed, unknown, not_applicable); a closed body without a material has material, density and mass null (mass_status unknown), so total.mass_g is null and total.known_mass_g sums the known masses, with a warning naming it (a session started with unassigned_material_mass default_density weighs it at the default material's density, assumed); a closed body that fails to measure (error) has mass_g null and mass_status unknown, so total.mass_g is null; or items: [1-2 selections] (face/edge: type, body, point; index optional) → length/area/volume; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle"),
     CommandSpec::new("document.inspect", "Inspect Design", inspect).icon("inspect").noundo().params("measure?: bool (include body measurements)"),
     CommandSpec::new("document.revision", "Design Revision", revision).icon("inspect").noundo().params(
         "→ document_id (this open design's id: kept while it stays open, another for each design started or opened), \
@@ -150,7 +151,16 @@ pub(super) fn measure_body(
     Ok(measured)
 }
 
+/// In test builds, a body with this name fails to measure: no command makes a real body fail
+/// on demand.
+#[cfg(test)]
+pub(crate) const FAILS_TO_MEASURE: &str = "FailsToMeasure";
+
 fn measure_sheet_json(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> Value {
+    #[cfg(test)]
+    if b.name == FAILS_TO_MEASURE {
+        return json!({"name": b.name, "error": "a test's measuring failure"});
+    }
     match measure_body(b, definitions) {
         Ok(m) => {
             let closed = encloses_volume(&b.body);
@@ -196,15 +206,31 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         .zip(&selected)
         .map(|(m, b)| m.unwrap_or_else(|| json!({"name": b.name, "error": "measuring this body failed"})))
         .collect();
-    // Mass from each body's material.
+    // Mass from each body's material; a body without one weighs as the session says (unknown,
+    // or at the default density).
+    let mut status = MassStatus::NotApplicable;
+    let mut no_material: Vec<String> = Vec::new();
     for (b, body) in bodies.iter_mut().zip(selected) {
         let source = body.definition_name();
+        let weighing = super::mass_properties::weigh(&s.doc, source, s.unassigned_material_mass);
         // Every body's material, measured or not: naming it takes no measuring.
-        b["material"] = json!(s.doc.body_material(source));
+        b["material"] = json!(weighing.material);
         if let Some(v) = b["volume_mm3"].as_f64() {
-            let rho = s.doc.density(source);
-            b["density_g_cm3"] = json!(rho);
-            b["mass_g"] = json!(v * rho / 1000.0);
+            b["density_g_cm3"] = json!(weighing.density);
+            b["mass_g"] = json!(weighing.density.map(|rho| v * rho / 1000.0));
+            b["mass_status"] = json!(weighing.status);
+            status = status.max(weighing.status);
+            if weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
+                no_material.push(body.name.clone());
+            }
+        } else if b.get("error").is_some() && encloses_volume(&body.body) {
+            // A closed body that could not be measured has a mass nobody knows, so the total has
+            // none either: never quietly a partial sum.
+            b["mass_g"] = Value::Null;
+            b["mass_status"] = json!(MassStatus::Unknown);
+            status = MassStatus::Unknown;
+        } else {
+            b["mass_status"] = json!(MassStatus::NotApplicable);
         }
         // Only Measure exposes sheet boundary counts; document.inspect keeps kernel counts.
         if let Some(sheet) = definitions.sheets.iter().find(|sheet| sheet.body == source) {
@@ -221,10 +247,15 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let tf: u64 = bodies.iter().filter_map(|b| b["faces"].as_u64()).sum();
     let te: u64 = bodies.iter().filter_map(|b| b["edges"].as_u64()).sum();
     let tvx: u64 = bodies.iter().filter_map(|b| b["vertices"].as_u64()).sum();
-    let tm: f64 = bodies.iter().filter_map(|b| b["mass_g"].as_f64()).sum();
-    Ok(
-        json!({"body_count": bodies.len(), "bodies": bodies, "total": {"open_bodies_skipped": skipped, "volume_mm3": tv, "area_mm2": ta, "mass_g": tm, "faces": tf, "edges": te, "vertices": tvx}}),
-    )
+    // The total is unknown when a body's mass is: never quietly a partial sum.
+    let known: f64 = bodies.iter().filter_map(|b| b["mass_g"].as_f64()).sum();
+    let tm = (status != MassStatus::Unknown).then_some(known);
+    let mut out = json!({"body_count": bodies.len(), "bodies": bodies, "total": {"open_bodies_skipped": skipped, "volume_mm3": tv, "area_mm2": ta,
+        "mass_g": tm, "known_mass_g": known, "mass_status": status, "faces": tf, "edges": te, "vertices": tvx}});
+    if let Some(warning) = super::mass_properties::unassigned_warning(s.unassigned_material_mass.status(), &no_material) {
+        out["warnings"] = json!([warning]);
+    }
+    Ok(out)
 }
 
 /// Sketch `id`, placed where the placed model `world` has it (its component's placement).

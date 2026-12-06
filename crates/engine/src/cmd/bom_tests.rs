@@ -188,9 +188,13 @@ fn csv_quotes_every_field_and_json_writes_the_rows() {
     let text = std::fs::read_to_string(&csv).unwrap();
     assert_eq!(
         text,
-        "\"item\",\"part_number\",\"description\",\"revision\",\"count\",\"definition\"\n\
-         \"1\",\"PL-100\",\"Plate, 3 mm\",\"B\",\"3\",\"Plate\"\n\
-         \"2\",\"PN-040\",\"Pin \"\"short\"\", 4 mm\",\"\",\"2\",\"Pin\"\n"
+        "\u{feff}\"item\",\"part_number\",\"description\",\"revision\",\"count\",\"definition\",\"unit\",\"make_or_buy\",\"process\",\
+         \"material\",\"grade_source\",\"material_status\",\"thickness_mm\",\"finish\",\"mass_g\",\"mass_status\",\"bom_type\",\"conflict\",\
+         \"files\",\"prop:finish\"\n\
+         \"1\",\"PL-100\",\"Plate, 3 mm\",\"B\",\"3\",\"Plate\",\"EA\",\"make\",\"\",\"\",\"\",\"none\",\"\",\"\",\"\",\"unknown\",\"normal\",\"\",\
+         \"\",\"\"\n\
+         \"2\",\"PN-040\",\"Pin \"\"short\"\", 4 mm\",\"\",\"2\",\"Pin\",\"EA\",\"make\",\"\",\"\",\"\",\"none\",\"\",\"zinc\",\"\",\"unknown\",\
+         \"normal\",\"\",\"\",\"zinc\"\n"
     );
     let json_path = dir.join("bom.json");
     run(&mut s, "assembly.bom", json!({"path": json_path, "levels": "top"}));
@@ -267,7 +271,7 @@ fn a_components_refusals_speak_of_part_properties() {
     assert!(
         bogus.ends_with(
             "`bogus` is not a part property: Intcad's are project, part_number, revision, author, organization, description, \
-             license, bom_type; another tool's data goes under a reverse-DNS key such as `com.example.tool`"
+             process, finish, license, bom_type; another tool's data goes under a reverse-DNS key such as `com.example.tool`"
         ),
         "{bogus}"
     );
@@ -275,8 +279,8 @@ fn a_components_refusals_speak_of_part_properties() {
     assert!(refusal(&mut s, json!({"component": "Pin", "values": {"": "x"}})).contains("`` is not a part property"));
     // Nothing to change: the same list as before the table.
     assert!(refusal(&mut s, json!({"component": "Pin"})).ends_with(
-        "give part_number, description, revision, bom_type, values or properties (project, part_number, revision, author, \
-         organization, description, license, bom_type)"
+        "give part_number, description, revision, process, finish, bom_type, values or properties (project, part_number, \
+         revision, author, organization, description, process, finish, license, bom_type)"
     ));
     // Only the bill of materials' keys are parameters of their own; the others go in `values`.
     assert!(refusal(&mut s, json!({"component": "Pin", "author": "Jane"})).contains("give part_number, description, revision"));
@@ -512,7 +516,13 @@ fn group_children_keeps_an_inseparable_parts_purchased_children_in_its_row() {
     run(&mut s, "assembly.bom", json!({"group_children": true, "path": path}));
     let text = std::fs::read_to_string(path).unwrap();
     let rows: Vec<&str> = text.lines().skip(1).collect();
-    assert_eq!(rows, ["\"1\",\"SUB-1\",\"\",\"\",\"2\",\"Sub\"", "\"1.1\",\"M2x10\",\"\",\"\",\"4\",\"Screw\""]);
+    assert_eq!(
+        rows,
+        [
+            "\"1\",\"SUB-1\",\"\",\"\",\"2\",\"Sub\",\"EA\",\"make\",\"\",\"\",\"\",\"not_applicable\",\"\",\"\",\"\",\"not_applicable\",\"inseparable\",\"\",\"\"",
+            "\"1.1\",\"M2x10\",\"\",\"\",\"4\",\"Screw\",\"EA\",\"buy\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"purchased\",\"\",\"\""
+        ]
+    );
 
     // In its own context the component still lists all its parts, regardless of its type.
     let own = run(&mut s, "assembly.bom", json!({"component": "Sub", "group_children": true}));
@@ -627,6 +637,41 @@ fn kits_with_one_part_number_fold_together_only_when_their_contents_types_match(
     assert_eq!((same.len(), same[0].0, same[0].1.len(), same[0].1[0].1, same[0].1[0].2), (1, 2, 1, 1, 2), "{same:?}");
     set_type(&mut s, "BoltB", "purchased");
     assert_eq!(kits(&mut s), [(1, vec![("BoltA".into(), 1, 1)]), (1, vec![("BoltB".into(), 1, 1)])]);
+    // The one part number on two kit rows is a conflict, in the types of what the kits hold.
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let (_, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!((&conflicts[0]["part_number"], &conflicts[0]["differs"]), (&json!("KIT"), &json!(["bom_type"])), "{r}");
+}
+
+#[test]
+fn swapping_which_bodies_belong_to_phantoms_keeps_assembly_rows_separate() {
+    let mut s = Session::default();
+    for (suffix, phantom_length) in [("A", 10), ("B", 20)] {
+        let group = format!("Group{suffix}");
+        run(&mut s, "component.create", json!({"name": group, "activate": false}));
+        run(&mut s, "component.metadata.set", json!({"component": group, "part_number": "GROUP"}));
+        for length in [10, 20] {
+            let part = format!("Part{length}{suffix}");
+            let body = format!("Body{length}{suffix}");
+            run(&mut s, "component.create", json!({"name": part, "parent": group}));
+            run(&mut s, "solid.box", json!({"length": length, "width": 10, "height": 10, "body_name": body}));
+            run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel"}));
+            if length == phantom_length {
+                set_type(&mut s, &part, "phantom");
+            }
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let mass = design_mass(&mut s);
+    for params in [json!({}), json!({"levels": "top"}), json!({"group_children": true})] {
+        let bom = run(&mut s, "assembly.bom", params);
+        let (rows, conflicts) = rows_and_conflicts(&bom);
+        assert_eq!(rows.iter().filter(|(number, _, _)| number == "GROUP").count(), 2, "{bom}");
+        assert_eq!(conflicts.len(), 1, "{bom}");
+        assert_eq!(conflicts[0]["differs"], json!(["bom_type"]), "{bom}");
+        assert!(near(bom["total_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "{mass} {bom}");
+    }
 }
 
 #[test]
@@ -680,6 +725,370 @@ fn a_bom_type_is_one_undo_step_survives_save_and_open_and_evaluates_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A small shop assembly: plates placed three times, a hinge placed twice holding a pin, a
+/// purchased bolt, a washer, and a bracket that reuses the plate's part number by mistake. Plate
+/// Aluminum, pin Stainless Steel, washer Steel; the bolt and the bracket have no material.
+fn shop_assembly() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "PlateBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Hinge", "activate": false}));
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "Hinge"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 30, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Hinge", "translate": [0, 50, 0]}));
+    for (name, body, diameter, height) in [("Bolt", "BoltBody", 5, 20), ("Washer", "WasherBody", 10, 1)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.cylinder", json!({"diameter": diameter, "height": height, "body_name": body}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BracketBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "part_number": "PL-100", "description": "Plate, 3 mm", "revision": "B"}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component": "Pin", "part_number": "PN-040", "description": "Pin 4 x 30", "properties": {"finish": "zinc"}}),
+    );
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component": "Bolt", "part_number": "PN-2", "description": "Bolt M5 x 20", "bom_type": "purchased",
+            "properties": {"vendor": "ACME Fasteners", "material": "A2-70"}}),
+    );
+    run(&mut s, "component.metadata.set", json!({"component": "Washer", "part_number": "PN-10", "description": "Washer M5"}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component": "Bracket", "part_number": "PL-100", "description": "Bracket, 10 mm cube", "revision": "A"}),
+    );
+    for (body, material) in [("PlateBody", "Aluminum"), ("PinBody", "Stainless Steel"), ("WasherBody", "Steel")] {
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+    }
+    s
+}
+
+/// The rows' part numbers, definitions and counts, and the reply's conflicts.
+fn rows_and_conflicts(r: &Value) -> (Vec<(String, String, u64)>, Vec<Value>) {
+    (summary(r), r["conflicts"].as_array().cloned().unwrap_or_else(|| panic!("`conflicts` is always a list: {r}")))
+}
+
+fn id(s: &Session, name: &str) -> u64 {
+    s.doc.find_component(name).unwrap()
+}
+
+/// #19: the bracket that reuses the plate's part number is a row of its own and a
+/// conflict that says what differs, in the reply, the CSV and the JSON file.
+#[test]
+fn a_part_number_shared_by_different_parts_is_a_conflict_not_a_merge() {
+    let mut s = shop_assembly();
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(
+        rows,
+        [
+            ("PL-100".into(), "Bracket".into(), 1),
+            ("PL-100".into(), "Plate".into(), 3),
+            ("PN-2".into(), "Bolt".into(), 1),
+            ("PN-10".into(), "Washer".into(), 1),
+            ("PN-040".into(), "Pin".into(), 2)
+        ],
+        "{r}"
+    );
+    assert_eq!((r["rows"][0]["description"].as_str(), r["rows"][0]["revision"].as_str()), (Some("Bracket, 10 mm cube"), Some("A")));
+    assert_eq!((r["rows"][1]["description"].as_str(), r["rows"][1]["revision"].as_str()), (Some("Plate, 3 mm"), Some("B")));
+    assert_eq!(r["total_occurrences"], 8, "the same parts, counted apart");
+    assert_eq!(
+        conflicts,
+        [json!({"part_number": "PL-100", "rows": [1, 2], "components": [id(&s, "Bracket"), id(&s, "Plate")],
+            "differs": ["description", "revision", "material", "geometry"]})],
+        "{r}"
+    );
+
+    // The CSV says which other rows share the number; the JSON file carries the conflicts.
+    let dir = scratch("conflict");
+    let csv = dir.join("bom.csv");
+    run(&mut s, "assembly.bom", json!({"path": csv}));
+    let table = csv_table(&std::fs::read_to_string(&csv).unwrap());
+    let conflict = column(&table, "conflict");
+    let line = |i: usize| (table[i][..6].to_vec(), table[i][conflict].clone());
+    let cells = |c: [&str; 6]| c.map(String::from).to_vec();
+    assert_eq!(line(1), (cells(["1", "PL-100", "Bracket, 10 mm cube", "A", "1", "Bracket"]), "2".into()));
+    assert_eq!(line(2), (cells(["2", "PL-100", "Plate, 3 mm", "B", "3", "Plate"]), "1".into()));
+    assert_eq!(line(3), (cells(["3", "PN-2", "Bolt M5 x 20", "", "1", "Bolt"]), String::new()));
+    let json_path = dir.join("bom.json");
+    run(&mut s, "assembly.bom", json!({"path": json_path}));
+    let back: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(back["conflicts"], r["conflicts"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #19: placements of one definition, definitions linked to one file, and an unlinked part
+/// built the same way with the same properties are one part: one row, no conflict. Parts linked to
+/// one file stay one row even after one of them is changed here.
+#[test]
+fn parts_linked_to_one_file_and_an_identical_unlinked_part_share_a_row() {
+    let dir = scratch("linked-plate");
+    let source = dir.join("plate.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "document.metadata.set", json!({"values": {"part_number": "PL-100", "description": "Plate, 3 mm", "revision": "B"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    // Two definitions linked to the file, the second placed twice: three plates.
+    let first = run(&mut s, "component.insert_design", json!({"path": source, "name": "PlateA", "reuse": false}))["component"].as_u64().unwrap();
+    let second =
+        run(&mut s, "component.insert_design", json!({"path": source, "name": "PlateB", "reuse": false, "translate": [50, 0, 0]}))["component"]
+            .as_u64()
+            .unwrap();
+    assert_ne!(first, second, "two definitions linked to one file");
+    run(&mut s, "occurrence.copy", json!({"component": second, "translate": [100, 0, 0]}));
+    // The same plate built here, not linked, with the same part properties.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "PlateCopy"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "PlateCopy", "part_number": "PL-100", "description": "Plate, 3 mm", "revision": "B"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("PL-100", 4)], "{r}");
+    assert_eq!(r["rows"][0]["components"].as_array().map(Vec::len), Some(3), "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+
+    // The linked parts stay one part whatever is changed here; the unlinked one is compared.
+    run(&mut s, "component.metadata.set", json!({"component": second, "description": "Plate, 3 mm, here"}));
+    run(&mut s, "component.metadata.set", json!({"component": "PlateCopy", "revision": "C"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    let counts: Vec<(&str, u64)> = rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect();
+    assert_eq!(counts, [("PL-100", 3), ("PL-100", 1)], "the linked plates and the copy: {r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["revision"]), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An L-shaped bracket, from `x` along X (`-1`: mirrored in the YZ plane), in a component of its own.
+fn l_bracket(s: &mut Session, name: &str, x: f64) {
+    run(s, "component.create", json!({"name": name}));
+    let corner = |length: f64| if x < 0.0 { -length } else { 0.0 };
+    run(s, "solid.box", json!({"length": 30, "width": 10, "height": 3, "corner": [corner(30.0), 0, 0]}));
+    run(s, "solid.box", json!({"length": 3, "width": 10, "height": 20, "corner": [corner(3.0), 0, 0], "operation": "join"}));
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "component.metadata.set", json!({"component": name, "part_number": "BR-1", "description": "Bracket"}));
+}
+
+/// #19: a bracket and its mirror image measure the same volume and area, but their centres of
+/// mass are on either side of the mirror: two rows and a conflict in geometry.
+#[test]
+fn a_part_and_its_mirror_image_sharing_a_part_number_are_a_conflict() {
+    let mut s = Session::default();
+    l_bracket(&mut s, "BracketL", 1.0);
+    l_bracket(&mut s, "BracketR", -1.0);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows, [("BR-1".into(), "BracketL".into(), 1), ("BR-1".into(), "BracketR".into(), 1)], "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["geometry"]), "{r}");
+    assert_eq!(conflicts[0]["rows"], json!([1, 2]));
+}
+
+/// #19: two different subassemblies with one part number and one description, neither with bodies
+/// of its own, are compared on everything placed below them: at the top level they are two rows
+/// and a conflict in geometry, not one row that counts the first one's contents twice.
+#[test]
+fn different_subassemblies_sharing_a_part_number_are_a_conflict_in_geometry() {
+    let mut s = Session::default();
+    for (group, part, length) in [("GroupA", "PartA", 10), ("GroupB", "PartB", 30)] {
+        run(&mut s, "component.create", json!({"name": group, "activate": false}));
+        run(&mut s, "component.create", json!({"name": part, "parent": group}));
+        run(&mut s, "solid.box", json!({"length": length, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": group, "part_number": "GB-1", "description": "Gear group"}));
+    }
+    let r = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows, [("GB-1".into(), "GroupA".into(), 1), ("GB-1".into(), "GroupB".into(), 1)], "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["geometry"]), "{r}");
+    assert_eq!(conflicts[0]["rows"], json!([1, 2]), "{r}");
+    // Each row weighs its own contents, so the total is the design's mass.
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+    let r = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    let mass = design_mass(&mut s);
+    assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "the design's mass {mass}: {r}");
+}
+
+/// #19: two otherwise identical parts with one part number, one bought and one made, are two rows
+/// (a bought part is not a made one) and a conflict in their bill of materials type: one part
+/// number on two rows is never silent.
+#[test]
+fn one_part_number_bought_and_made_is_a_conflict_in_bom_type() {
+    let mut s = Session::default();
+    for name in ["BoughtX", "MadeX"] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": "X", "description": "Block"}));
+    }
+    set_type(&mut s, "BoughtX", "purchased");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(typed(&r), [row("X", "purchased", 1), row("X", "normal", 1)], "{r}");
+    let (_, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["bom_type"]), "{r}");
+    assert_eq!(conflicts[0]["rows"], json!([1, 2]), "{r}");
+    assert_eq!(conflicts[0]["components"], json!([id(&s, "BoughtX"), id(&s, "MadeX")]), "{r}");
+    // Grouped by definition, the same part on two rows is what was asked for: no conflict.
+    set_type(&mut s, "BoughtX", "normal");
+    let r = run(&mut s, "assembly.bom", json!({"group_by": ["definition"]}));
+    assert_eq!(typed(&r), [row("X", "normal", 1), row("X", "normal", 1)], "{r}");
+    assert!(rows_and_conflicts(&r).1.is_empty(), "{r}");
+}
+
+/// #19: two unlinked parts with the same geometry and every property the same are one row;
+/// a different finish on one of them makes two rows and a conflict in finish.
+#[test]
+fn identical_parts_share_a_row_until_their_finish_differs() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Spacer"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 12}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component": "Spacer", "part_number": "SP-8", "description": "Spacer 8 x 12", "finish": "anodised"}),
+    );
+    run(&mut s, "component.paste_new", json!({"component": "Spacer", "translate": [20, 0, 0]}));
+    assert_eq!(s.doc.components.len(), 2, "an independent copy is a definition of its own");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("SP-8", 2)], "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+
+    let copy = s.doc.components.iter().map(|c| c.id).max().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": copy, "finish": "black oxide"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("SP-8", 1), ("SP-8", 1)], "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["finish"]), "{r}");
+    let finishes: Vec<&str> = r["rows"].as_array().unwrap().iter().filter_map(|row| row["finish"].as_str()).collect();
+    assert_eq!(finishes.len(), 2, "each row says its own finish: {r}");
+    assert!(finishes.contains(&"anodised") && finishes.contains(&"black oxide"), "{r}");
+}
+
+/// #19: a size of socket head cap screw inserted twice is one row of two, without a conflict.
+#[test]
+fn two_inserted_screws_of_one_size_are_one_row() {
+    let mut s = Session::default();
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20}));
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [30, 0, 0]}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("ISO 4762 M5x20", 2)], "{r}");
+    assert_eq!(r["rows"][0]["components"].as_array().map(Vec::len), Some(2));
+    assert!(conflicts.is_empty(), "{r}");
+}
+
+/// #19's standard-part rule on its own: one size of a standard part is one row even when the two
+/// definitions no longer have the same properties, so the geometry rule could not have merged them.
+#[test]
+fn standard_parts_of_one_size_share_a_row_even_when_their_properties_differ() {
+    let mut s = Session::default();
+    let a = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20}))["component"].as_u64().unwrap();
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [30, 0, 0]}));
+    run(&mut s, "component.metadata.set", json!({"component": a, "description": "Cap screw, A2", "properties": {"vendor": "ACME"}}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("ISO 4762 M5x20", 2)], "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+    // Another length is another part: its own number, its own row.
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 25, "point": [60, 0, 0]}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(rows_and_conflicts(&r).0.len(), 2, "{r}");
+}
+
+/// #20: a design that is one part, with its own part number, is one row from the
+/// design's own properties.
+#[test]
+fn a_single_part_design_is_one_row_from_its_own_properties() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "body_name": "Bracket"}));
+    run(&mut s, "document.metadata.set", json!({"values": {"part_number": "BR-001", "revision": "A", "description": "Bracket, 4 mm"}}));
+    run(&mut s, "material.assign", json!({"bodies": ["Bracket"], "material": "Steel"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{r}");
+    let row = &rows[0];
+    assert_eq!((row["part_number"].as_str(), row["count"].as_u64()), (Some("BR-001"), Some(1)), "{r}");
+    assert_eq!((row["description"].as_str(), row["revision"].as_str()), (Some("Bracket, 4 mm"), Some("A")));
+    assert_eq!(row["definition"].as_str(), Some(s.doc.name.as_str()), "the design's name");
+    assert_eq!(row["components"], json!([0]), "the design's own bodies are the root's");
+    assert_eq!(row["bom_type"], "normal");
+    assert_eq!(r["total_occurrences"], 1);
+    assert!(r["conflicts"].as_array().is_some_and(Vec::is_empty), "{r}");
+    // Its finish and process are the design's.
+    run(&mut s, "document.metadata.set", json!({"values": {"finish": "powder coat, RAL 9005", "process": "laser cut"}}));
+    let row = run(&mut s, "assembly.bom", json!({}))["rows"][0].clone();
+    assert_eq!((row["finish"].as_str(), row["process"].as_str()), (Some("powder coat, RAL 9005"), Some("laser cut")), "{row}");
+}
+
+/// #20: the design's own bodies are one row beside its components' rows; without a part
+/// number the row is named after the design and its part number is empty. A component's own bill of
+/// materials has no such row.
+#[test]
+fn the_designs_own_bodies_are_a_row_beside_its_components() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 5, "body_name": "Base"}));
+    for (name, x) in [("Post", 0), ("Cap", 20)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 5]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "component.metadata.set", json!({"component": "Post", "part_number": "PO-1"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{r}");
+    let design = s.doc.name.clone();
+    let root: Vec<&Value> = rows.iter().filter(|row| row["components"] == json!([0])).collect();
+    assert_eq!(root.len(), 1, "{r}");
+    assert_eq!(
+        (root[0]["part_number"].as_str(), root[0]["definition"].as_str(), root[0]["count"].as_u64()),
+        (Some(""), Some(design.as_str()), Some(1))
+    );
+    assert_eq!(r["total_occurrences"], 3);
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({"levels": "top"}))).len(), 3, "at the top level too");
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({"component": "Post"}))).len(), 0, "a component lists what it holds");
+}
+
+/// #20: finish and process are part properties of the design and of each component, set and read
+/// like the part number, and each row carries them.
+#[test]
+fn finish_and_process_are_part_properties_of_the_design_and_of_each_component() {
+    let mut s = assembly();
+    let r = run(&mut s, "component.metadata.set", json!({"component": "Plate", "finish": "anodised, clear", "process": "CNC milling"}));
+    assert_eq!(r["changed"], json!(["process", "finish"]), "in the bill of materials' column order: {r}");
+    let plate = run(&mut s, "component.metadata", json!({"component": "Plate"}));
+    assert_eq!((plate["finish"].as_str(), plate["process"].as_str()), (Some("anodised, clear"), Some("CNC milling")), "{plate}");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!((r["rows"][0]["finish"].as_str(), r["rows"][0]["process"].as_str()), (Some("anodised, clear"), Some("CNC milling")), "{r}");
+    assert_eq!(
+        (r["rows"][1]["finish"].as_str(), r["rows"][1]["process"].as_str()),
+        (Some("zinc"), Some("")),
+        "an empty fixed finish reads the free property of that name (#22): {r}"
+    );
+    assert_eq!(r["rows"][1]["properties"], json!({"finish": "zinc"}), "which stays a free property: {r}");
+    run(&mut s, "document.metadata.set", json!({"values": {"finish": "none", "process": "assembly"}}));
+    let design = run(&mut s, "document.metadata", json!({}));
+    assert_eq!((design["properties"]["finish"].as_str(), design["properties"]["process"].as_str()), (Some("none"), Some("assembly")), "{design}");
+    assert!(s.execute("component.metadata.set", &json!({"component": "Plate", "finish": 7})).is_err(), "text only");
+}
+
 #[test]
 fn hostile_bom_types_are_refused_without_a_change() {
     let mut s = machine();
@@ -708,4 +1117,526 @@ fn hostile_bom_types_are_refused_without_a_change() {
     }
     assert_eq!(run(&mut s, "component.metadata", json!({"component": "Gearbox"}))["bom_type"], "normal");
     assert_eq!(typed(&run(&mut s, "assembly.bom", json!({"levels": "top"}))), [row("GB-1", "normal", 1), row("PL-1", "normal", 1)]);
+}
+
+/// A CSV file's lines and fields, every field quoted as the bill of materials writes them (a
+/// doubled quote is one quote), after its byte order mark.
+fn csv_table(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut table = Vec::new();
+    for line in text.lines() {
+        let mut fields = Vec::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            assert_eq!(c, '"', "every field is quoted: {line}");
+            let mut field = String::new();
+            loop {
+                match chars.next() {
+                    Some('"') if chars.peek() == Some(&'"') => {
+                        chars.next();
+                        field.push('"');
+                    }
+                    Some('"') => break,
+                    Some(c) => field.push(c),
+                    None => panic!("an open quote: {line}"),
+                }
+            }
+            fields.push(field);
+            assert!(matches!(chars.next(), None | Some(',')), "fields are separated by commas: {line}");
+        }
+        table.push(fields);
+    }
+    table
+}
+
+/// The index of the column named `name` in a CSV table's first line.
+fn column(table: &[Vec<String>], name: &str) -> usize {
+    table[0].iter().position(|h| h == name).unwrap_or_else(|| panic!("no column `{name}`: {:?}", table[0]))
+}
+
+/// The reply's row for the component named `definition`.
+fn row_of<'a>(r: &'a Value, definition: &str) -> &'a Value {
+    r["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["definition"] == definition))
+        .unwrap_or_else(|| panic!("no row {definition}: {r}"))
+}
+
+/// Each warning's code, rows, components and bodies.
+fn warnings(r: &Value) -> Vec<(String, Vec<u64>, Vec<u64>, Vec<String>)> {
+    let list = |w: &Value, k: &str| w[k].as_array().unwrap_or_else(|| panic!("`{k}` is a list: {w}")).clone();
+    r["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`warnings` is always a list: {r}"))
+        .iter()
+        .map(|w| {
+            (
+                w["code"].as_str().unwrap().to_string(),
+                list(w, "rows").iter().map(|v| v.as_u64().unwrap()).collect(),
+                list(w, "components").iter().map(|v| v.as_u64().unwrap()).collect(),
+                list(w, "bodies").iter().map(|v| v.as_str().unwrap().to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// What one body weighs, as `inspect.measure` says.
+fn body_mass(s: &mut Session, body: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({"bodies": [body]}));
+    m["total"]["mass_g"].as_f64().unwrap_or_else(|| panic!("{body} has a mass: {m}"))
+}
+
+/// The design's mass, as the root's `component.properties` says.
+fn design_mass(s: &mut Session) -> f64 {
+    let p = run(s, "component.properties", json!({"component": "root"}));
+    p["total"]["mass_g"].as_f64().unwrap_or_else(|| panic!("the design has a mass: {p}"))
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs()))
+}
+
+/// The names of the bodies of the component named `name`.
+fn bodies_of(s: &Session, name: &str) -> Vec<String> {
+    let c = id(s, name);
+    let st = s.model.state();
+    st.bodies.iter().filter(|b| s.doc.model_body_component(b) == c).map(|b| b.name.clone()).collect()
+}
+
+/// #22: a bought part (purchased, or a size of a library standard part) is `buy`, any other row
+/// `make`, and every row counts in each (`EA`).
+#[test]
+fn bought_and_standard_parts_are_buy_and_every_row_counts_in_each() {
+    let mut s = Session::default();
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20}));
+    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [30, 0, 0]}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let screws = &r["rows"][0];
+    assert_eq!(
+        (screws["part_number"].as_str(), screws["count"].as_u64(), screws["make_or_buy"].as_str(), screws["unit"].as_str()),
+        (Some("ISO 4762 M5x20"), Some(2), Some("buy"), Some("EA")),
+        "a standard part is bought: {r}"
+    );
+    assert_eq!(screws["bom_type"], "normal", "without being marked purchased: {r}");
+
+    let mut s = shop_assembly();
+    let r = run(&mut s, "assembly.bom", json!({}));
+    for (definition, make_or_buy) in [("Bracket", "make"), ("Plate", "make"), ("Bolt", "buy"), ("Washer", "make"), ("Pin", "make")] {
+        let row = row_of(&r, definition);
+        assert_eq!((row["make_or_buy"].as_str(), row["unit"].as_str()), (Some(make_or_buy), Some("EA")), "{definition}: {row}");
+    }
+}
+
+/// #22: a design that is one part with a library material lists that material, generic because
+/// there are no grades yet, and weighs it as measured.
+#[test]
+fn a_single_part_design_with_a_library_material_is_generic() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "body_name": "Bracket"}));
+    run(&mut s, "document.metadata.set", json!({"values": {"part_number": "BR-001", "revision": "A", "description": "Bracket, 4 mm"}}));
+    run(&mut s, "material.assign", json!({"bodies": ["Bracket"], "material": "Steel"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let row = &r["rows"][0];
+    assert_eq!(
+        (row["part_number"].as_str(), row["material"].as_str(), row["material_status"].as_str(), row["grade_source"].as_str()),
+        (Some("BR-001"), Some("Steel"), Some("generic"), Some("")),
+        "{r}"
+    );
+    assert_eq!((row["mass_status"].as_str(), row["thickness_mm"].as_str(), &row["files"]), (Some("measured"), Some(""), &json!([])), "{r}");
+    let mass = design_mass(&mut s);
+    assert!(near(row["mass_g"].as_f64().unwrap_or(f64::NAN), mass), "the design's mass {mass}: {r}");
+    assert!(near(mass, 60.0 * 30.0 * 4.0 * 7.85 / 1000.0), "Steel at 7.85 g/cm³: {mass}");
+    assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), mass) && near(r["known_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "{r}");
+    assert_eq!(r["unknown_mass_rows"], json!([]), "{r}");
+}
+
+/// #22 with #21: a row with a body without a material has an unknown mass, and the totals say what
+/// is known: no total, the known part (three plates, two pins and the washer) and the unknown
+/// rows (the bracket and the bolt). With the old behaviour those two are assumed at the default
+/// density and the total is the design's mass.
+#[test]
+fn rows_without_a_material_have_unknown_mass_and_the_totals_say_what_is_known() {
+    let mut s = shop_assembly();
+    let (plate, pin, washer) = (body_mass(&mut s, "PlateBody"), body_mass(&mut s, "PinBody"), body_mass(&mut s, "WasherBody"));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    for definition in ["Bracket", "Bolt"] {
+        let row = row_of(&r, definition);
+        assert_eq!((&row["mass_g"], row["mass_status"].as_str()), (&Value::Null, Some("unknown")), "{definition}: {row}");
+    }
+    for (definition, mass) in [("Plate", plate), ("Pin", pin), ("Washer", washer)] {
+        let row = row_of(&r, definition);
+        assert_eq!(row["mass_status"], "measured", "{definition}: {row}");
+        assert!(near(row["mass_g"].as_f64().unwrap_or(f64::NAN), mass), "{definition}, one unit {mass}: {row}");
+    }
+    assert!(r["total_mass_g"].is_null(), "no total when a row is unknown: {r}");
+    let known = 3.0 * plate + 2.0 * pin + washer;
+    assert!(near(r["known_mass_g"].as_f64().unwrap_or(f64::NAN), known), "plates, pins and washer {known}: {r}");
+    let items = |names: &[&str]| -> Value { json!(names.iter().map(|n| row_of(&r, n)["item"].clone()).collect::<Vec<_>>()) };
+    assert_eq!(r["unknown_mass_rows"], items(&["Bracket", "Bolt"]), "{r}");
+    assert_eq!(r["unknown_mass_rows"], json!([1, 3]));
+
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    for (definition, volume) in [("Bracket", 1000.0), ("Bolt", std::f64::consts::PI * 2.5 * 2.5 * 20.0)] {
+        let row = row_of(&r, definition);
+        assert_eq!(row["mass_status"], "assumed", "{definition}: {row}");
+        let assumed = volume * solidcraft_doc::DEFAULT_DENSITY / 1000.0;
+        assert!((row["mass_g"].as_f64().unwrap_or(f64::NAN) - assumed).abs() < 1e-3 * assumed, "{definition} {assumed}: {row}");
+    }
+    let mass = design_mass(&mut s);
+    assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "the design's mass {mass}: {r}");
+    assert!(near(r["known_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "{r}");
+    assert_eq!(r["unknown_mass_rows"], json!([]), "{r}");
+}
+
+/// #22: a row that stands for a whole subassembly (at the top level, a folded numbered part, a
+/// bought or an inseparable one) weighs every body below it and is known as well as its least
+/// known body; a row without bodies is not applicable and stays out of the totals. However the
+/// list is cut, its total is the design's mass, a phantom's own bodies included: they count where
+/// the phantom is placed, here in the design's own row.
+#[test]
+fn a_subassembly_row_weighs_everything_below_it_and_the_total_does_not_depend_on_the_cut() {
+    let mut s = machine();
+    let (plate, shaft, bearing) = (bodies_of(&s, "Plate"), bodies_of(&s, "Shaft"), bodies_of(&s, "Bearing"));
+    assert_eq!((plate.len(), shaft.len(), bearing.len()), (1, 1, 1));
+    run(&mut s, "material.assign", json!({"bodies": plate, "material": "Aluminum"}));
+    run(&mut s, "material.assign", json!({"bodies": shaft, "material": "Steel"}));
+    // The bearing has no material: the gearbox holding it is unknown at the top level.
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    let gearbox = row_of(&top, "Gearbox");
+    assert_eq!(
+        (&gearbox["mass_g"], gearbox["mass_status"].as_str(), gearbox["material"].as_str(), gearbox["material_status"].as_str()),
+        (&Value::Null, Some("unknown"), Some("Steel"), Some("mixed")),
+        "{top}"
+    );
+    assert_eq!(top["unknown_mass_rows"], json!([gearbox["item"]]), "{top}");
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(
+        (row_of(&flat, "Shaft")["mass_status"].as_str(), row_of(&flat, "Bearing")["mass_status"].as_str()),
+        (Some("measured"), Some("unknown"))
+    );
+
+    // Weighed the old way, the gearbox is assumed and weighs its shaft and bearing.
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+    let (shaft_mass, bearing_mass) = (body_mass(&mut s, &shaft[0]), body_mass(&mut s, &bearing[0]));
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    let gearbox = row_of(&top, "Gearbox");
+    assert_eq!(gearbox["mass_status"], "assumed", "{top}");
+    assert!(near(gearbox["mass_g"].as_f64().unwrap_or(f64::NAN), shaft_mass + bearing_mass), "{top}");
+
+    // A row without bodies (a manual, say) is not applicable and adds nothing.
+    run(&mut s, "component.create", json!({"name": "Manual", "activate": false}));
+    run(&mut s, "component.metadata.set", json!({"component": "Manual", "part_number": "DOC-1"}));
+    // The gearbox has a body of its own, a housing.
+    let gearbox_id = id(&s, "Gearbox");
+    run(&mut s, "component.activate", json!({"component": gearbox_id}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, -20], "body_name": "Housing"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(bodies_of(&s, "Gearbox"), ["Housing"]);
+    let housing = body_mass(&mut s, "Housing");
+    let mass = design_mass(&mut s);
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    let manual = row_of(&flat, "Manual");
+    assert_eq!(
+        (&manual["mass_g"], manual["mass_status"].as_str(), manual["material_status"].as_str()),
+        (&Value::Null, Some("not_applicable"), Some("not_applicable")),
+        "{flat}"
+    );
+
+    let cuts = [json!({}), json!({"levels": "top"}), json!({"group_children": true}), json!({"levels": "top", "group_by": ["definition"]})];
+    for (gearbox_type, bearing_type) in
+        [("normal", "normal"), ("purchased", "normal"), ("inseparable", "normal"), ("inseparable", "purchased"), ("phantom", "normal")]
+    {
+        set_type(&mut s, "Gearbox", gearbox_type);
+        set_type(&mut s, "Bearing", bearing_type);
+        for p in &cuts {
+            let r = run(&mut s, "assembly.bom", p.clone());
+            assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "gearbox {gearbox_type}, bearing {bearing_type}, {p}: {mass} {r}");
+            assert_eq!(r["unknown_mass_rows"], json!([]), "{r}");
+        }
+    }
+    // The phantom gearbox has no row; its housing is in the design's own row.
+    for p in &cuts {
+        let r = run(&mut s, "assembly.bom", p.clone());
+        let design = r["rows"].as_array().and_then(|rows| rows.iter().find(|row| row["components"] == json!([0])));
+        let design = design.unwrap_or_else(|| panic!("a row of the design's own bodies, {p}: {r}"));
+        assert!(near(design["mass_g"].as_f64().unwrap_or(f64::NAN), housing), "the housing {housing}, {p}: {r}");
+        assert!(r["rows"].as_array().unwrap().iter().all(|row| row["definition"] != "Gearbox"), "{p}: {r}");
+    }
+}
+
+/// #22: a row lists its bodies' materials (`; ` between different ones, a subassembly's of every
+/// body in it) and says whether every body has one: generic (there are no grades yet), none,
+/// mixed, or not applicable without bodies.
+#[test]
+fn a_row_lists_its_materials_and_says_whether_every_body_has_one() {
+    let mut s = Session::default();
+    for (component, bodies) in [
+        ("Two", &[("TwoA", Some("Steel")), ("TwoB", Some("Aluminum"))][..]),
+        ("Half", &[("HalfA", Some("Steel")), ("HalfB", None)][..]),
+        ("Bare", &[("BareA", None)][..]),
+    ] {
+        run(&mut s, "component.create", json!({"name": component}));
+        for (i, (body, material)) in bodies.iter().enumerate() {
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20 * i, 0, 0], "body_name": body}));
+            if let Some(material) = material {
+                run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+            }
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "component.create", json!({"name": "Label", "activate": false}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    for (definition, material, status) in
+        [("Two", "Aluminum; Steel", "generic"), ("Half", "Steel", "mixed"), ("Bare", "", "none"), ("Label", "", "not_applicable")]
+    {
+        let row = row_of(&r, definition);
+        assert_eq!((row["material"].as_str(), row["material_status"].as_str()), (Some(material), Some(status)), "{definition}: {row}");
+        assert_eq!(row["grade_source"], "", "no grades yet: {row}");
+    }
+
+    // At the top level the hinge's row lists the material of the pin inside it.
+    let mut s = shop_assembly();
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    let hinge = row_of(&top, "Hinge");
+    assert_eq!((hinge["material"].as_str(), hinge["material_status"].as_str()), (Some("Stainless Steel"), Some("generic")), "{top}");
+}
+
+/// #22: an open body (a construction surface) is not made and weighs nothing, so it counts toward
+/// no row's material, as it counts toward no mass: a steel solid beside an open sheet without a
+/// material is generic, not mixed; and a design whose own bodies are all open has no row for them
+/// (which would want a finish and a process).
+#[test]
+fn open_bodies_count_toward_no_rows_material_and_make_no_row_of_the_design() {
+    let mut s = Session::default();
+    let open_sheet = |s: &mut Session, sketch: &str, x: f64, body: &str| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(s, "sketch.line", json!({"points": [[x, 0], [x + 10.0, 0]], "ids": ["l1"]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": sketch, "curves": ["l1"], "distance": 10, "body_name": body}));
+    };
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BracketBody"}));
+    open_sheet(&mut s, "Guide", 30.0, "Construction");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "material.assign", json!({"bodies": ["BracketBody"], "material": "Steel"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "part_number": "BR-1"}));
+    assert_eq!(bodies_of(&s, "Bracket"), ["BracketBody", "Construction"]);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let bracket = row_of(&r, "Bracket");
+    assert_eq!(
+        (bracket["material"].as_str(), bracket["material_status"].as_str(), bracket["mass_status"].as_str()),
+        (Some("Steel"), Some("generic"), Some("measured")),
+        "{r}"
+    );
+    let codes: Vec<String> = warnings(&r).into_iter().map(|(code, ..)| code).collect();
+    assert!(!codes.iter().any(|c| c == "material_mixed" || c == "material_none"), "{r}");
+    assert_eq!(r["rows"].as_array().map(Vec::len), Some(1), "{r}");
+
+    // The design's own bodies, open only: no row.
+    open_sheet(&mut s, "Datum", 60.0, "DatumSheet");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(summary(&r), [("BR-1".into(), "Bracket".into(), 1)], "{r}");
+}
+
+/// #22: a sheet metal part's row says its sheet's thickness, a subassembly's the thicknesses of the
+/// sheets in it (`; ` between different ones), and any other row nothing.
+#[test]
+fn sheet_metal_rows_say_the_sheets_thickness() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "activate": false}));
+    for (name, body, t, x) in [("SideA", "SideABody", 2.0, 0.0), ("SideB", "SideBBody", 1.5, 200.0)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "Frame"}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": t, "corner": [x, 0, 0], "body_name": body}));
+        run(&mut s, "sheet.convert", json!({"body": body, "face": [x + 50.0, 30, t]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 100, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    for (definition, thickness) in [("SideA", "2"), ("SideB", "1.5"), ("Block", "")] {
+        assert_eq!(row_of(&flat, definition)["thickness_mm"].as_str(), Some(thickness), "{definition}: {flat}");
+    }
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(row_of(&top, "Frame")["thickness_mm"], "1.5; 2", "{top}");
+}
+
+/// #22: a row's finish and process are its fixed part properties; when one is empty, a free
+/// property with that name fills it, and when both are set and differ the fixed one wins with a
+/// warning.
+#[test]
+fn a_free_finish_or_process_fills_an_empty_fixed_one_and_a_different_one_is_warned_about() {
+    let mut s = shop_assembly();
+    let mismatches = |r: &Value| -> Vec<(String, Vec<u64>)> {
+        warnings(r)
+            .into_iter()
+            .filter(|(code, ..)| code.ends_with("_property_mismatch") && code != "material_property_mismatch")
+            .map(|(c, rows, ..)| (c, rows))
+            .collect()
+    };
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let pin = row_of(&r, "Pin");
+    assert_eq!((pin["finish"].as_str(), pin["process"].as_str()), (Some("zinc"), Some("")), "the free finish fills the empty one: {r}");
+    assert!(mismatches(&r).is_empty(), "{r}");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Pin", "properties": {"process": "turning"}}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(row_of(&r, "Pin")["process"], "turning", "{r}");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Pin", "finish": "nickel", "process": "turning"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let pin = row_of(&r, "Pin");
+    assert_eq!((pin["finish"].as_str(), pin["process"].as_str()), (Some("nickel"), Some("turning")), "the fixed ones win: {r}");
+    let item = pin["item"].as_u64().unwrap();
+    assert_eq!(mismatches(&r), [("finish_property_mismatch".to_string(), vec![item])], "the same process is no mismatch: {r}");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Pin", "process": "grinding"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(mismatches(&r), [("finish_property_mismatch".to_string(), vec![item]), ("process_property_mismatch".to_string(), vec![item])], "{r}");
+}
+
+/// #22: `warnings` names each problem once, by a fixed code, with its rows, their components and
+/// the bodies concerned: the shared part number, the bracket and the bolt without a material and
+/// so of unknown mass, the generic materials, the bolt's free property `material` that no body
+/// has, and the made parts without a finish or a process. With the old behaviour the unknown
+/// masses are assumed.
+#[test]
+fn warnings_name_the_rows_components_and_bodies_of_each_problem() {
+    let mut s = shop_assembly();
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (bracket, plate, bolt, washer, pin) = (id(&s, "Bracket"), id(&s, "Plate"), id(&s, "Bolt"), id(&s, "Washer"), id(&s, "Pin"));
+    let w = |code: &str, rows: &[u64], components: &[u64], bodies: &[&str]| {
+        (code.to_string(), rows.to_vec(), components.to_vec(), bodies.iter().map(|b| b.to_string()).collect::<Vec<String>>())
+    };
+    let expected = |mass: &str| {
+        vec![
+            w("part_number_conflict", &[1, 2], &[bracket, plate], &[]),
+            w("material_none", &[1, 3], &[bracket, bolt], &["BracketBody", "BoltBody"]),
+            w("material_generic", &[2, 4, 5], &[plate, washer, pin], &["PlateBody", "WasherBody", "PinBody"]),
+            w("material_property_mismatch", &[3], &[bolt], &["BoltBody"]),
+            w("finish_missing", &[1, 2, 4], &[bracket, plate, washer], &[]),
+            w("process_missing", &[1, 2, 4, 5], &[bracket, plate, washer, pin], &[]),
+            w(mass, &[1, 3], &[bracket, bolt], &["BracketBody", "BoltBody"]),
+        ]
+    };
+    assert_eq!(warnings(&r), expected("mass_unknown"), "{r}");
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+    assert_eq!(warnings(&run(&mut s, "assembly.bom", json!({}))), expected("mass_assumed"));
+}
+
+/// #23: the CSV starts with a UTF-8 byte order mark (so a spreadsheet shows Chinese text), keeps
+/// today's six columns first, then the other columns in a fixed order, then a `prop:` column per
+/// free property, by name; lines end in LF and every field is quoted. The JSON file carries the
+/// totals and warnings too.
+#[test]
+fn the_csv_starts_with_a_byte_order_mark_and_writes_every_column() {
+    let dir = scratch("every-column");
+    let mut s = shop_assembly();
+    let path = dir.join("bom.csv");
+    let r = run(&mut s, "assembly.bom", json!({"path": path}));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.get(..3), Some(&[0xEF, 0xBB, 0xBF][..]), "a UTF-8 byte order mark");
+    let text = std::str::from_utf8(&bytes[3..]).unwrap();
+    assert!(!text.contains('\r'), "LF line endings");
+    assert_eq!(
+        text.lines().next(),
+        Some(
+            "\"item\",\"part_number\",\"description\",\"revision\",\"count\",\"definition\",\"unit\",\"make_or_buy\",\"process\",\"material\",\
+             \"grade_source\",\"material_status\",\"thickness_mm\",\"finish\",\"mass_g\",\"mass_status\",\"bom_type\",\"conflict\",\"files\",\
+             \"prop:finish\",\"prop:material\",\"prop:vendor\""
+        ),
+        "{text}"
+    );
+    let table = csv_table(text);
+    let rows = r["rows"].as_array().unwrap();
+    assert_eq!(table.len(), 1 + rows.len(), "a line per row: {text}");
+    let line = |definition: &str| table.iter().find(|l| l.get(5).is_some_and(|d| d == definition)).cloned().unwrap();
+    let field = |l: &[String], name: &str| l[column(&table, name)].clone();
+    for (i, l) in table.iter().skip(1).enumerate() {
+        assert_eq!(l[0], (i + 1).to_string(), "in the reply's order: {text}");
+    }
+    let bolt = line("Bolt");
+    for (name, value) in [
+        ("make_or_buy", "buy"),
+        ("unit", "EA"),
+        ("bom_type", "purchased"),
+        ("material", ""),
+        ("material_status", "none"),
+        ("mass_g", ""),
+        ("mass_status", "unknown"),
+        ("prop:material", "A2-70"),
+        ("prop:vendor", "ACME Fasteners"),
+        ("prop:finish", ""),
+    ] {
+        assert_eq!(field(&bolt, name), value, "the bolt's {name}: {text}");
+    }
+    let plate = line("Plate");
+    let plate_mass = row_of(&r, "Plate")["mass_g"].to_string();
+    for (name, value) in [
+        ("make_or_buy", "make"),
+        ("material", "Aluminum"),
+        ("material_status", "generic"),
+        ("mass_g", plate_mass.as_str()),
+        ("mass_status", "measured"),
+        ("conflict", "1"),
+        ("grade_source", ""),
+        ("thickness_mm", ""),
+        ("files", ""),
+    ] {
+        assert_eq!(field(&plate, name), value, "the plate's {name}: {text}");
+    }
+    let pin = line("Pin");
+    assert_eq!((field(&pin, "finish"), field(&pin, "prop:finish")), ("zinc".to_string(), "zinc".to_string()), "{text}");
+
+    let json_path = dir.join("bom.json");
+    run(&mut s, "assembly.bom", json!({"path": json_path}));
+    let back: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    for k in ["rows", "total_mass_g", "known_mass_g", "unknown_mass_rows", "warnings", "conflicts"] {
+        assert_eq!(back[k], r[k], "the JSON file's {k}");
+    }
+    assert!(back["total_mass_g"].is_null() && back["known_mass_g"].is_number(), "{back}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #23: part numbers sort with their digits read as numbers, so PN-2 comes before PN-10 and PN-040;
+/// rows with one part number sort by name, then by id, as before, and rows without one come last.
+#[test]
+fn part_numbers_sort_with_their_digits_read_as_numbers() {
+    let mut s = shop_assembly();
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let order: Vec<(String, String, u64)> = r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["part_number"].as_str().unwrap().into(), row["definition"].as_str().unwrap().into(), row["item"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("PL-100".into(), "Bracket".into(), 1),
+            ("PL-100".into(), "Plate".into(), 2),
+            ("PN-2".into(), "Bolt".into(), 3),
+            ("PN-10".into(), "Washer".into(), 4),
+            ("PN-040".into(), "Pin".into(), 5)
+        ],
+        "{r}"
+    );
+
+    // Digits anywhere, letters after them, leading zeros, runs longer than any integer, and
+    // characters that are not digits sorting as before.
+    let mut s = Session::default();
+    let numbers = ["a1", "X100000000000000000000000", "A10", "", "B-1", "A2b", "A010", "X99999999999999999999999", "A2", "A2a", "A-5", "A5"];
+    for (i, pn) in numbers.iter().enumerate() {
+        let name = format!("C{i}");
+        run(&mut s, "component.create", json!({"name": name, "activate": false}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": pn}));
+    }
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let sorted: Vec<&str> = r["rows"].as_array().unwrap().iter().map(|row| row["part_number"].as_str().unwrap()).collect();
+    assert_eq!(
+        sorted,
+        ["A-5", "A2", "A2a", "A2b", "A5", "A010", "A10", "B-1", "X99999999999999999999999", "X100000000000000000000000", "a1", ""],
+        "{r}"
+    );
 }

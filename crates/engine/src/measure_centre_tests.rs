@@ -523,6 +523,7 @@ fn open_surface_measurements_have_no_volume_properties() {
 #[test]
 fn volume_totals_skip_open_surfaces_and_keep_closed_box_properties() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Box"}));
     let before = run(&mut s, "inspect.measure", json!({}));
     let b = &before["bodies"][0];
@@ -626,4 +627,75 @@ fn a_watertight_mesh_keeps_its_volume_and_an_open_mesh_has_none() {
     assert!(by("Open")["volume_mm3"].is_null() && by("Open")["mass_g"].is_null(), "{r}");
     assert_eq!(r["total"]["open_bodies_skipped"], 1);
     assert!(close(&r["total"]["volume_mm3"], 1000.0 / 6.0, 1e-6), "{r}");
+}
+
+/// Measure's total mass is unknown (`null`) when a selected closed body has no
+/// material, and the part that is known comes apart as `known_mass_g`: a total never quietly
+/// becomes a partial sum. Each body says how its mass is known, and a warning names the body.
+/// The old behaviour (`default_density`) weighs it at the default density and says assumed.
+#[test]
+fn measured_total_mass_is_unknown_when_a_selected_body_has_no_material() {
+    use solidcraft_doc::DEFAULT_DENSITY;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 20, "body_name": "Bolt"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3, "corner": [50, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Aluminum"}));
+    let plate_mass = 2400.0 * 2.7 / 1000.0;
+    fn by(r: &Value, name: &str) -> Value {
+        r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name)).cloned().unwrap_or_else(|| panic!("{name}: {r}"))
+    }
+    let warned = |r: &Value, word: &str| {
+        r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("Bolt") && w.contains(word))))
+    };
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Bolt", "Plate"]}));
+    let bolt = by(&r, "Bolt");
+    assert_eq!(bolt["mass_status"], "unknown", "{r}");
+    for key in ["material", "density_g_cm3", "mass_g"] {
+        assert!(bolt[key].is_null(), "{key}: {r}");
+    }
+    assert!(close(&bolt["volume_mm3"], PI * 6.25 * 20.0, 1e-6) && close(&bolt["center_of_mass"][2], 10.0, 1e-6), "{r}");
+    let plate = by(&r, "Plate");
+    assert_eq!((&plate["mass_status"], &plate["material"]), (&json!("measured"), &json!("Aluminum")), "{r}");
+    assert!(close(&plate["mass_g"], plate_mass, 1e-9), "{r}");
+    assert!(r["total"]["mass_g"].is_null(), "{r}");
+    assert!(close(&r["total"]["known_mass_g"], plate_mass, 1e-9), "{r}");
+    assert_eq!(r["total"]["mass_status"], "unknown", "{r}");
+    assert!(warned(&r, "unknown"), "{r}");
+    // The plate alone: its total is its mass, known in full.
+    let alone = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}));
+    assert!(close(&alone["total"]["mass_g"], plate_mass, 1e-9) && close(&alone["total"]["known_mass_g"], plate_mass, 1e-9), "{alone}");
+    assert_eq!(alone["total"]["mass_status"], "measured", "{alone}");
+    assert!(alone.get("warnings").is_none(), "{alone}");
+    // The old behaviour: the bolt at the default density, assumed, in the total.
+    s.unassigned_material_mass = crate::schema::mass_properties::UnassignedMaterialMass::DefaultDensity;
+    let old = run(&mut s, "inspect.measure", json!({"bodies": ["Bolt", "Plate"]}));
+    let bolt = by(&old, "Bolt");
+    let bolt_mass = bolt["volume_mm3"].as_f64().unwrap() * DEFAULT_DENSITY / 1000.0;
+    assert_eq!((&bolt["mass_status"], &bolt["material"]), (&json!("assumed"), &json!("Default")), "{old}");
+    assert!(close(&bolt["mass_g"], bolt_mass, 1e-9) && close(&bolt["density_g_cm3"], DEFAULT_DENSITY, 1e-12), "{old}");
+    assert!(close(&old["total"]["mass_g"], bolt_mass + plate_mass, 1e-9), "{old}");
+    assert!(close(&old["total"]["known_mass_g"], bolt_mass + plate_mass, 1e-9), "{old}");
+    assert_eq!(old["total"]["mass_status"], "assumed", "{old}");
+    assert!(warned(&old, "assumed"), "{old}");
+}
+
+/// A closed body that fails to measure has an unknown mass, as the bill of materials says: the
+/// total mass is unknown and `known_mass_g` covers the rest, never a partial sum shown as the
+/// total. The failure is faked: in test builds a body named `FailsToMeasure` fails.
+#[test]
+fn inspect_measure_counts_a_closed_body_that_fails_to_measure_as_unknown() {
+    let fails = crate::cmd::inspect::FAILS_TO_MEASURE;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": fails}));
+    run(&mut s, "material.assign", json!({"bodies": ["Plate", fails], "material": "Aluminum"}));
+    let plate_mass = 2400.0 * 2.7 / 1000.0;
+    let r = run(&mut s, "inspect.measure", json!({}));
+    let failed = r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == fails)).cloned().unwrap_or_else(|| panic!("{r}"));
+    assert!(failed["error"].is_string(), "{r}");
+    assert_eq!(failed["mass_status"], "unknown", "{r}");
+    assert!(r["total"]["mass_g"].is_null(), "{r}");
+    assert_eq!(r["total"]["mass_status"], "unknown", "{r}");
+    assert!(close(&r["total"]["known_mass_g"], plate_mass, 1e-9), "{r}");
+    assert_eq!(r["total"]["open_bodies_skipped"], 0, "it is closed: {r}");
 }
