@@ -15,11 +15,8 @@ import release_eligibility_manifest as manifest
 from release_eligibility_build import normalized_closure
 
 
-SAMPLE_DIR = Path(os.environ.get(
-    "INTCAD_PLATFORM_SAMPLE_DIR",
-    "/home/hyjing/Code/.superpowers/sdd/platform-eligibility-scope.hOYeXd/"
-    "hosted-compile-sample-47596538344",
-))
+SAMPLE_PATH = os.environ.get("INTCAD_PLATFORM_SAMPLE_DIR")
+SAMPLE_DIR = Path(SAMPLE_PATH) if SAMPLE_PATH else None
 ARCHIVES = {
     "x86_64-unknown-linux-gnu": "artifact-15965663931.zip",
     "x86_64-pc-windows-msvc": "artifact-15966798682.zip",
@@ -59,10 +56,14 @@ EXPECTED = {
             "148e46350385e50195ac54314bc4ae608e788375a0247fcf76cfbc6242f08134", 178, 26, 0),
     },
 }
-ARCHIVES_PRESENT = all((SAMPLE_DIR / name).is_file() for name in ARCHIVES.values())
+ARCHIVES_PRESENT = SAMPLE_DIR is not None and all(
+    (SAMPLE_DIR / name).is_file() for name in ARCHIVES.values()
+)
 
 
 def archive_bytes(target):
+    if SAMPLE_DIR is None:
+        raise ValueError("Set INTCAD_PLATFORM_SAMPLE_DIR to replay hosted samples")
     return (SAMPLE_DIR / ARCHIVES[target]).read_bytes()
 
 

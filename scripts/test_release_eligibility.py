@@ -1,13 +1,16 @@
 """Exercise qualification collection and the exact-three admission boundary."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from eligibility_bounded_io import OutputLimitError
 import release_eligibility as eligibility
 
 
@@ -100,7 +103,16 @@ class EligibilityTests(unittest.TestCase):
 
         self.collect_fixture(inject)
 
-    def collect_fixture(self, inject=None):
+    def test_cli_reports_failed_command_without_private_output(self):
+        for failure, reason in (
+            (23, "command-exit"),
+            (OutputLimitError("private output limit detail"), "output-limit"),
+            (PermissionError("private path and process detail"), None),
+        ):
+            with self.subTest(reason=reason):
+                self.collect_fixture(command_failure=(failure, reason))
+
+    def collect_fixture(self, inject=None, *, command_failure=None):
         target = "x86_64-unknown-linux-gnu"
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -134,6 +146,8 @@ class EligibilityTests(unittest.TestCase):
                 listing_gates.append(set(listings))
 
             stages = {argv: name for name, argv in eligibility.commands(target).items()}
+            stdout_log, stderr_log = StringIO(), StringIO()
+            progress_at_failure = []
 
             def capture_fixture(command, *, stdout, stderr, limit, cwd, env):
                 name = stages[command]
@@ -141,6 +155,14 @@ class EligibilityTests(unittest.TestCase):
                 self.assertFalse(output.exists())
                 self.assertEqual((cwd, child.get("RUSTC"), child.get("RUSTDOC")), (source, rustc, rustdoc))
                 self.assertEqual(child["CARGO_TARGET_DIR"], str(output.with_name("platform-regression-target")))
+                if name == "metadata.json" and command_failure:
+                    progress_at_failure.extend((stdout_log.getvalue().splitlines(), flushed.call_count))
+                    stdout.write(b"private command stdout")
+                    stderr.write(b"private command stderr")
+                    failure, _ = command_failure
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
                 if name == "native-results.log":
                     self.assertEqual(listing_gates, [{"native-all", "native-ignored"}])
                 if name == "doc-results.log":
@@ -153,10 +175,18 @@ class EligibilityTests(unittest.TestCase):
                     stderr.write(b"metadata diagnostics")
                 return 0
 
-            def reconcile_fixture(*_):
+            def reconcile_fixture(*_, **__):
                 if inject:
                     inject(output, root)
                 return {}
+
+            def invoke_cli():
+                argv = ["release_eligibility.py", "--source", str(source), "--output", str(output), "--target", target]
+                with patch("sys.argv", argv), patch.object(eligibility.os, "environ", env):
+                    eligibility.main()
+
+            def progress_lines(*stages):
+                return [f"Platform native qualification started: stage={stage}" for stage in stages]
 
             with (
                 patch.object(eligibility, "__file__", str(controller / "scripts/release_eligibility.py")),
@@ -171,7 +201,9 @@ class EligibilityTests(unittest.TestCase):
                 patch.object(eligibility, "run_bounded", side_effect=capture_fixture),
                 patch.object(eligibility, "verify_inventory", side_effect=verify_listing_gate),
                 patch.object(eligibility, "reconcile", side_effect=reconcile_fixture),
-                patch("builtins.print") as printed,
+                redirect_stdout(stdout_log),
+                redirect_stderr(stderr_log),
+                patch.object(stdout_log, "flush", wraps=stdout_log.flush) as flushed,
             ):
                 with self.assertRaisesRegex(eligibility.EligibilityError, "unexpected compiler"):
                     eligibility.collect(source, output, target, env | {"RUSTDOC": "/alternate/rustdoc"})
@@ -179,13 +211,42 @@ class EligibilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(eligibility.EligibilityError, "fixed native runner roots"):
                     eligibility.collect(source, output, target, env | {"RUNNER_TEMP": "relative"})
                 self.assertFalse(output.exists())
+                if command_failure:
+                    with self.assertRaises(SystemExit) as exit_info:
+                        invoke_cli()
+                    self.assertEqual(exit_info.exception.code, 1)
+                    expected_progress = progress_lines(
+                        "input-preflight", "controller-preflight", "source-preflight", "tool-preflight",
+                        "command:fetch.log", "command:metadata.json",
+                    )
+                    self.assertEqual(progress_at_failure, [expected_progress, len(expected_progress)])
+                    self.assertEqual(stdout_log.getvalue().splitlines(), expected_progress)
+                    reason = command_failure[1]
+                    suffix = f" reason={reason}" if reason else ""
+                    self.assertEqual(stderr_log.getvalue(), (
+                        "::error::Platform native qualification failed; no diagnostic artifact was published."
+                        f" stage=command:metadata.json{suffix}\n"
+                    ))
+                    self.assertFalse(output.exists())
+                    return
                 if inject:
                     with self.assertRaises((eligibility.EligibilityError, FileExistsError)):
                         eligibility.collect(source, output, target, env)
                     self.assertFalse((output / "lane.json").exists())
-                    printed.assert_not_called()
+                    self.assertEqual(stdout_log.getvalue(), "")
                     return
-                eligibility.collect(source, output, target, env)
+                invoke_cli()
+            *progress, proof = stdout_log.getvalue().splitlines()
+            self.assertEqual(progress, progress_lines(
+                "input-preflight", "controller-preflight", "source-preflight", "tool-preflight",
+                "command:fetch.log", "command:metadata.json", "command:compile-native.log",
+                "command:native-all.log", "command:native-ignored.log", "native-inventory",
+                "command:native-results.log", "command:doc-all.log", "command:doc-ignored.log",
+                "full-inventory", "command:doc-results.log", "command:compile-supplement-boolean.log",
+                "command:supplement-boolean.log", "command:compile-supplement-bounds.log",
+                "command:supplement-bounds.log", "post-source", "reconcile", "budget", "publish",
+            ))
+            self.assertEqual(stderr_log.getvalue(), "")
             lane = json.loads((output / "lane.json").read_bytes())
             self.assertEqual(set(p.name for p in output.iterdir()), {
                 "fetch.log", "metadata.json", "metadata.stderr.log", "compile-native.log",
@@ -200,4 +261,4 @@ class EligibilityTests(unittest.TestCase):
             })
             self.assertEqual(lane["paths"]["source"], str(source))
             self.assertEqual(lane["paths"]["rustdoc"], rustdoc)
-            self.assertIn(json.dumps(lane["paths"], sort_keys=True, separators=(",", ":")), printed.call_args.args[0])
+            self.assertIn(json.dumps(lane["paths"], sort_keys=True, separators=(",", ":")), proof)
