@@ -84,7 +84,8 @@ def verify_stage_output(name, raw, target, paths, selection):
         if pinned_compiler_argv(argv, "rustdoc", target, paths["rustdoc"]) is not None:
             require(docs, f"{name}: unexpected rustdoc invocation outside doc-all.log")
             continue  # Checked against the exact suite and --list arguments by rustdoc_units.
-        require(native_spelling(argv) in build_scripts, f"{name}: unexpected Cargo process invocation")
+        require(native_spelling(argv) in build_scripts,
+                f"{name}: unexpected Cargo process invocation: {argv[:512]}")
 
 
 def verify_test_selection(name, raw, packages, target, selection):
