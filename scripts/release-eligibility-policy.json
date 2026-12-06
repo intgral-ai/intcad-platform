@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "policyVersion": "platform-native-regression-v1",
+  "policyVersion": "platform-native-regression-v2",
   "source": {
     "revision": "bf8988db47105666e33d29a5fad32d4d95d857db",
     "tree": "deec47961f6b3a7411ac508d4926ddf6be096fa2",
@@ -39,6 +39,26 @@
       "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
+    }
+  },
+  "selectionManifests": {
+    "aarch64-apple-darwin": {
+      "compile-native.log": {"units": 218, "buildScripts": 26, "rustdoc": 0, "sha256": "5ae62372ef5794d9a833e71448fdcf63104b7e8448f726c56eeb9e3910a85944"},
+      "doc-all.log": {"units": 187, "buildScripts": 26, "rustdoc": 12, "sha256": "a4a3a7d5eb8acb087cc92077d414b3794ea01a9301dc534faff014bf4663bec5"},
+      "compile-supplement-boolean.log": {"units": 64, "buildScripts": 14, "rustdoc": 0, "sha256": "7f77acbb9c04bf0ec32b2b318a0f5afd1d387d6beeab2e460023ad99f8c8d54a"},
+      "compile-supplement-bounds.log": {"units": 178, "buildScripts": 26, "rustdoc": 0, "sha256": "148e46350385e50195ac54314bc4ae608e788375a0247fcf76cfbc6242f08134"}
+    },
+    "x86_64-pc-windows-msvc": {
+      "compile-native.log": {"units": 211, "buildScripts": 22, "rustdoc": 0, "sha256": "8084139087ca2756cd27802c928123905e78848f013218c69702b6b061e5793f"},
+      "doc-all.log": {"units": 180, "buildScripts": 22, "rustdoc": 12, "sha256": "8d2b995e8c9c74a0b89c0daa9a2ecc0ed6f897dd895f529e95851e4a8789b998"},
+      "compile-supplement-boolean.log": {"units": 63, "buildScripts": 13, "rustdoc": 0, "sha256": "818c08a881dc5dd552209040e786402e780f846aaa166cf1dde7db3d555f5b11"},
+      "compile-supplement-bounds.log": {"units": 172, "buildScripts": 22, "rustdoc": 0, "sha256": "077aa4eb35a2e077001d35ef10ea5fee1ab0548ac6d55c5447d252e1ed8192af"}
+    },
+    "x86_64-unknown-linux-gnu": {
+      "compile-native.log": {"units": 209, "buildScripts": 23, "rustdoc": 0, "sha256": "881eece67c68f3f3ecf8a56cf0c63d7818ee399028f436114eff4918daae675a"},
+      "doc-all.log": {"units": 178, "buildScripts": 23, "rustdoc": 12, "sha256": "a21253eb1fb994e6084fdf6a996fad8d7b754e09cbc5d837f8666a89b70a0d6b"},
+      "compile-supplement-boolean.log": {"units": 65, "buildScripts": 14, "rustdoc": 0, "sha256": "644d649ac98caa3ce984c24a1fbbca9679a9b20ea68562ba44f7f10d92c5627d"},
+      "compile-supplement-bounds.log": {"units": 170, "buildScripts": 23, "rustdoc": 0, "sha256": "5752d5bd4e79a1c3cad96ac13f1b784bb2de361befd07c75dd845f7e7c7d9ba4"}
     }
   },
   "ignored": [

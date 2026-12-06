@@ -18,18 +18,23 @@ from release_eligibility_policy import inventory_digest
 
 
 class SampleWorkflowRegistrationTests(unittest.TestCase):
-    def test_only_sampler_is_registered_for_compile_evidence(self):
+    def test_sampler_and_eligibility_have_separate_workflow_entry_points(self):
         root = Path(__file__).resolve().parents[1]
         workflows = root / ".github/workflows"
         sampler = workflows / "compile-evidence-sample.yml"
         self.assertTrue(sampler.is_file(), "sample dispatch workflow is absent")
+        qualification = workflows / "release-eligibility.yml"
+        self.assertTrue(qualification.is_file(), "eligibility dispatch workflow is absent")
+
+        def run_steps(text):
+            steps = re.finditer(r"(?m)^( {4,})(?:- )?(run:[^\n]*(?:\n\1 +[^\n]*)*)", text)
+            return [" ".join(step[2].split()) for step in steps]
 
         # Closed run-step list: the sampler is the only repository entry point,
         # and no local action or reusable workflow can add an indirect entry point.
         text = sampler.read_text()
-        run_steps = re.finditer(r"(?m)^( {4,})(?:- )?(run:[^\n]*(?:\n\1 +[^\n]*)*)", text)
         self.assertEqual(
-            [" ".join(step[2].split()) for step in run_steps],
+            run_steps(text),
             [
                 "run: rustup toolchain install 1.99.1 --profile minimal",
                 'run: >- python -B scripts/collect_compile_evidence_sample.py '
@@ -41,12 +46,38 @@ class SampleWorkflowRegistrationTests(unittest.TestCase):
             re.findall(r"(?m)^ +(?:- )?uses:[ \t]*([^@\n]+)(?:@[^\n]+)?$", text),
             ["actions/checkout", "actions/checkout", "actions/upload-artifact"],
         )
+        self.assertEqual(
+            run_steps(qualification.read_text()),
+            [
+                "run: rustup toolchain install 1.99.1 --profile minimal",
+                'run: >- python -B scripts/release_eligibility.py '
+                '--source platform-source --target "$NATIVE_TARGET" '
+                '--output "$RUNNER_TEMP/platform-regression"',
+                'run: >- python -B scripts/admit_release_eligibility.py '
+                '--output "$RUNNER_TEMP/platform-release-eligibility.json"',
+            ],
+        )
+        self.assertEqual(
+            re.findall(r"(?m)^ +(?:- )?uses:[ \t]*([^@\n]+)(?:@[^\n]+)?$", qualification.read_text()),
+            ["actions/checkout", "actions/checkout", "actions/upload-artifact",
+             "actions/checkout", "actions/upload-artifact"],
+        )
+        paths = re.findall(r"(?m)^          path: \|\n((?: {12}[^\n]+\n)+)", qualification.read_text())
+        self.assertEqual(len(paths), 1)
+        for target in eligibility.TARGETS:
+            self.assertCountEqual(
+                paths[0].splitlines(),
+                [f"            ${{{{ runner.temp }}}}/platform-regression/{name}"
+                 for name in {*eligibility.commands(target), "metadata.stderr.log", "lane.json"}],
+            )
 
         for workflow in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
             with self.subTest(workflow=workflow.name):
-                self.assertNotIn(workflow.stem, {"release-eligibility", "platform-release-eligibility"})
-                self.assertNotRegex(workflow.read_text(), r"\b(?:admit_)?release_eligibility\.py\b")
-        self.assertFalse((root / "scripts/admit_release_eligibility.py").exists())
+                text = workflow.read_text()
+                if workflow != sampler:
+                    self.assertNotRegex(text, r"\bcollect_compile_evidence_sample\.py\b")
+                if workflow != qualification:
+                    self.assertNotRegex(text, r"\b(?:admit_)?release_eligibility\.py\b")
 
 
 class SampleContextFixtureTests(unittest.TestCase):
@@ -77,6 +108,26 @@ synthetic_rim_regressions
 
 
 class CompileSampleTests(unittest.TestCase):
+    def test_qualification_rejects_sample_even_with_qualification_transport(self):
+        from admit_release_eligibility import verify_archive
+
+        paths, tools, files, policy, _ = self.fixture()
+        record = self.sample.sample_record(self.context, policy, self.pin, self.target, self.runner, tools, paths, files)
+        raw = self.zip_sample(record, files)
+        job = {"name": f"Native regression ({self.target})", "labels": ["ubuntu-22.04"],
+               "run_id": 331, "run_attempt": 1, "status": "completed", "conclusion": "success"}
+        artifact = {"id": 812, "name": f"platform-compile-sample-331-1-{self.target}", "expired": False,
+                    "expires_at": "2099-01-01T00:00:00Z", "size_in_bytes": len(raw),
+                    "digest": "sha256:" + sha256(raw).hexdigest(), "workflow_run": {
+                        "id": 331, "repository_id": 1472230006, "head_repository_id": 1472230006,
+                        "head_branch": "main", "head_sha": "a" * 40,
+                    }}
+        for name, reason in ((artifact["name"], "artifact scope"), (f"platform-regression-331-1-{self.target}",
+                                                                   "archive membership")):
+            with self.subTest(name=name), self.assertRaisesRegex(eligibility.EligibilityError, reason):
+                verify_archive(self.context, policy, self.pin, self.target, job, artifact | {"name": name},
+                               "Artifact ID is 812", raw)
+
     def test_msvc_build_script_debug_sidecar_is_not_an_allowed_process(self):
         target = "x86_64-pc-windows-msvc"
         folder = "D:/build/ci/build/proc-macro2-0123456789abcdef"
@@ -267,20 +318,27 @@ class CompileSampleTests(unittest.TestCase):
                 **{(paths[tool], "-vV"): tools[tool] for tool in ("rustc", "rustdoc")},
             }
             captured = []
+            values = {}
+            stages = {tuple(command): name for name, command in self.sample.sample_commands(self.target).items()}
 
-            def capture(command, cwd, child, path, *, merge_stderr, limit):
+            def bounded(command, *, stdout, stderr, limit, cwd, env):
                 self.assertFalse((output / "sample.json").exists())
-                self.assertEqual((cwd, child["RUSTC"], child["RUSTDOC"]), (source, paths["rustc"], paths["rustdoc"]))
-                self.assertEqual((child["CARGO_HOME"], child["CARGO_TARGET_DIR"]), (paths["cargoHome"], paths["target"]))
-                self.assertEqual(child["CARGO_NET_OFFLINE"], "false" if path.name == "fetch.log" else "true")
-                self.assertEqual(limit, eligibility.EVIDENCE_LIMIT - sum(p.stat().st_size for p in output.iterdir()))
-                if path.name == "fetch.log":
-                    self.assertEqual(list(Path(child["CARGO_HOME"]).iterdir()), [])
-                    self.assertEqual(list(Path(child["CARGO_TARGET_DIR"]).iterdir()), [])
-                if not merge_stderr:
-                    path.with_suffix(".stderr.log").write_bytes(files["metadata.stderr.log"])
-                path.write_bytes(files[path.name])
-                captured.append(path.name)
+                name = stages[tuple(command)]
+                self.assertEqual((cwd, env["RUSTC"], env["RUSTDOC"]), (source, paths["rustc"], paths["rustdoc"]))
+                self.assertEqual((env["CARGO_HOME"], env["CARGO_TARGET_DIR"]), (paths["cargoHome"], paths["target"]))
+                self.assertEqual(env["CARGO_NET_OFFLINE"], "false" if name == "fetch.log" else "true")
+                self.assertEqual(limit, eligibility.EVIDENCE_LIMIT - sum(map(len, values.values())))
+                if name == "fetch.log":
+                    self.assertEqual(list(Path(env["CARGO_HOME"]).iterdir()), [])
+                    self.assertEqual(list(Path(env["CARGO_TARGET_DIR"]).iterdir()), [])
+                stdout.write(files[name])
+                result = {name: files[name]}
+                if name == "metadata.json":
+                    stderr.write(files["metadata.stderr.log"])
+                    result["metadata.stderr.log"] = files["metadata.stderr.log"]
+                values.update(result)
+                captured.append(name)
+                return 0
 
             with (
                 patch.object(self.sample, "__file__", str(workspace / "scripts/collect_compile_evidence_sample.py")),
@@ -291,7 +349,7 @@ class CompileSampleTests(unittest.TestCase):
                 patch.object(self.sample.platform, "freedesktop_os_release",
                              return_value={"ID": "ubuntu", "VERSION_ID": "22.04"}),
                 patch.object(self.sample.platform, "system", return_value="Linux"),
-                patch.object(self.sample, "capture", side_effect=capture),
+                patch.object(eligibility, "run_bounded", side_effect=bounded),
                 patch("builtins.print"),
             ):
                 with self.assertRaisesRegex(eligibility.EligibilityError, "unexpected compiler"):
