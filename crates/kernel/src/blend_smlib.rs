@@ -104,6 +104,11 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The B-rep edge a fillet or chamfer will pick at this point.
+pub fn blend_pick_edge(body: &Body, pick: Vec3) -> Result<usize> {
+    imp::resolve(body, &[pick])?.edges.into_iter().next().ok_or_else(|| crate::KernelError::Invalid("no edge at the blend pick".into()))
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.

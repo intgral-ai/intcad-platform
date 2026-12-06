@@ -4064,7 +4064,14 @@ fn blend_bodies(st: &ModelState, f: &Feature, body: &Option<crate::BodyName>, pt
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
 /// A name that no longer finds exactly its edge fails the blend, asking for the edge to be picked
 /// again; so does a name a build stored for the wrong body (see `trusted_edge_name`).
-fn blend_edges_on(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize], warning: &mut Option<String>) -> Result<Vec<Vec3>> {
+fn blend_edges_on(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    warning: &mut Option<String>,
+    recover_renamed: bool,
+) -> Result<Vec<Vec3>> {
     let pick = |i: usize| edges.get(i).map(|p| p.0).unwrap_or(Vec3::ZERO);
     if !f.edge_names.iter().any(|n| !n.is_empty()) {
         let pts: Vec<Vec3> = idx.iter().map(|i| pick(*i)).collect();
@@ -4090,17 +4097,17 @@ fn blend_edges_on(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &
             }
             continue;
         };
-        let hit =
-            trusted_edge_name(f, i, p).and_then(|n| crate::naming::locate_edge(mb, n, p).ok()).ok_or_else(|| DocError::reselect(stored.as_str()))?;
-        if let Some(note) = hit.note(stored) {
-            notes.push(note);
-        }
         // The body changed since the pick: the pick may now sit at an end of the edge.
         let moved = f.edge_refs.get(i).is_some_and(|r| {
             let now = mb.mesh().bounds();
             let tight = (mb.body.size() * 2e-3).max(1e-3);
             now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
         });
+        let locate = if recover_renamed && !moved { crate::name_lookup::locate_blend_edge } else { crate::naming::locate_edge };
+        let hit = trusted_edge_name(f, i, p).and_then(|n| locate(mb, n, p).ok()).ok_or_else(|| DocError::reselect(stored.as_str()))?;
+        if let Some(note) = hit.note(stored) {
+            notes.push(note);
+        }
         out.push(if moved { off_the_ends(mb, hit.edge, hit.point) } else { hit.point });
     }
     if out.is_empty() {
@@ -7814,10 +7821,19 @@ fn eval_feature(
                 _ => false,
             };
             let mut blended = Vec::new();
+            // A sequential blend can resolve its next pick on a body already changed by
+            // the previous pick. Legacy recovery only proves the edge on the input body.
+            let recover_renamed = edges.len() == 1
+                && st.bodies.iter().filter(|b| !b.body.is_mesh()).take(2).count() == 1
+                && match &f.kind {
+                    FeatureKind::Fillet { style: crate::FilletStyle::Constant, fit: crate::FilletFit::Exact, setbacks, .. } => setbacks.is_empty(),
+                    FeatureKind::Chamfer { .. } => true,
+                    _ => false,
+                };
             for (ti, idx) in &groups {
                 let Some(mb) = st.bodies.get(*ti) else { return Err(DocError::Invalid("body".into())) };
                 let mut w = None;
-                let edges = blend_edges_on(mb, f, edges, idx, &mut w)?;
+                let edges = blend_edges_on(mb, f, edges, idx, &mut w, recover_renamed)?;
                 let picked = edges.len();
                 let edges = if chain { kernel::tangent_chain(&mb.body, &edges)? } else { edges };
                 if let Some(w) = w {

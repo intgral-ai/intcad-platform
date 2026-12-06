@@ -477,8 +477,8 @@ fn a_hole_moved_off_the_part_says_it_removes_no_material() {
     assert!(said(&s, "H2").contains("1 of 2 holes remove no material"), "{}", said(&s, "H2"));
 }
 
-/// A hole wider than the part takes all of it away and says so (#10702): at creation, and when
-/// a parameter widens it later. A hole across the part's width keeps the rest, silently.
+/// Widening a hole to consume the part removes all material and says so (#10702). A cut that
+/// touches the far side tangentially instead leaves two solid islands without a warning.
 #[test]
 fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     let mut s = Session::default();
@@ -486,12 +486,23 @@ fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": "hd", "name": "H1"}));
     assert_eq!(said(&s, "H1"), "");
-    assert_eq!(s.model.state().bodies.len(), 1);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 2);
+    // At y = 30 the radius-20 disk is tangent at x = 10. The material
+    // on either side of that zero-width neck belongs to different solids.
+    let islands = [Vec3::new(1.0, 29.5, 5.0), Vec3::new(38.0, 15.0, 5.0)];
+    for b in &st.bodies {
+        let inside = |p| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Inside;
+        assert_ne!(inside(islands[0]), inside(islands[1]), "each remaining body holds just one island");
+    }
+    assert!(islands.into_iter().all(|p| solid_at(&s, p.x, p.y, p.z)));
+    assert!(!solid_at(&s, 10.0, 10.0, 5.0), "the hole has removed the center");
     change(&mut s, "hd", "100 mm");
     assert!(s.model.state().bodies.is_empty());
     assert!(said(&s, "H1").contains("the hole removes all of Body1"), "{}", said(&s, "H1"));
     change(&mut s, "hd", "5 mm");
     assert_eq!(said(&s, "H1"), "");
+    assert_eq!(s.model.state().bodies.len(), 1);
 }
 
 /// The volume of one body.
