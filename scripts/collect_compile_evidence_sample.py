@@ -63,6 +63,11 @@ def verify_stage_output(name, raw, target, paths, selection):
     build_scripts = {path for outputs, item in selection.items()
                      if item["event"]["target"]["kind"] == ["custom-build"]
                      for path in map(native_spelling, outputs) if path.rsplit("/", 1)[-1] == executable}
+    if windows:
+        # Cargo can print the build-script path without the .exe that the
+        # artifact event names; Windows launches it with the same resolution.
+        build_scripts |= {path.removesuffix(".exe") for path in build_scripts
+                          if path.endswith("/build-script-build.exe")}
     for raw_line in raw.decode("utf-8").splitlines():
         line = raw_line.strip()
         structured = (line.startswith("{") and re.search(r'"type"\s*:\s*"(?:suite|test|bench)"', line)
