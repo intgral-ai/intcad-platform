@@ -442,8 +442,8 @@ def main():
     args = parser.parse_args()
     try:
         collect(args.source.resolve(), args.output.parent.resolve() / args.output.name, args.target, os.environ)
-    except Exception:
-        parser.exit(1, "::error::Platform native qualification failed; no diagnostic artifact was published.\n")
+    except Exception as exc:
+        parser.exit(1, f"::error::Platform native qualification failed: {type(exc).__name__}: {exc}\n")
 
 
 if __name__ == "__main__":
