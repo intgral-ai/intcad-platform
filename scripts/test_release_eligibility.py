@@ -1,6 +1,7 @@
 """Exercise qualification collection and the exact-three admission boundary."""
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -132,19 +133,30 @@ class EligibilityTests(unittest.TestCase):
             def verify_listing_gate(policy, target, listings, **kwargs):
                 listing_gates.append(set(listings))
 
-            def capture_fixture(command, cwd, child, path, **kwargs):
+            stages = {argv: name for name, argv in eligibility.commands(target).items()}
+
+            def capture_fixture(command, *, stdout, stderr, limit, cwd, env):
+                name = stages[command]
+                child = env
+                self.assertFalse(output.exists())
                 self.assertEqual((cwd, child.get("RUSTC"), child.get("RUSTDOC")), (source, rustc, rustdoc))
                 self.assertEqual(child["CARGO_TARGET_DIR"], str(output.with_name("platform-regression-target")))
-                if path.name == "native-results.log":
+                if name == "native-results.log":
                     self.assertEqual(listing_gates, [{"native-all", "native-ignored"}])
-                if path.name == "doc-results.log":
+                if name == "doc-results.log":
                     self.assertEqual(listing_gates[-1], {"native-all", "native-ignored", "doc-all", "doc-ignored"})
-                if path.name.endswith(("-all.log", "-ignored.log")):
-                    path.write_bytes(b"Doc-tests suite\n0 tests, 0 benchmarks\n")
+                if name.endswith(("-all.log", "-ignored.log")):
+                    stdout.write(b"Doc-tests suite\n0 tests, 0 benchmarks\n")
                 else:
-                    path.write_bytes(b"fixture")
-                if path.name == "metadata.json":
-                    path.with_suffix(".stderr.log").write_bytes(b"metadata diagnostics")
+                    stdout.write(b"fixture")
+                if name == "metadata.json":
+                    stderr.write(b"metadata diagnostics")
+                return 0
+
+            def reconcile_fixture(*_):
+                if inject:
+                    inject(output, root)
+                return {}
 
             with (
                 patch.object(eligibility, "__file__", str(controller / "scripts/release_eligibility.py")),
@@ -156,9 +168,9 @@ class EligibilityTests(unittest.TestCase):
                 patch.object(eligibility.platform, "system", return_value="Linux"),
                 patch.object(eligibility.platform, "freedesktop_os_release",
                              return_value={"ID": "ubuntu", "VERSION_ID": "22.04"}),
-                patch.object(eligibility, "capture", side_effect=capture_fixture),
+                patch.object(eligibility, "run_bounded", side_effect=capture_fixture),
                 patch.object(eligibility, "verify_inventory", side_effect=verify_listing_gate),
-                patch.object(eligibility, "reconcile", side_effect=lambda *_: inject(output, root) if inject else {}),
+                patch.object(eligibility, "reconcile", side_effect=reconcile_fixture),
                 patch("builtins.print") as printed,
             ):
                 with self.assertRaisesRegex(eligibility.EligibilityError, "unexpected compiler"):
@@ -182,6 +194,10 @@ class EligibilityTests(unittest.TestCase):
                 "supplement-boolean.log", "compile-supplement-bounds.log", "supplement-bounds.log", "lane.json",
             })
             self.assertEqual((output / "metadata.stderr.log").read_bytes(), b"metadata diagnostics")
+            self.assertEqual(lane["files"], {
+                path.name: sha256(path.read_bytes()).hexdigest()
+                for path in output.iterdir() if path.name != "lane.json"
+            })
             self.assertEqual(lane["paths"]["source"], str(source))
             self.assertEqual(lane["paths"]["rustdoc"], rustdoc)
             self.assertIn(json.dumps(lane["paths"], sort_keys=True, separators=(",", ":")), printed.call_args.args[0])

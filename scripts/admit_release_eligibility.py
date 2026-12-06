@@ -12,8 +12,8 @@ from zipfile import BadZipFile, ZipFile
 
 from eligibility_bounded_io import run_bounded
 from release_eligibility import (
-    EVIDENCE_LIMIT, PATH_PROOF_PREFIX, REPO_ID, TARGETS, WORKFLOW_REF, aggregate, check_controller, commands, path_proof,
-    read_policy, reconcile, require, validate_recording_paths, validate_tool_versions,
+    EVIDENCE_LIMIT, PATH_PROOF_PREFIX, REPO_ID, TARGETS, WORKFLOW_REF, aggregate, check_controller, commands,
+    evidence_members, path_proof, read_policy, reconcile, require, validate_recording_paths, validate_tool_versions,
 )
 from release_test_inventory import query
 
@@ -57,7 +57,7 @@ def artifact_transport(context, target, job, artifact, joblog, raw):
 def verify_archive(context, policy, pin, target, job, artifact, joblog, raw):
     digest = artifact_transport(context, target, job, artifact, joblog, raw)
     with ZipFile(BytesIO(raw)) as z:
-        names = set(commands(target)) | {"metadata.stderr.log"}
+        names = evidence_members(target)
         require(len(z.namelist()) == len(names) + 1 and set(z.namelist()) == names | {"lane.json"}
                 and sum(entry.file_size for entry in z.infolist()) <= EVIDENCE_LIMIT,
                 "native archive membership or expanded size is invalid")

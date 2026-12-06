@@ -2,11 +2,13 @@
 
 import argparse
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import platform
 import re
+import stat
 
 from eligibility_bounded_io import run_bounded
 from release_eligibility_build import (
@@ -74,6 +76,10 @@ def commands(target):
         order["compile-" + file] = (*base, *selection, "--target", target, "--no-run", *verbose)
         order[file] = (*base, *selection, "--target", target, messages, "--", case, "--ignored", "--exact")
     return order
+
+
+def evidence_members(target):
+    return set(commands(target)) | {"metadata.stderr.log"}
 
 
 def parse_listing(raw):
@@ -293,14 +299,38 @@ def read_policy(control):
     return policy, sha256(raw).hexdigest()
 
 
-def capture(command, source, env, path, *, merge_stderr, limit):
-    with path.open("xb") as stdout:
-        if merge_stderr:
-            code = run_bounded(command, stdout=stdout, stderr=stdout, limit=limit, cwd=source, env=env)
-        else:
-            with path.with_suffix(".stderr.log").open("xb") as stderr:
-                code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
-    require(code == 0, f"{path.name} failed with exit {code}")
+def capture(command, source, env, name, *, limit):
+    # Keep evidence in controller memory. In particular, do not reopen paths
+    # after Cargo/build scripts/tests have run.
+    stdout = BytesIO()
+    stderr = BytesIO() if name == "metadata.json" else stdout
+    code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
+    require(code == 0, f"{name} failed with exit {code}")
+    files = {name: stdout.getvalue()}
+    if stderr is not stdout:
+        files["metadata.stderr.log"] = stderr.getvalue()
+    return files
+
+
+def is_reparse(info):
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def publish(output, files):
+    # Refuse ANY prior occupant, including an empty directory or reparse point.
+    # Exclusive writes do not follow an existing link at a member path.
+    output.mkdir(mode=0o700)
+    for name, raw in sorted(files.items()):
+        with (output / name).open("xb") as stream:
+            stream.write(raw)
+    directory = output.lstat()
+    require(stat.S_ISDIR(directory.st_mode) and not is_reparse(directory),
+            "native publish path is not a plain directory")
+    entries = {path.name: path.lstat() for path in output.iterdir()}
+    require(entries.keys() == files.keys() and all(
+        stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and not is_reparse(entry)
+        and entry.st_size == len(files[name]) for name, entry in entries.items()
+    ), "native publish members are not the exact regular file set")
 
 
 def check_build_environment(env):
@@ -336,7 +366,6 @@ def collect(source, output, target, env):
     validate_tool_versions(tools, target)
     distro = platform.freedesktop_os_release() if platform.system() == "Linux" else {}
     check_runtime(env, target, rustc, cargo, rustdoc, distro.get("ID"), distro.get("VERSION_ID"))
-    output.mkdir()
     home.mkdir()
     build.mkdir()
     child = dict(env, CARGO_HOME=str(home), CARGO_TARGET_DIR=str(build), CARGO_TERM_COLOR="never",
@@ -345,15 +374,20 @@ def collect(source, output, target, env):
     # Use the native Windows display format for independent readback.
     if target.endswith("-windows-msvc"):
         child.pop("MSYSTEM", None)
-    read = lambda name: (output / name).read_bytes()
-    for file, command in commands(target).items():
+    files = {}
+    read = files.__getitem__
+    plan = commands(target)
+    for file, command in plan.items():
         if file == "native-results.log":
             verify_inventory(policy, target, read_listings(read, native_only=True), native_only=True)
         elif file == "doc-results.log":
             verify_inventory(policy, target, read_listings(read))
-        remaining = EVIDENCE_LIMIT - sum(p.stat().st_size for p in output.iterdir())
-        capture(command, source, child | {"CARGO_NET_OFFLINE": "false" if file == "fetch.log" else "true"},
-                output / file, merge_stderr=file != "metadata.json", limit=remaining)
+        remaining = EVIDENCE_LIMIT - sum(map(len, files.values()))
+        files.update(capture(
+            command, source, child | {"CARGO_NET_OFFLINE": "false" if file == "fetch.log" else "true"},
+            file, limit=remaining,
+        ))
+    require(files.keys() == evidence_members(target), "native capture membership differs")
     check_source(*source_facts(source))
     measured = reconcile(policy, target, read, paths, tools)
     record = {
@@ -363,14 +397,14 @@ def collect(source, output, target, env):
         "runner": {k: env[k] for k in ("RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
                                         "INVENTORY_RUNNER_LABEL", "ImageOS", "ImageVersion")},
         "tools": tools, "paths": paths,
-        "commands": commands(target),
+        "commands": plan,
         "measured": measured,
-        "files": {p.name: sha256(p.read_bytes()).hexdigest() for p in sorted(output.iterdir())},
+        "files": {name: sha256(data).hexdigest() for name, data in files.items()},
     }
     raw = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
-    require(sum(p.stat().st_size for p in output.iterdir()) + len(raw) <= EVIDENCE_LIMIT,
+    require(sum(map(len, files.values())) + len(raw) <= EVIDENCE_LIMIT,
             "native evidence budget exceeded")
-    (output / "lane.json").write_bytes(raw)
+    publish(output, files | {"lane.json": raw})
     # Only the fixed controller prints this line; candidate subprocess output is captured in archive members.
     print(path_proof(paths))
 
@@ -407,9 +441,9 @@ def main():
     parser.add_argument("--target", choices=TARGETS, required=True)
     args = parser.parse_args()
     try:
-        collect(args.source.resolve(), args.output.resolve(), args.target, os.environ)
-    except (OSError, ValueError) as exc:
-        parser.exit(1, f"Platform eligibility blocked: {exc}\n")
+        collect(args.source.resolve(), args.output.parent.resolve() / args.output.name, args.target, os.environ)
+    except Exception:
+        parser.exit(1, "::error::Platform native qualification failed; no diagnostic artifact was published.\n")
 
 
 if __name__ == "__main__":

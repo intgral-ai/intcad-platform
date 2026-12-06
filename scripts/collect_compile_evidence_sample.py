@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 from release_eligibility import (
     EVIDENCE_LIMIT, REPO_ID, SOURCE_NAME, SUPPLEMENTS, capture, check_build_environment, commands, observe_selection,
+    publish,
     parse_listing, path_proof, read_policy, require, validate_metadata_paths, validate_recording_paths,
     validate_tool_versions,
 )
@@ -201,24 +202,25 @@ def collect(source, output, target, env):
     distro = platform.freedesktop_os_release() if platform.system() == "Linux" else {}
     check_runtime(env, target, tools["rustc"], tools["cargo"], tools["rustdoc"], distro.get("ID"), distro.get("VERSION_ID"))
 
-    for path in (output, home, build):
-        path.mkdir()
+    home.mkdir()
+    build.mkdir()
     child = dict(env, CARGO_HOME=str(home), CARGO_TARGET_DIR=str(build), CARGO_TERM_COLOR="never",
                  RUSTC=programs["rustc"], RUSTDOC=programs["rustdoc"], LC_ALL="C", LANG="C")
     if target.endswith("-windows-msvc"):
         child.pop("MSYSTEM", None)  # Ask Cargo to display native Windows quoting.
+    files = {}
     for name, command in sample_commands(target).items():
-        remaining = EVIDENCE_LIMIT - sum(p.stat().st_size for p in output.iterdir())
-        capture(command, source, child | {"CARGO_NET_OFFLINE": "false" if name == "fetch.log" else "true"},
-                output / name, merge_stderr=name != "metadata.json", limit=remaining)
+        remaining = EVIDENCE_LIMIT - sum(map(len, files.values()))
+        files.update(capture(command, source,
+                             child | {"CARGO_NET_OFFLINE": "false" if name == "fetch.log" else "true"},
+                             name, limit=remaining))
     check_source(*source_facts(source))
 
-    files = {p.name: p.read_bytes() for p in output.iterdir()}
     runner = {key: env[key] for key in RUNNER_FIELDS}
     record = sample_record(context, policy, pin, target, runner, tools, paths, files)
     raw = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
     require(sum(map(len, files.values())) + len(raw) <= EVIDENCE_LIMIT, "sample evidence budget exceeded")
-    (output / "sample.json").write_bytes(raw)
+    publish(output, files | {"sample.json": raw})
     print(path_proof(paths))
 
 

@@ -65,20 +65,27 @@ jobs:
           --source platform-source
           --target "$NATIVE_TARGET"
           --output "$RUNNER_TEMP/platform-regression"
-      - name: Upload the successful native regression evidence
+      - name: Upload admitted native evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: platform-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
-          path: ${{ runner.temp }}/platform-regression/
+          path: |
+            ${{ runner.temp }}/platform-regression/compile-native.log
+            ${{ runner.temp }}/platform-regression/compile-supplement-boolean.log
+            ${{ runner.temp }}/platform-regression/compile-supplement-bounds.log
+            ${{ runner.temp }}/platform-regression/doc-all.log
+            ${{ runner.temp }}/platform-regression/doc-ignored.log
+            ${{ runner.temp }}/platform-regression/doc-results.log
+            ${{ runner.temp }}/platform-regression/fetch.log
+            ${{ runner.temp }}/platform-regression/lane.json
+            ${{ runner.temp }}/platform-regression/metadata.json
+            ${{ runner.temp }}/platform-regression/metadata.stderr.log
+            ${{ runner.temp }}/platform-regression/native-all.log
+            ${{ runner.temp }}/platform-regression/native-ignored.log
+            ${{ runner.temp }}/platform-regression/native-results.log
+            ${{ runner.temp }}/platform-regression/supplement-boolean.log
+            ${{ runner.temp }}/platform-regression/supplement-bounds.log
           if-no-files-found: error
-          retention-days: 7
-      - name: Upload failure diagnostics separately
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: platform-regression-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
-          path: ${{ runner.temp }}/platform-regression/*.log
-          if-no-files-found: ignore
           retention-days: 7
 
   admit:

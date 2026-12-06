@@ -5,14 +5,17 @@ from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from admit_release_eligibility import artifact_transport, verify_archive
+from admit_release_eligibility import admit, artifact_transport, verify_archive
 import release_eligibility_manifest as manifest_module
 from release_eligibility import (
-    EligibilityError, RECOVERY_PARENTS, RECOVERY_SUITE, REPO_ID, SUPPLEMENTS, WORKFLOW_REF, commands, read_listings, reconcile,
+    EligibilityError, RECOVERY_PARENTS, RECOVERY_SUITE, REPO_ID, SUPPLEMENTS, TARGETS, WORKFLOW_REF, commands,
+    read_listings, reconcile,
 )
 from release_eligibility_build import BuildEvidenceError, normalized_closure, observe_compile_units
 from release_eligibility_policy import inventory_digest
@@ -58,6 +61,41 @@ class ArtifactTransportTests(unittest.TestCase):
         with patch("admit_release_eligibility.datetime", Python310Datetime):
             self.assertEqual(artifact_transport(self.context, self.target, self.job, self.metadata,
                                                 self.log, self.raw), self.metadata["digest"])
+
+    def test_admit_rejects_provider_archive_with_extra_member_without_emitting_record(self):
+        blob = BytesIO()
+        with ZipFile(blob, "w") as archive:
+            for member in (*commands(self.target), "metadata.stderr.log", "lane.json", "unexpected.log"):
+                archive.writestr(member, b"fixture")
+        raw = blob.getvalue()
+        metadata = self.metadata | {"digest": "sha256:" + sha256(raw).hexdigest(), "size_in_bytes": len(raw)}
+        jobs, artifacts = [{"id": 76, "name": "Bind three native results"}], []
+        for index, (target, (_, _, label, _)) in enumerate(TARGETS.items()):
+            jobs.append(self.job | {"id": 77 + index, "name": f"Native regression ({target})", "labels": [label]})
+            artifacts.append(metadata | {"id": 812 + index, "name": f"platform-regression-331-1-{target}"})
+        responses = {
+            "runs/331/attempts/1": {
+                "id": 331, "run_attempt": 1, "head_sha": self.context["controlSha"], "head_branch": "main",
+                "event": "workflow_dispatch", "repository": {"id": REPO_ID},
+                "path": ".github/workflows/release-eligibility.yml",
+            },
+            "runs/331/attempts/1/jobs?per_page=10": {"total_count": 4, "jobs": jobs},
+            "runs/331/artifacts?per_page=10": {"total_count": 3, "artifacts": artifacts},
+            "artifacts/812": metadata,
+        }
+        downloads = {"jobs/77/logs": self.log.encode(), "artifacts/812/zip": raw}
+
+        def provider(path, *, limit=1024 * 1024):
+            if path in downloads:
+                self.assertLessEqual(len(downloads[path]), limit)
+                return downloads[path]
+            return json.dumps(responses[path]).encode()
+
+        with TemporaryDirectory() as temp, patch("admit_release_eligibility.provider", side_effect=provider):
+            output = Path(temp) / "eligibility.json"
+            with self.assertRaisesRegex(EligibilityError, "archive membership"):
+                admit(self.context, {}, "b" * 64, output)
+            self.assertFalse(output.exists())
 
     def test_reconciles_actual_archive_members_and_rejects_fabricated_summary(self):
         workspace, runner_temp = "/runner/work/platform/platform", "/runner/work/_temp"

@@ -62,6 +62,14 @@ class SampleWorkflowRegistrationTests(unittest.TestCase):
             ["actions/checkout", "actions/checkout", "actions/upload-artifact",
              "actions/checkout", "actions/upload-artifact"],
         )
+        paths = re.findall(r"(?m)^          path: \|\n((?: {12}[^\n]+\n)+)", qualification.read_text())
+        self.assertEqual(len(paths), 1)
+        for target in eligibility.TARGETS:
+            self.assertCountEqual(
+                paths[0].splitlines(),
+                [f"            ${{{{ runner.temp }}}}/platform-regression/{name}"
+                 for name in {*eligibility.commands(target), "metadata.stderr.log", "lane.json"}],
+            )
 
         for workflow in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
             with self.subTest(workflow=workflow.name):
@@ -310,20 +318,27 @@ class CompileSampleTests(unittest.TestCase):
                 **{(paths[tool], "-vV"): tools[tool] for tool in ("rustc", "rustdoc")},
             }
             captured = []
+            values = {}
+            stages = {tuple(command): name for name, command in self.sample.sample_commands(self.target).items()}
 
-            def capture(command, cwd, child, path, *, merge_stderr, limit):
+            def bounded(command, *, stdout, stderr, limit, cwd, env):
                 self.assertFalse((output / "sample.json").exists())
-                self.assertEqual((cwd, child["RUSTC"], child["RUSTDOC"]), (source, paths["rustc"], paths["rustdoc"]))
-                self.assertEqual((child["CARGO_HOME"], child["CARGO_TARGET_DIR"]), (paths["cargoHome"], paths["target"]))
-                self.assertEqual(child["CARGO_NET_OFFLINE"], "false" if path.name == "fetch.log" else "true")
-                self.assertEqual(limit, eligibility.EVIDENCE_LIMIT - sum(p.stat().st_size for p in output.iterdir()))
-                if path.name == "fetch.log":
-                    self.assertEqual(list(Path(child["CARGO_HOME"]).iterdir()), [])
-                    self.assertEqual(list(Path(child["CARGO_TARGET_DIR"]).iterdir()), [])
-                if not merge_stderr:
-                    path.with_suffix(".stderr.log").write_bytes(files["metadata.stderr.log"])
-                path.write_bytes(files[path.name])
-                captured.append(path.name)
+                name = stages[tuple(command)]
+                self.assertEqual((cwd, env["RUSTC"], env["RUSTDOC"]), (source, paths["rustc"], paths["rustdoc"]))
+                self.assertEqual((env["CARGO_HOME"], env["CARGO_TARGET_DIR"]), (paths["cargoHome"], paths["target"]))
+                self.assertEqual(env["CARGO_NET_OFFLINE"], "false" if name == "fetch.log" else "true")
+                self.assertEqual(limit, eligibility.EVIDENCE_LIMIT - sum(map(len, values.values())))
+                if name == "fetch.log":
+                    self.assertEqual(list(Path(env["CARGO_HOME"]).iterdir()), [])
+                    self.assertEqual(list(Path(env["CARGO_TARGET_DIR"]).iterdir()), [])
+                stdout.write(files[name])
+                result = {name: files[name]}
+                if name == "metadata.json":
+                    stderr.write(files["metadata.stderr.log"])
+                    result["metadata.stderr.log"] = files["metadata.stderr.log"]
+                values.update(result)
+                captured.append(name)
+                return 0
 
             with (
                 patch.object(self.sample, "__file__", str(workspace / "scripts/collect_compile_evidence_sample.py")),
@@ -334,7 +349,7 @@ class CompileSampleTests(unittest.TestCase):
                 patch.object(self.sample.platform, "freedesktop_os_release",
                              return_value={"ID": "ubuntu", "VERSION_ID": "22.04"}),
                 patch.object(self.sample.platform, "system", return_value="Linux"),
-                patch.object(self.sample, "capture", side_effect=capture),
+                patch.object(eligibility, "run_bounded", side_effect=bounded),
                 patch("builtins.print"),
             ):
                 with self.assertRaisesRegex(eligibility.EligibilityError, "unexpected compiler"):
