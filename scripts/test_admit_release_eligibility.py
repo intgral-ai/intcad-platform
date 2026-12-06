@@ -14,8 +14,8 @@ from zipfile import ZipFile
 from admit_release_eligibility import admit, artifact_transport, verify_archive
 import release_eligibility_manifest as manifest_module
 from release_eligibility import (
-    EligibilityError, RECOVERY_PARENTS, RECOVERY_SUITE, REPO_ID, SUPPLEMENTS, TARGETS, WORKFLOW_REF, commands,
-    read_listings, reconcile,
+    EligibilityError, RECOVERY_PARENTS, RECOVERY_SUITE, REPO_ID, REQUIRED_CASES, SUPPLEMENTS, TARGETS,
+    WORKFLOW_REF, commands, read_listings, reconcile,
 )
 from release_eligibility_build import BuildEvidenceError, normalized_closure, observe_compile_units
 from release_eligibility_policy import inventory_digest
@@ -122,7 +122,8 @@ class ArtifactTransportTests(unittest.TestCase):
             "boolean_props [tests/boolean_props.rs]": (f"Running tests/boolean_props.rs ({deps}/boolean_props{suffix})",
                                                         ["crossing_cylinders_union_moved_far"], []),
             RECOVERY_SUITE: (f"Running unittests src/lib.rs ({deps}/solidcraft_engine{suffix})",
-                             ["measure_surface_tests::a_cylinders_bounding_box_is_its_exact_one"], RECOVERY_PARENTS),
+                             ["measure_surface_tests::a_cylinders_bounding_box_is_its_exact_one"],
+                             [REQUIRED_CASES[0][1], *RECOVERY_PARENTS]),
         }
 
         def result(header, cases, ignored, filtered=0):
@@ -138,8 +139,10 @@ class ArtifactTransportTests(unittest.TestCase):
             raw[stage] = "".join("\n".join([header, *(case + ": test" for case in [*ignored, *(passed if include else [])]),
                                               f"{len(ignored) + (len(passed) if include else 0)} tests, 0 benchmarks", ""])
                                  for header, ignored, passed in native.values()).encode()
-        raw["native-results.log"] = "".join(result(header, [*ignored, *passed], ignored)
-                                              for header, ignored, passed in native.values()).encode()
+        raw["native-results.log"] = (
+            result(native["boolean_props [tests/boolean_props.rs]"][0], [], [], 1)
+            + result(native[RECOVERY_SUITE][0], [case for _, case in REQUIRED_CASES], [], 1)
+        ).encode()
         raw["doc-all.log"] = raw["doc-ignored.log"] = b"Doc-tests solidcraft_engine\n0 tests, 0 benchmarks\n"
         finished = '{"reason":"build-finished","success":true}\n'
         packages, build_units = [], {}
@@ -274,10 +277,16 @@ class ArtifactTransportTests(unittest.TestCase):
                   "targets": {self.target: {stage: {"sha256": inventory_digest(suites), "suites": len(suites),
                                                    "cases": sum(map(len, suites.values()))}
                                             for stage, suites in read_listings(raw.__getitem__).items()}},
+                  "requiredCases": [{"suite": suite, "case": case} for suite, case in REQUIRED_CASES],
                   "ignored": [{"stage": "native-ignored", "suite": suite, "case": case, "targets": "all",
                                "reason": "exact test", "disposition": "required-supplement"}
                               for suite, case, _ in SUPPLEMENTS.values()]}
         pin = "b" * 64
+        measured = reconcile(policy, self.target, raw.__getitem__, paths, tools)
+        self.assertEqual(measured["nativeScope"], {
+            "requiredCases": [{"suite": suite, "case": case} for suite, case in REQUIRED_CASES],
+            "fullWorkspaceSuite": "excluded",
+        })
         lane = {"schemaVersion": 1, "kind": "platform-native-regression", "repositoryId": REPO_ID,
                 "workflowRef": WORKFLOW_REF, **self.context, "target": self.target, "policySha256": pin,
                 "source": policy["source"], "profile": "ci", "conclusion": "success",
@@ -285,7 +294,7 @@ class ArtifactTransportTests(unittest.TestCase):
                            "INVENTORY_RUNNER_LABEL": "ubuntu-22.04", "ImageOS": "ubuntu22", "ImageVersion": "2026.1"},
                  "tools": tools,
                  "paths": paths,
-                 "commands": commands(self.target), "measured": reconcile(policy, self.target, raw.__getitem__, paths, tools),
+                 "commands": commands(self.target), "measured": measured,
                 "files": {name: sha256(contents).hexdigest() for name, contents in raw.items()}}
         log = ("Image: ubuntu-22.04\nVersion: 2026.1\n" + self.log
                + "\n2026-12-05T19:10:00Z Platform compile paths: "

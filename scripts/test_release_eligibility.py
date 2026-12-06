@@ -81,6 +81,9 @@ class EligibilityTests(unittest.TestCase):
                          ("crossing_cylinders_union_moved_far", "--ignored", "--exact"))
         self.assertEqual(commands["supplement-bounds.log"][-3:],
                          ("measure_surface_tests::a_cylinders_bounding_box_is_its_exact_one", "--ignored", "--exact"))
+        self.assertEqual(commands["native-results.log"][-4:],
+                         ("--exact", *(case for _, case in eligibility.REQUIRED_CASES)))
+        self.assertNotIn("--format", commands["native-results.log"])
 
     def test_doc_first_build_and_executions_emit_artifact_events(self):
         commands = eligibility.commands("x86_64-unknown-linux-gnu")

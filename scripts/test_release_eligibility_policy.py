@@ -153,7 +153,12 @@ class SelectionManifestPinTests(unittest.TestCase):
 
     def test_public_policy_pins_exactly_three_targets_and_four_stages(self):
         policy = json.loads(Path(__file__).with_name("release-eligibility-policy.json").read_text())
-        self.assertEqual(policy["policyVersion"], "platform-native-regression-v2")
+        self.assertEqual(policy["policyVersion"], "platform-native-regression-v3")
+        self.assertEqual(policy["requiredCases"], [
+            {"suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups"},
+            {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::current_key_precedence_and_empty_fall_back"},
+            {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir"},
+        ])
         self.assertEqual(selection_manifest_pins(policy), selection_rows())
         for target in SELECTION_PINS:
             with self.subTest(target=target):

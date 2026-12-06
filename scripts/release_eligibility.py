@@ -20,7 +20,7 @@ from release_eligibility_policy import (
     ignored_dispositions, inventory_digest, require_selection_manifests, selection_manifest_pins,
     verify_inventory,
 )
-from release_eligibility_results import reconcile_results, suite_header, verify_supplement
+from release_eligibility_results import reconcile_results, suite_header, verify_required_cases, verify_supplement
 from release_test_inventory import (
     LOCK, RUST, RUST_COMMIT, SOURCE, TARGETS, TREE, check_runtime, check_source, query, source_facts, stages,
 )
@@ -44,6 +44,16 @@ RECOVERY_PARENTS = (
     "recovery_host::tests::current_key_precedence_and_empty_fall_back",
     "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir",
 )
+REQUIRED_CASES = (
+    (RECOVERY_SUITE, "cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups"),
+    (RECOVERY_SUITE, RECOVERY_PARENTS[0]),
+    (RECOVERY_SUITE, RECOVERY_PARENTS[1]),
+)
+POLICY_VERSION = "platform-native-regression-v3"
+
+
+def required_case_rows():
+    return [{"suite": suite, "case": case} for suite, case in REQUIRED_CASES]
 
 
 class EligibilityError(ValueError):
@@ -71,8 +81,11 @@ def commands(target):
             if file.startswith(kind + "-"):
                 marker = command.index("--")
                 order[file] = (*command[:marker], *options, *command[marker:])
-        order[f"{kind}-results.log"] = (*base, *selection, "--no-fail-fast",
-                                       *options, "--", "--format", "pretty")
+        order[f"{kind}-results.log"] = (
+            (*base, *selection, "--no-fail-fast", *options, "--", "--exact",
+             *(case for _, case in REQUIRED_CASES))
+            if kind == "native" else
+            (*base, *selection, "--no-fail-fast", *options, "--", "--format", "pretty"))
     for file, (_, case, selection) in SUPPLEMENTS.items():
         order["compile-" + file] = (*base, *selection, "--target", target, "--no-run", *verbose)
         order[file] = (*base, *selection, "--target", target, messages, "--", case, "--ignored", "--exact")
@@ -214,8 +227,12 @@ def reconcile(policy, target, read, paths, tools):
     mandatory = {(suite, case) for (_, suite, case), row in rows.items() if row["disposition"] == "required-supplement"}
     require(mandatory == {(suite, case) for suite, case, _ in SUPPLEMENTS.values()},
             "required supplements do not match the reviewed scope")
-    outcomes = {kind: reconcile_results(listings[kind + "-all"], listings[kind + "-ignored"],
-                                        read(kind + "-results.log")) for kind in ("native", "doc")}
+    require(policy.get("requiredCases") == required_case_rows(),
+            "policy required native cases differ from the reviewed selection")
+    outcomes = {
+        "native": verify_required_cases(listings["native-all"], read("native-results.log"), REQUIRED_CASES),
+        "doc": reconcile_results(listings["doc-all"], listings["doc-ignored"], read("doc-results.log")),
+    }
     metadata = read("metadata.json")
     packages, graph = normalized_closure(metadata)
     require(graph == policy["dependencyContexts"][target], "locked Cargo closure differs from policy")
@@ -271,6 +288,7 @@ def reconcile(policy, target, read, paths, tools):
         "supplements": {file: {"suite": suite, "case": case, "status": "passed"}
                         for file, (suite, case, _) in SUPPLEMENTS.items()},
         "recoveryParentProofs": list(RECOVERY_PARENTS),
+        "nativeScope": {"requiredCases": required_case_rows(), "fullWorkspaceSuite": "excluded"},
         "ignoredDispositions": list(rows.values()),
     }
 
@@ -291,9 +309,11 @@ def check_controller(env, commit):
 def read_policy(control):
     raw = (control / "scripts/release-eligibility-policy.json").read_bytes()
     policy = json.loads(raw)
-    require(policy.get("schemaVersion") == 1 and policy.get("policyVersion") == "platform-native-regression-v2"
+    require(policy.get("schemaVersion") == 1 and policy.get("policyVersion") == POLICY_VERSION
             and policy.get("source") == {"revision": SOURCE, "tree": TREE, "lockSha256": LOCK},
             "policy schema or source pin mismatch")
+    require(policy.get("requiredCases") == required_case_rows(),
+            "policy required native cases differ from the reviewed selection")
     require(isinstance(policy.get("targets"), dict) and set(policy["targets"]) == set(TARGETS),
             "policy target set differs from the reviewed native targets")
     selection_manifest_pins(policy)
