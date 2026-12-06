@@ -67,11 +67,12 @@ fn a_part_at_an_edges_middle_follows_it_and_the_face_can_be_chosen() {
     }
     // The same edge on the end face: z points out of the end (+X), y into it (down).
     run(&mut s, "joint.delete", json!({"joint": "Mid"}));
+    let bottom = bracket(&s);
     run(
         &mut s,
         "joint.create",
         json!({"type": "rigid", "a": {"occurrence": "Panel", "edge": [320, 100, 2], "on": [320, 150, 1]},
-               "b": {"occurrence": "Bracket", "face": [10, 505, 0]}, "name": "End"}),
+               "b": {"occurrence": "Bracket", "face": [bottom.x, bottom.y, bottom.z]}, "name": "End"}),
     );
     assert!(near(bracket(&s), Vec3::new(320.0, 150.0, 2.0)), "{:?}", bracket(&s));
     // The bracket's bottom faces the end face: its top (6 mm up its own z) is out along +X.
