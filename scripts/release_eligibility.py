@@ -1,6 +1,7 @@
 """Collect and reconcile release-eligibility evidence for the pinned Platform source."""
 
 import argparse
+from enum import Enum
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -10,7 +11,7 @@ import platform
 import re
 import stat
 
-from eligibility_bounded_io import run_bounded
+from eligibility_bounded_io import OutputLimitError, run_bounded
 from release_eligibility_build import (
     BuildEvidenceError, cargo_messages, normalized_closure, observe_compile_units, rustdoc_units, test_units,
     validate_compile_sources, verify_executed_binaries,
@@ -47,6 +48,51 @@ RECOVERY_PARENTS = (
 
 class EligibilityError(ValueError):
     """Qualification evidence is missing, inapplicable or inconsistent."""
+
+
+class CommandExitError(EligibilityError):
+    """A captured command returned a nonzero exit status."""
+
+
+class Stage(Enum):
+    """Only these fixed labels may appear in progress and failure diagnostics."""
+
+    INPUT_PREFLIGHT = "input-preflight"
+    CONTROLLER_PREFLIGHT = "controller-preflight"
+    SOURCE_PREFLIGHT = "source-preflight"
+    TOOL_PREFLIGHT = "tool-preflight"
+    FETCH = "command:fetch.log"
+    METADATA = "command:metadata.json"
+    COMPILE_NATIVE = "command:compile-native.log"
+    NATIVE_ALL = "command:native-all.log"
+    NATIVE_IGNORED = "command:native-ignored.log"
+    NATIVE_RESULTS = "command:native-results.log"
+    DOC_ALL = "command:doc-all.log"
+    DOC_IGNORED = "command:doc-ignored.log"
+    DOC_RESULTS = "command:doc-results.log"
+    COMPILE_SUPPLEMENT_BOOLEAN = "command:compile-supplement-boolean.log"
+    SUPPLEMENT_BOOLEAN = "command:supplement-boolean.log"
+    COMPILE_SUPPLEMENT_BOUNDS = "command:compile-supplement-bounds.log"
+    SUPPLEMENT_BOUNDS = "command:supplement-bounds.log"
+    NATIVE_INVENTORY = "native-inventory"
+    FULL_INVENTORY = "full-inventory"
+    POST_SOURCE = "post-source"
+    RECONCILE = "reconcile"
+    RECONCILE_CLOSURE = "reconcile-closure"
+    RECONCILE_COMPILE = "reconcile-compile"
+    RECONCILE_EXECUTION = "reconcile-execution"
+    RECONCILE_MANIFESTS = "reconcile-manifests"
+    BUDGET = "budget"
+    PUBLISH = "publish"
+
+
+class FailureReason(Enum):
+    COMMAND_EXIT = "command-exit"
+    OUTPUT_LIMIT = "output-limit"
+
+
+def ignore_stage(_stage: Stage) -> None:
+    pass
 
 
 def require(condition, reason):
@@ -206,7 +252,7 @@ def replay_compile_selections(target, read, packages, paths):
     return observed, summaries
 
 
-def reconcile(policy, target, read, paths, tools):
+def reconcile(policy, target, read, paths, tools, *, enter_stage=ignore_stage):
     listings = read_listings(read)
     verify_inventory(policy, target, listings)
     rows = ignored_dispositions(policy, target)
@@ -215,11 +261,14 @@ def reconcile(policy, target, read, paths, tools):
             "required supplements do not match the reviewed scope")
     outcomes = {kind: reconcile_results(listings[kind + "-all"], listings[kind + "-ignored"],
                                         read(kind + "-results.log")) for kind in ("native", "doc")}
+    enter_stage(Stage.RECONCILE_CLOSURE)
     metadata = read("metadata.json")
     packages, graph = normalized_closure(metadata)
     require(graph == policy["dependencyContexts"][target], "locked Cargo closure differs from policy")
     validate_metadata_paths(metadata, packages, target, paths)
+    enter_stage(Stage.RECONCILE_COMPILE)
     observations, summaries = replay_compile_selections(target, read, packages, paths)
+    enter_stage(Stage.RECONCILE_EXECUTION)
     native = test_units(read("compile-native.log"), packages, target, listings["native-all"].keys(),
                         observations=observations["compile-native.log"])
     for file in ("native-all.log", "native-ignored.log", "native-results.log"):
@@ -248,6 +297,7 @@ def reconcile(policy, target, read, paths, tools):
         verify_executed_binaries(read(file), compiled)
         verify_supplement(suite, case, read(file))
         contexts[file] = compiled
+    enter_stage(Stage.RECONCILE_MANIFESTS)
     # Imported here because the manifest module imports this module's selection
     # replay helpers; the policy pin must use the same independent normalization.
     from release_eligibility_manifest import (
@@ -305,7 +355,8 @@ def capture(command, source, env, name, *, limit):
     stdout = BytesIO()
     stderr = BytesIO() if name == "metadata.json" else stdout
     code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
-    require(code == 0, f"{name} failed with exit {code}")
+    if code != 0:
+        raise CommandExitError(f"{name} failed with exit {code}")
     files = {name: stdout.getvalue()}
     if stderr is not stdout:
         files["metadata.stderr.log"] = stderr.getvalue()
@@ -343,11 +394,14 @@ def check_build_environment(env):
                 f"unexpected compiler or Cargo override: {name}")
 
 
-def collect(source, output, target, env):
+def collect(source, output, target, env, *, enter_stage=ignore_stage):
+    enter_stage(Stage.CONTROLLER_PREFLIGHT)
     control = Path(__file__).resolve().parent.parent
     context = check_controller(env, query(control, "git", "rev-parse", "HEAD"))
     policy, pin = read_policy(control)
+    enter_stage(Stage.SOURCE_PREFLIGHT)
     check_source(*source_facts(source))
+    enter_stage(Stage.TOOL_PREFLIGHT)
     check_build_environment(env)
     workspace, runner_temp = (Path(env.get(name, "")) for name in ("GITHUB_WORKSPACE", "RUNNER_TEMP"))
     require(workspace.is_absolute() and runner_temp.is_absolute() and workspace.resolve() == control
@@ -379,17 +433,23 @@ def collect(source, output, target, env):
     plan = commands(target)
     for file, command in plan.items():
         if file == "native-results.log":
+            enter_stage(Stage.NATIVE_INVENTORY)
             verify_inventory(policy, target, read_listings(read, native_only=True), native_only=True)
         elif file == "doc-results.log":
+            enter_stage(Stage.FULL_INVENTORY)
             verify_inventory(policy, target, read_listings(read))
+        enter_stage(Stage(f"command:{file}"))
         remaining = EVIDENCE_LIMIT - sum(map(len, files.values()))
         files.update(capture(
             command, source, child | {"CARGO_NET_OFFLINE": "false" if file == "fetch.log" else "true"},
             file, limit=remaining,
         ))
+    enter_stage(Stage.POST_SOURCE)
     require(files.keys() == evidence_members(target), "native capture membership differs")
     check_source(*source_facts(source))
-    measured = reconcile(policy, target, read, paths, tools)
+    enter_stage(Stage.RECONCILE)
+    measured = reconcile(policy, target, read, paths, tools, enter_stage=enter_stage)
+    enter_stage(Stage.BUDGET)
     record = {
         "schemaVersion": 1, "kind": "platform-native-regression", "repositoryId": REPO_ID,
         "workflowRef": WORKFLOW_REF, **context, "target": target, "policySha256": pin,
@@ -404,6 +464,7 @@ def collect(source, output, target, env):
     raw = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
     require(sum(map(len, files.values())) + len(raw) <= EVIDENCE_LIMIT,
             "native evidence budget exceeded")
+    enter_stage(Stage.PUBLISH)
     publish(output, files | {"lane.json": raw})
     # Only the fixed controller prints this line; candidate subprocess output is captured in archive members.
     print(path_proof(paths))
@@ -440,10 +501,28 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--target", choices=TARGETS, required=True)
     args = parser.parse_args()
+
+    stage = Stage.INPUT_PREFLIGHT
+
+    def enter_stage(next_stage: Stage) -> None:
+        nonlocal stage
+        stage = next_stage
+        print(f"Platform native qualification started: stage={stage.value}", flush=True)
+
     try:
-        collect(args.source.resolve(), args.output.parent.resolve() / args.output.name, args.target, os.environ)
-    except Exception:
-        parser.exit(1, "::error::Platform native qualification failed; no diagnostic artifact was published.\n")
+        enter_stage(Stage.INPUT_PREFLIGHT)
+        collect(args.source.resolve(), args.output.parent.resolve() / args.output.name, args.target, os.environ,
+                enter_stage=enter_stage)
+    except Exception as exc:
+        # Never use exception text or captured data in diagnostics.
+        reason = None
+        if isinstance(exc, CommandExitError):
+            reason = FailureReason.COMMAND_EXIT
+        elif isinstance(exc, OutputLimitError):
+            reason = FailureReason.OUTPUT_LIMIT
+        suffix = f" reason={reason.value}" if reason else ""
+        parser.exit(1, "::error::Platform native qualification failed; no diagnostic artifact was published."
+                    f" stage={stage.value}{suffix}\n")
 
 
 if __name__ == "__main__":
