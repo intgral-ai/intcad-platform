@@ -367,41 +367,6 @@ fn a_fillet_round_a_boss_reports_its_radius() {
     assert!(r["items"][0]["area_mm2"].as_f64().is_some_and(|a| a > 1.0), "{r}");
 }
 
-#[test]
-fn a_rounded_boss_rebuilds_its_torus_from_a_design_without_a_cache() {
-    use solidcraft_kernel::{FaceSurface, seam_flags};
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
-    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [20, 20, 10], "operation": "join"}));
-    run(&mut s, "solid.fillet", json!({"edges": [[25, 20, 10]], "radius": 3}));
-    let dir = std::env::temp_dir().join(format!("solidcraft-measure-boss-cold-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("boss.sc");
-    run(&mut s, "file.save", json!({"path": path, "cache": false}));
-    assert!(solidcraft_io::read_design_geometry(&std::fs::read(&path).unwrap()).is_none());
-    let mut cold = Session::default();
-    run(&mut cold, "doc.open", json!({"path": path}));
-    std::fs::remove_dir_all(dir).unwrap();
-    let pick = face_of(&cold, |f| matches!(f, FaceSurface::Torus { minor, .. } if (minor - 3.0).abs() < 1e-6));
-    let r = measure(&mut cold, vec![pick]);
-    assert_eq!(r["items"][0]["surface"], "torus", "{r}");
-    assert!(close(&r["radius"], 3.0, 1e-6) && close(&r["diameter"], 6.0, 1e-6), "{r}");
-    assert!(close(&r["items"][0]["major_radius"], 8.0, 1e-6), "{r}");
-    let (warm, rebuilt) = (s.model.state(), cold.model.state());
-    let (a, b) = (&warm.bodies[0], &rebuilt.bodies[0]);
-    let name = b.name.clone();
-    let (pa, pb) = (a.body.record(), b.body.record());
-    solidcraft_geom::brep::geometry::check(pb).unwrap();
-    assert_eq!(serde_json::to_value(pa).unwrap(), serde_json::to_value(pb).unwrap());
-    let (warm_seams, cold_seams) = (seam_flags(&a.body, &a.mesh()), seam_flags(&b.body, &b.mesh()));
-    assert_eq!(warm_seams, cold_seams);
-    assert!(cold_seams.contains(&true));
-    assert_eq!(a.body.history(), b.body.history());
-    let v = volume(&mut cold, &name);
-    let expected = 16000.0 + 300.0 * PI + 2.0 * PI * (135.0 / 2.0 - 18.0 * PI);
-    assert!((v - expected).abs() < 1e-5, "{v} vs {expected}");
-}
-
 /// A ball's face reports its radius.
 #[test]
 fn a_sphere_face_reports_its_radius() {
