@@ -1,11 +1,16 @@
 {
   "schemaVersion": 1,
-  "policyVersion": "platform-native-regression-v2",
+  "policyVersion": "platform-native-regression-v3",
   "source": {
     "revision": "bf8988db47105666e33d29a5fad32d4d95d857db",
     "tree": "deec47961f6b3a7411ac508d4926ddf6be096fa2",
     "lockSha256": "c70683b9fc8614bbefe38149b2047ee2aae4b49ec9493dfdcd12f8e60253d941"
   },
+  "requiredCases": [
+    {"suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups"},
+    {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::current_key_precedence_and_empty_fall_back"},
+    {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir"}
+  ],
   "inventoryRun": {
     "id": 47555050287,
     "attempt": 1,

@@ -2,7 +2,9 @@
 
 import unittest
 
-from release_eligibility_results import ResultError, reconcile_results, verify_supplement
+from release_eligibility_results import (
+    ResultError, reconcile_results, verify_required_cases, verify_supplement,
+)
 
 
 SUITE = "engine [src/lib.rs]"
@@ -55,3 +57,25 @@ class ReleaseResultsTests(unittest.TestCase):
                       raw.replace(b"test foo::a ... ok", b"test foo::a ... ok\ntest foo::b ... FAILED")):
             with self.subTest(wrong=wrong), self.assertRaises(ResultError):
                 reconcile_results({SUITE: ["foo::a"]}, {SUITE: []}, wrong)
+
+
+class RequiredCaseTests(unittest.TestCase):
+    def test_filters_admit_exactly_the_reviewed_cases(self):
+        raw = report(["test foo::a ... ok"], passed=1, ignored=0, filtered=16)
+        self.assertEqual(verify_required_cases({SUITE: ["foo::a", "foo::b"]}, raw, [(SUITE, "foo::a")]),
+                         {SUITE: {"foo::a": "passed"}})
+
+    def test_missing_extra_ignored_or_unknown_required_cases_fail(self):
+        raw = report(["test foo::a ... ok"], passed=1, ignored=0, filtered=16)
+        for listed, raw_case, required in (
+            ({SUITE: ["foo::a", "foo::b"]},
+             report(["test foo::a ... ok", "test foo::b ... ok"], passed=2, ignored=0, filtered=15),
+             [(SUITE, "foo::a")]),
+            ({SUITE: ["foo::a"]}, report([], passed=0, ignored=0, filtered=17), [(SUITE, "foo::a")]),
+            ({SUITE: ["foo::a"]},
+             report(["test foo::a ... ignored"], passed=0, ignored=1, filtered=16),
+             [(SUITE, "foo::a")]),
+            ({SUITE: []}, raw, [(SUITE, "foo::a")]),
+        ):
+            with self.subTest(required=required, raw=raw_case), self.assertRaises(ResultError):
+                verify_required_cases(listed, raw_case, required)

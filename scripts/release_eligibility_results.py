@@ -89,3 +89,14 @@ def reconcile_results(listed, ignored, raw):
 def verify_supplement(suite, case, raw):
     results, _ = parse_results(raw)
     require(results == {suite: {case: "passed"}}, "required supplement did not actually run and pass")
+
+
+def verify_required_cases(listed, raw, required):
+    """Require exactly the reviewed release cases to run and pass, ignoring filters."""
+    results, _ = parse_results(raw)
+    rows = {(suite, case): status for suite, cases in results.items() for case, status in cases.items()}
+    require(all(status == "passed" for status in rows.values()), "a selected native case did not pass")
+    require(set(rows) == set(required), "executed native cases differ from the reviewed selection")
+    for suite, case in required:
+        require(suite in listed and case in listed[suite], "selected native case is outside the pinned inventory")
+    return {suite: {case: "passed" for suite, case in required}}
