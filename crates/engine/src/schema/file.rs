@@ -123,6 +123,10 @@ pub struct UrdfExportResult {
     pub links: usize,
     /// How many joints the robot has.
     pub joints: usize,
+    /// Closed bodies without a material, weighed at the default material's density because a
+    /// link needs a mass (each listed once). A warning names them too.
+    #[serde(default)]
+    pub assumed_material: Vec<String>,
     /// What the export could not carry over as it is in the design.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
