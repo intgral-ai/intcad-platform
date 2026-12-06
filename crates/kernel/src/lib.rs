@@ -161,6 +161,7 @@ pub use blend::{
     names_largest_fit, tangent_chain, with_fit_note,
 };
 pub use blend_corner::fillet_radii;
+pub use blend_smlib::blend_pick_edge;
 pub use blend_variable::{RadiusSpline, Taper, fillet_chord, fillet_tapered, fillet_variable, fillet_variable_points, fillet_variable_spline, taper};
 pub use body::{
     Body, CapSignature, DISPLAY_ANGLE, DisplayShare, EdgeInfo, FaceInfo, FacePaint, FaceSource, MeshTolerance, Paint, PointClass, Refusal,
