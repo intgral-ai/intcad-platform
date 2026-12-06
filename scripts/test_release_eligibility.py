@@ -3,12 +3,30 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+from eligibility_bounded_io import OutputLimitError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import release_eligibility as eligibility
+
+
+class CaptureDiagnosticsTests(unittest.TestCase):
+    def test_capture_persists_bounded_prefix_when_run_bounded_raises(self):
+        with TemporaryDirectory() as directory:
+            diagnostics = Path(directory) / "diagnostics"
+            diagnostics.mkdir()
+
+            def overflow(command, *, stdout, stderr, limit, cwd, env):
+                stdout.write(b"bounded prefix")
+                raise OutputLimitError("limit exceeded")
+
+            with patch.object(eligibility, "run_bounded", side_effect=overflow):
+                with self.assertRaises(OutputLimitError):
+                    eligibility.capture(("cargo",), Path("."), {}, "native-results.log",
+                                        limit=16, diagnostics=diagnostics)
+            self.assertEqual((diagnostics / "native-results.log").read_bytes(), b"bounded prefix")
 
 
 class EligibilityTests(unittest.TestCase):
@@ -183,9 +201,13 @@ class EligibilityTests(unittest.TestCase):
                     with self.assertRaises((eligibility.EligibilityError, FileExistsError)):
                         eligibility.collect(source, output, target, env)
                     self.assertFalse((output / "lane.json").exists())
+                    diagnostics = output.with_name("platform-regression-diagnostics")
+                    self.assertTrue((diagnostics / "compile-native.log").is_file())
+                    self.assertFalse((diagnostics / "lane.json").exists())
                     printed.assert_not_called()
                     return
                 eligibility.collect(source, output, target, env)
+            self.assertFalse(output.with_name("platform-regression-diagnostics").exists())
             lane = json.loads((output / "lane.json").read_bytes())
             self.assertEqual(set(p.name for p in output.iterdir()), {
                 "fetch.log", "metadata.json", "metadata.stderr.log", "compile-native.log",

@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import platform
 import re
+import shutil
 import stat
 
 from eligibility_bounded_io import run_bounded
@@ -299,16 +300,33 @@ def read_policy(control):
     return policy, sha256(raw).hexdigest()
 
 
-def capture(command, source, env, name, *, limit):
-    # Keep evidence in controller memory. In particular, do not reopen paths
-    # after Cargo/build scripts/tests have run.
+def _write_diagnostics(diagnostics, files):
+    if diagnostics is None:
+        return
+    for member, data in files.items():
+        with (diagnostics / member).open("xb") as stream:
+            stream.write(data)
+
+
+def capture(command, source, env, name, *, limit, diagnostics=None):
+    # Keep admitted evidence in controller memory. In particular, do not
+    # reopen paths after Cargo/build scripts/tests have run. The optional
+    # diagnostics directory receives the same bounded bytes for failed runs.
     stdout = BytesIO()
     stderr = BytesIO() if name == "metadata.json" else stdout
-    code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
-    require(code == 0, f"{name} failed with exit {code}")
+    try:
+        code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
+    except Exception:
+        files = {name: stdout.getvalue()}
+        if stderr is not stdout:
+            files["metadata.stderr.log"] = stderr.getvalue()
+        _write_diagnostics(diagnostics, files)
+        raise
     files = {name: stdout.getvalue()}
     if stderr is not stdout:
         files["metadata.stderr.log"] = stderr.getvalue()
+    _write_diagnostics(diagnostics, files)
+    require(code == 0, f"{name} failed with exit {code}")
     return files
 
 
@@ -356,6 +374,7 @@ def collect(source, output, target, env):
     require(source == control / SOURCE_NAME and output == runner_temp / OUTPUT_NAME,
             "source or output differs from the fixed controller paths")
     home, build = (output.with_name(output.name + "-cargo"), output.with_name(output.name + "-target"))
+    diagnostics = output.with_name(output.name + "-diagnostics")
     programs = {name: query(source, "rustup", "which", "--toolchain", RUST, name) for name in ("rustc", "rustdoc")}
     paths = {"workspace": str(control), "runnerTemp": str(runner_temp), "source": str(source),
              "cargoHome": str(home), "target": str(build), **programs}
@@ -368,6 +387,7 @@ def collect(source, output, target, env):
     check_runtime(env, target, rustc, cargo, rustdoc, distro.get("ID"), distro.get("VERSION_ID"))
     home.mkdir()
     build.mkdir()
+    diagnostics.mkdir(mode=0o700)
     child = dict(env, CARGO_HOME=str(home), CARGO_TARGET_DIR=str(build), CARGO_TERM_COLOR="never",
                  RUSTC=programs["rustc"], RUSTDOC=programs["rustdoc"], LC_ALL="C", LANG="C")
     # Cargo's display uses its POSIX argument quoting on Windows if MSYSTEM exists.
@@ -385,7 +405,7 @@ def collect(source, output, target, env):
         remaining = EVIDENCE_LIMIT - sum(map(len, files.values()))
         files.update(capture(
             command, source, child | {"CARGO_NET_OFFLINE": "false" if file == "fetch.log" else "true"},
-            file, limit=remaining,
+            file, limit=remaining, diagnostics=diagnostics,
         ))
     require(files.keys() == evidence_members(target), "native capture membership differs")
     check_source(*source_facts(source))
@@ -405,6 +425,7 @@ def collect(source, output, target, env):
     require(sum(map(len, files.values())) + len(raw) <= EVIDENCE_LIMIT,
             "native evidence budget exceeded")
     publish(output, files | {"lane.json": raw})
+    shutil.rmtree(diagnostics)
     # Only the fixed controller prints this line; candidate subprocess output is captured in archive members.
     print(path_proof(paths))
 
@@ -442,8 +463,8 @@ def main():
     args = parser.parse_args()
     try:
         collect(args.source.resolve(), args.output.parent.resolve() / args.output.name, args.target, os.environ)
-    except Exception:
-        parser.exit(1, "::error::Platform native qualification failed; no diagnostic artifact was published.\n")
+    except Exception as exc:
+        parser.exit(1, f"::error::Platform native qualification failed: {type(exc).__name__}: {exc}\n")
 
 
 if __name__ == "__main__":

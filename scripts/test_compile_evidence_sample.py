@@ -57,19 +57,27 @@ class SampleWorkflowRegistrationTests(unittest.TestCase):
                 '--output "$RUNNER_TEMP/platform-release-eligibility.json"',
             ],
         )
+        self.assertIn("    timeout-minutes: 240\n", qualification.read_text())
         self.assertEqual(
             re.findall(r"(?m)^ +(?:- )?uses:[ \t]*([^@\n]+)(?:@[^\n]+)?$", qualification.read_text()),
             ["actions/checkout", "actions/checkout", "actions/upload-artifact",
-             "actions/checkout", "actions/upload-artifact"],
+             "actions/upload-artifact", "actions/checkout", "actions/upload-artifact"],
         )
+        diagnostics = re.search(r"(?ms)^      - name: Upload failure diagnostics separately\n(.*?)(?=^\n)", qualification.read_text())
+        self.assertIsNotNone(diagnostics)
+        self.assertIn("if: ${{ failure() }}", diagnostics.group(1))
+        self.assertIn("platform-regression-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}", diagnostics.group(1))
+        self.assertNotIn("lane.json", diagnostics.group(1))
         paths = re.findall(r"(?m)^          path: \|\n((?: {12}[^\n]+\n)+)", qualification.read_text())
-        self.assertEqual(len(paths), 1)
+        self.assertEqual(len(paths), 2)
         for target in eligibility.TARGETS:
             self.assertCountEqual(
                 paths[0].splitlines(),
                 [f"            ${{{{ runner.temp }}}}/platform-regression/{name}"
                  for name in {*eligibility.commands(target), "metadata.stderr.log", "lane.json"}],
             )
+        self.assertEqual(paths[1].splitlines(),
+                         ["            ${{ runner.temp }}/platform-regression-diagnostics/"])
 
         for workflow in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
             with self.subTest(workflow=workflow.name):
