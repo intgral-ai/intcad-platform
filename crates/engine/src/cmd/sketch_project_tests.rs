@@ -519,7 +519,7 @@ fn three_d_sketch_curves() {
 }
 
 /// #9009: picked faces intersect as the viewport picks them, the whole surface patch, not just the
-/// B-rep piece under the pick; a fit-point spline's wall is one face per span joined by hidden seams.
+/// B-rep piece under the pick; a fit-point spline wall has one face per span meeting along rulings.
 #[test]
 fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
     use solidcore_record::Plane;
@@ -546,7 +546,25 @@ fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
     let wall = st.body("Wall").unwrap();
     let m = wall.mesh();
     assert!(wall.body.face_count() > 1, "premise of #9009: one face per spline span");
-    assert_eq!(m.surface_patch(m.tri_face[0] as usize).len(), wall.body.face_count(), "premise: the spans are one surface patch (hidden seams)");
+    let seams: Vec<_> = wall
+        .body
+        .record()
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e.uses.as_slice(), [a, b] if a.face != b.face).then_some(i))
+        .collect();
+    assert_eq!(seams.len() + 1, wall.body.face_count(), "premise: the spans share exact edges");
+    let continuity = solidcraft_kernel::seam_diagnostics(&wall.body, &seams, 5, solidcraft_kernel::ContinuityTolerances::default()).unwrap();
+    let measured: Vec<_> = continuity.seams.iter().map(|s| s.edge).collect();
+    assert_eq!(measured, seams, "every shared edge was measured");
+    for seam in &continuity.seams {
+        assert_eq!(seam.stations.len(), 5, "every station was measured");
+        assert!(
+            matches!(seam.verdict, solidcraft_kernel::SeamVerdict::Smooth | solidcraft_kernel::SeamVerdict::CurvatureJump),
+            "premise: the spans meet tangentially: {seam:?}"
+        );
+    }
     // A pick on the middle span, away from the joins at x = 9.5 and x = 30.5.
     let pick =
         *m.positions.iter().min_by(|a, b| ((a.x - 20.).abs() + (a.z - 10.).abs()).total_cmp(&((b.x - 20.).abs() + (b.z - 10.).abs()))).unwrap();
