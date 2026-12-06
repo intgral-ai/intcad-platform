@@ -13,7 +13,10 @@ from release_eligibility_build import (
     BuildEvidenceError, cargo_messages, normalized_closure, observe_compile_units, rustdoc_units, test_units,
     validate_compile_sources, verify_executed_binaries,
 )
-from release_eligibility_policy import ignored_dispositions, inventory_digest, verify_inventory
+from release_eligibility_policy import (
+    ignored_dispositions, inventory_digest, require_selection_manifests, selection_manifest_pins,
+    verify_inventory,
+)
 from release_eligibility_results import reconcile_results, suite_header, verify_supplement
 from release_test_inventory import (
     LOCK, RUST, RUST_COMMIT, SOURCE, TARGETS, TREE, check_runtime, check_source, query, source_facts, stages,
@@ -197,7 +200,7 @@ def replay_compile_selections(target, read, packages, paths):
     return observed, summaries
 
 
-def reconcile(policy, target, read, paths):
+def reconcile(policy, target, read, paths, tools):
     listings = read_listings(read)
     verify_inventory(policy, target, listings)
     rows = ignored_dispositions(policy, target)
@@ -239,10 +242,25 @@ def reconcile(policy, target, read, paths):
         verify_executed_binaries(read(file), compiled)
         verify_supplement(suite, case, read(file))
         contexts[file] = compiled
+    # Imported here because the manifest module imports this module's selection
+    # replay helpers; the policy pin must use the same independent normalization.
+    from release_eligibility_manifest import (
+        LANE_KIND, LANE_OUTPUT_NAME, SELECTION_MEMBERS, canonical_manifests, manifest_summary,
+    )
+    manifests = canonical_manifests(
+        {"schemaVersion": 1, "kind": LANE_KIND, "target": target, "profile": "ci",
+         "source": policy["source"], "paths": paths, "tools": tools,
+         "measured": {"buildContext": {"lockedClosureSha256": graph}}},
+        {name: read(name) for name in SELECTION_MEMBERS},
+        kind=LANE_KIND, output_name=LANE_OUTPUT_NAME,
+    )
+    selection_manifests = manifest_summary(target, manifests)["selectionManifests"]
+    require_selection_manifests(policy, target, selection_manifests)
     return {
         "outcomes": outcomes,
         "buildContext": {"lockedClosureSha256": graph, "native": native, "docs": docs, "supplements": contexts,
                          "compileSelections": summaries},
+        "selectionManifests": selection_manifests,
         "supplements": {file: {"suite": suite, "case": case, "status": "passed"}
                         for file, (suite, case, _) in SUPPLEMENTS.items()},
         "recoveryParentProofs": list(RECOVERY_PARENTS),
@@ -266,9 +284,12 @@ def check_controller(env, commit):
 def read_policy(control):
     raw = (control / "scripts/release-eligibility-policy.json").read_bytes()
     policy = json.loads(raw)
-    require(policy.get("schemaVersion") == 1 and policy.get("policyVersion") == "platform-native-regression-v1"
+    require(policy.get("schemaVersion") == 1 and policy.get("policyVersion") == "platform-native-regression-v2"
             and policy.get("source") == {"revision": SOURCE, "tree": TREE, "lockSha256": LOCK},
             "policy schema or source pin mismatch")
+    require(isinstance(policy.get("targets"), dict) and set(policy["targets"]) == set(TARGETS),
+            "policy target set differs from the reviewed native targets")
+    selection_manifest_pins(policy)
     return policy, sha256(raw).hexdigest()
 
 
@@ -334,7 +355,7 @@ def collect(source, output, target, env):
         capture(command, source, child | {"CARGO_NET_OFFLINE": "false" if file == "fetch.log" else "true"},
                 output / file, merge_stderr=file != "metadata.json", limit=remaining)
     check_source(*source_facts(source))
-    measured = reconcile(policy, target, read, paths)
+    measured = reconcile(policy, target, read, paths, tools)
     record = {
         "schemaVersion": 1, "kind": "platform-native-regression", "repositoryId": REPO_ID,
         "workflowRef": WORKFLOW_REF, **context, "target": target, "policySha256": pin,
