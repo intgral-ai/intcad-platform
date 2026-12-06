@@ -397,6 +397,14 @@ class BuildEvidenceTests(unittest.TestCase):
         with self.assertRaises(BuildEvidenceError):
             compiled_test_units(raw, packages, TARGET)
 
+    def test_executed_test_path_must_be_the_measured_executable(self):
+        packages, _ = normalized_closure(metadata())
+        compiled = release_eligibility_build.test_units(compile_log(), packages, TARGET, {"solidcraft_geom [src/lib.rs]"})
+        raw = b"     Running unittests src/lib.rs (/build/deps/solidcraft_geom-0123456789abcdef)\n"
+        release_eligibility_build.verify_executed_binaries(raw, compiled)
+        with self.assertRaises(BuildEvidenceError):
+            release_eligibility_build.verify_executed_binaries(raw.replace(b"/build/", b"/other/"), compiled)
+
     def test_collector_rejects_inherited_cargo_and_compiler_overrides(self):
         check_build_environment({"PATH": "/usr/bin", "RUSTUP_TOOLCHAIN": "1.99.1",
                                  "CARGO_HOME": "/overwritten-by-collector"})
