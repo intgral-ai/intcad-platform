@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
+use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::joints::{Coupling, Joint, JointKind, MotionLink, NamedOrigin, Size, Snap, XRef};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
 use solidcraft_doc::{IDENTITY, Occurrence};
+use solidcraft_geom::Vec3Geom;
 
 fn at(occurrence: u64) -> JointOrigin {
     JointOrigin { occurrence, snap: Snap::Point { point: Vec3::ZERO, z: None, x: None } }
@@ -78,9 +80,15 @@ fn documents() -> (Document, Document) {
 fn internal_relationships_receive_independent_ids_and_remapped_typed_references() {
     let (source, mut destination) = documents();
     destination.next_id = 1000;
-    let report =
-        clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
-            .unwrap();
+    let report = clone_assembly(
+        &mut destination,
+        &source,
+        &BTreeMap::from([(1, 101), (2, 102)]),
+        &BTreeMap::from([(1, 11), (10, 110)]),
+        &BTreeMap::new(),
+        &[],
+    )
+    .unwrap();
     let a = &destination.assembly;
     assert_eq!(a.joints.len(), 6);
     assert_eq!((a.joints[4].id, a.joints[5].id), (1000, 1001));
@@ -129,9 +137,15 @@ fn copied_gears_take_their_picked_faces_along() {
     ];
     let mut destination = source.clone();
     destination.occurrences.extend([101, 102].map(occurrence));
-    let report =
-        clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
-            .unwrap();
+    let report = clone_assembly(
+        &mut destination,
+        &source,
+        &BTreeMap::from([(1, 101), (2, 102)]),
+        &BTreeMap::from([(1, 11), (10, 110)]),
+        &BTreeMap::new(),
+        &[],
+    )
+    .unwrap();
     let copied = destination.assembly.links.get(2).and_then(|l| l.coupling.clone());
     let Some(Coupling::Gear { ra: Size::Circle(o), .. }) = copied else { panic!("{:?}", destination.assembly.links) };
     assert!(
@@ -178,7 +192,7 @@ fn malformed_maps_identifier_exhaustion_and_aggregate_budgets_are_atomic() {
     cases.push((invalid, destination, BTreeMap::from([(1, 101), (2, 102)])));
     for (source, mut destination, occurrences) in cases {
         let before = destination.clone();
-        assert!(clone_assembly(&mut destination, &source, &occurrences, &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new()).is_err());
+        assert!(clone_assembly(&mut destination, &source, &occurrences, &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new(), &[]).is_err());
         assert_eq!(destination, before);
     }
 }
@@ -189,21 +203,63 @@ fn second_copy_has_unique_names_and_keeps_global_contact_switches_unchanged() {
     destination.assembly.contact_enabled = true;
     destination.assembly.contact_all = true;
     let features = BTreeMap::from([(1, 11), (10, 110)]);
-    clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &features, &BTreeMap::new()).unwrap();
+    clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &features, &BTreeMap::new(), &[]).unwrap();
     destination.occurrences.extend([201, 202].map(occurrence));
-    clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 201), (2, 202)]), &features, &BTreeMap::new()).unwrap();
+    clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 201), (2, 202)]), &features, &BTreeMap::new(), &[]).unwrap();
     assert_eq!(destination.assembly.joints[6].name, "Joint1 (3)");
     assert!(destination.assembly.contact_enabled && destination.assembly.contact_all);
     let names: BTreeSet<&str> = destination.assembly.origins.iter().map(|x| x.name.as_str()).collect();
     assert_eq!(names.len(), destination.assembly.origins.len());
 }
 
+fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+}
+
+#[test]
+fn paste_new_named_face_origin_resolves_in_nested_parent_after_reopen() {
+    let mut s = crate::Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Subassembly"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate["occurrence"], "translate": [10, 0, 0]}));
+    run(&mut s, "joint.origin", json!({"name": "Plate top", "path": [sub["occurrence"], plate["occurrence"]], "face": [20, 5, 4]}));
+
+    let cabinet = run(&mut s, "component.create", json!({"name": "Cabinet", "parent": "root"}));
+    let container = run(&mut s, "component.create", json!({"name": "Container", "parent": cabinet["component"]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": cabinet["occurrence"], "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": container["occurrence"], "translate": [0, 30, 0]}));
+    let copy = run(&mut s, "component.paste_new", json!({"component": sub["component"], "parent": container["component"], "translate": [0, 0, 5]}));
+    assert_eq!(copy["notices"], json!([]));
+    let copied_plate = s.doc.occurrences.iter().find(|o| Some(o.parent) == copy["component"].as_u64()).unwrap().id;
+    let expected =
+        [cabinet["occurrence"].as_u64().unwrap(), container["occurrence"].as_u64().unwrap(), copy["occurrence"].as_u64().unwrap(), copied_plate];
+    let verify = |s: &crate::Session| {
+        let locate = |name: &str| {
+            let origin = &s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin;
+            let world = s.doc.origin_world(&s.model.state(), origin).unwrap();
+            (origin, Vec3::new(world[3][0], world[3][1], world[3][2]))
+        };
+        let (copied, point) = locate("Plate top (2)");
+        assert_eq!(copied.occurrence, expected[0]);
+        assert!(matches!(&copied.snap, Snap::FaceCenter { path, .. } if path == &expected));
+        assert!(point.dist(Vec3::new(120., 35., 9.)) < 1e-9, "copied face center: {point:?}");
+        let original = locate("Plate top").1;
+        assert!(original.dist(Vec3::new(20., 5., 4.)) < 1e-9, "original face center: {original:?}");
+    };
+    verify(&s);
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-nested-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nested-paste.solidcraft");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = crate::Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    verify(&reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens() {
-    use serde_json::{Value, json};
-    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
-        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
-    }
     let mut s = crate::Session::default();
     let parent = run(&mut s, "component.create", json!({"name":"Mechanism"}))["component"].as_u64().unwrap();
     let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
@@ -261,7 +317,7 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
         },
     }];
     destination.assembly.origins.clear();
-    clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
+    clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new(), &[])
         .unwrap();
     let copied = destination.assembly.origins.last().map(|o| &o.origin.snap);
     assert!(

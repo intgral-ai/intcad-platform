@@ -271,8 +271,9 @@ pub(super) fn clone_assembly(
     occurrences: &BTreeMap<u64, u64>,
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
+    parent_path: &[u64],
 ) -> Result<Vec<String>> {
-    clone_assembly_with_joint_ids(doc, source, occurrences, features, bodies).map(|(messages, _)| messages)
+    clone_assembly_with_joint_ids(doc, source, occurrences, features, bodies, parent_path).map(|(messages, _)| messages)
 }
 
 /// The copied joint identity map is also needed when extracting saved timeline folders.
@@ -282,6 +283,7 @@ pub(super) fn clone_assembly_with_joint_ids(
     occurrences: &BTreeMap<u64, u64>,
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
+    parent_path: &[u64],
 ) -> Result<(Vec<String>, BTreeMap<u64, u64>)> {
     budget(&source.assembly)?;
     budget(&doc.assembly)?;
@@ -318,7 +320,14 @@ pub(super) fn clone_assembly_with_joint_ids(
         if !occurrences.contains_key(&old.origin.occurrence) {
             continue;
         }
-        if let Some(new) = origin(&old.origin, occurrences, features, bodies) {
+        if let Some(mut new) = origin(&old.origin, occurrences, features, bodies) {
+            if let [anchor, ..] = parent_path
+                && let Snap::FaceCenter { path, .. } = &mut new.snap
+                && !path.is_empty()
+            {
+                *path = parent_path.iter().chain(path.iter()).copied().collect();
+                new.occurrence = *anchor;
+            }
             let mut item = old.clone();
             item.name = unique_name(&old.name, &mut origin_names)?;
             item.origin = new;
@@ -327,6 +336,13 @@ pub(super) fn clone_assembly_with_joint_ids(
             report(&mut messages, "joint origin", &old.name);
         }
     }
+    // Rebasing a path-bound joint endpoint would attach the containing placement, outside the copy.
+    let internal_origin = |o: &JointOrigin| {
+        if !parent_path.is_empty() && matches!(&o.snap, Snap::FaceCenter { path, .. } if !path.is_empty()) {
+            return None;
+        }
+        origin(o, occurrences, features, bodies)
+    };
     let mut joint_names = a.joints.iter().map(|j| j.name.clone()).collect();
     let mut joints = BTreeMap::new();
     let mut touched_joints = BTreeSet::new();
@@ -335,7 +351,7 @@ pub(super) fn clone_assembly_with_joint_ids(
             continue;
         }
         touched_joints.insert(old.id);
-        match (origin(&old.a, occurrences, features, bodies), origin(&old.b, occurrences, features, bodies)) {
+        match (internal_origin(&old.a), internal_origin(&old.b)) {
             (Some(aa), Some(bb)) => {
                 let mut item = old.clone();
                 item.id = next_id(&mut item_id)?;
@@ -357,12 +373,12 @@ pub(super) fn clone_assembly_with_joint_ids(
         // profile and its follower's tip.
         let faces = item.coupling.as_mut().is_none_or(|c| {
             let sizes = c.sizes_mut().into_iter().all(|size| match size {
-                Size::Circle(o) => origin(o, occurrences, features, bodies).map(|new| *o = new).is_some(),
+                Size::Circle(o) => internal_origin(o).map(|new| *o = new).is_some(),
                 _ => true,
             });
             let Coupling::Cam(cam) = c else { return sizes };
             let tip = match &mut cam.tip {
-                Some(t) => origin(t, occurrences, features, bodies).map(|new| *t = new).is_some(),
+                Some(t) => internal_origin(t).map(|new| *t = new).is_some(),
                 None => true,
             };
             let profile = match &mut cam.profile {

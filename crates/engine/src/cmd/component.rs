@@ -589,9 +589,6 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     let src = s.doc.components.iter().find(|c| c.id == comp).cloned().ok_or_else(|| bad(cmd, "component"))?;
     let occ = if p.get("occurrence").is_some() {
         let id = occurrence(s, p, cmd)?;
-        if p.get("path").is_some() {
-            occurrence_path(s, p, id, cmd)?;
-        }
         let occurrence = s.doc.occurrences.iter().find(|o| o.id == id).cloned().ok_or_else(|| bad(cmd, "no occurrence"))?;
         if occurrence.component != comp {
             return Err(bad(cmd, "occurrence belongs to another component"));
@@ -600,14 +597,31 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.doc.occurrence_of(comp).cloned()
     };
+    if let Some(o) = &occ
+        && p.get("path").is_some()
+    {
+        occurrence_path(s, p, o.id, cmd)?;
+    }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { occ.as_ref().map(|o| o.parent).unwrap_or(src.parent) };
     // A copy of a component holds what the component holds: not a place for it to go.
     if s.doc.inside_component(parent, comp) {
         return Err(bad(cmd, format!("can't paste a copy of {} inside itself", src.name)));
     }
-    let transform = match occ.as_ref().filter(|_| bool_(p, "in_place") == Some(true)) {
-        Some(o) => placing::in_place(s, &occurrence_path(s, p, o.id, cmd)?, parent, placing::parent_path(p, cmd)?.as_deref(), t, cmd)?,
+    let in_place = bool_(p, "in_place") == Some(true);
+    let requested_parent_path = placing::parent_path(p, cmd)?;
+    let parent_path = if requested_parent_path.is_none()
+        && !in_place
+        && let Some(o) = occ.as_ref().filter(|o| o.parent == parent)
+    {
+        let mut path = occurrence_path(s, p, o.id, cmd)?;
+        path.pop();
+        path
+    } else {
+        placing::placement_of(s, &s.doc, parent, requested_parent_path.as_deref(), "parent_path", cmd)?.0
+    };
+    let transform = match occ.as_ref().filter(|_| in_place) {
+        Some(o) => placing::in_place(s, &occurrence_path(s, p, o.id, cmd)?, parent, Some(&parent_path), t, cmd)?,
         None => {
             let base = occ.as_ref().map(|o| s.uncaptured_moves().get(&o.id).copied().unwrap_or(o.transform)).unwrap_or(solidcraft_doc::IDENTITY);
             solidcraft_doc::mat_mul(&translation(t), &base)
@@ -616,7 +630,7 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
-    super::component_clone::paste(s, comp, occ, transform, parent, p)
+    super::component_clone::paste(s, comp, occ, transform, parent, parent_path)
 }
 
 pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Result<Vec<u64>> {
