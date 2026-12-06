@@ -1797,6 +1797,33 @@ fn refine_rounds(mut v: Vec<LinkGeom>, exact: &[Vec2], size: f64) -> Vec<LinkGeo
     let fitted = v.clone();
     let arcs: Vec<_> = fitted.iter().enumerate().filter_map(|(i, g)| ends(g).map(|ends| (i, ends))).collect();
     let mut refits: Vec<_> = fitted.iter().map(|g| matches!(g, LinkGeom::Arc { .. }).then(|| refine_round(g.clone(), exact, loose))).collect();
+    // Resolve each line end's owner before moving any ends. If there is more than one
+    // matching arc end, keep all the matching arcs in their original fits.
+    let mut line_joints = Vec::new();
+    for (line, g) in fitted.iter().enumerate() {
+        let LinkGeom::Line(a, b) = *g else { continue };
+        for (line_end, p) in [a, b].into_iter().enumerate() {
+            let mut owner = None;
+            let mut ambiguous = false;
+            for &(arc, arc_ends) in &arcs {
+                for (arc_end, _) in arc_ends.into_iter().enumerate().filter(|(_, q)| p.dist(*q) <= meet) {
+                    if let Some((first, _)) = owner {
+                        for i in [first, arc] {
+                            if let Some(refit) = refits.get_mut(i) {
+                                *refit = None;
+                            }
+                        }
+                        ambiguous = true;
+                    } else {
+                        owner = Some((arc, arc_end));
+                    }
+                }
+            }
+            if !ambiguous && let Some((arc, arc_end)) = owner {
+                line_joints.push((line, line_end, arc, arc_end));
+            }
+        }
+    }
     // Where two arcs met as fitted: (arc, its end, other arc, its end).
     let mut joints = Vec::new();
     for (n, &(i, ei)) in arcs.iter().enumerate() {
@@ -1830,23 +1857,21 @@ fn refine_rounds(mut v: Vec<LinkGeom>, exact: &[Vec2], size: f64) -> Vec<LinkGeo
             break;
         }
     }
+    for (line, line_end, arc, arc_end) in line_joints {
+        let Some(p) = refits.get(arc).and_then(Option::as_ref).and_then(ends).and_then(|e| e.get(arc_end).copied()) else { continue };
+        if let Some(LinkGeom::Line(a, b)) = v.get_mut(line) {
+            if line_end == 0 {
+                *a = p;
+            } else {
+                *b = p;
+            }
+        }
+    }
     for (i, g) in fitted.iter().enumerate() {
         match g {
-            LinkGeom::Arc { a: a0, b: b0, .. } => {
-                let Some(refined @ LinkGeom::Arc { a: a1, b: b1, .. }) = refits.get(i).and_then(Option::as_ref) else { continue };
-                for h in v.iter_mut() {
-                    if let LinkGeom::Line(s, t) = h {
-                        for end in [s, t] {
-                            if end.dist(*a0) <= meet {
-                                *end = *a1;
-                            } else if end.dist(*b0) <= meet {
-                                *end = *b1;
-                            }
-                        }
-                    }
-                }
-                if let Some(slot) = v.get_mut(i) {
-                    *slot = refined.clone();
+            LinkGeom::Arc { .. } => {
+                if let (Some(slot), Some(refit)) = (v.get_mut(i), refits.get_mut(i).and_then(Option::take)) {
+                    *slot = refit;
                 }
             }
             LinkGeom::Circle(..) => {
