@@ -92,6 +92,9 @@ class CompileSampleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"invocation: .*build_script_build\.pdb"):
             sample.verify_stage_output("compile-native.log", f"     Running `{pdb}`\n".encode(),
                                        target, paths, selection)
+        sample.verify_stage_output("compile-native.log",
+                                   f"     Running `{exe.removesuffix('.exe')}`\n".encode(),
+                                   target, paths, selection)
 
     target = "x86_64-unknown-linux-gnu"
     context = {"controlSha": "a" * 40, "runId": 331, "runAttempt": 1}
