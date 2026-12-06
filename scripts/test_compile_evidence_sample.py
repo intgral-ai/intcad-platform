@@ -57,6 +57,7 @@ class SampleWorkflowRegistrationTests(unittest.TestCase):
                 '--output "$RUNNER_TEMP/platform-release-eligibility.json"',
             ],
         )
+        self.assertIn("    timeout-minutes: 240\n", qualification.read_text())
         self.assertEqual(
             re.findall(r"(?m)^ +(?:- )?uses:[ \t]*([^@\n]+)(?:@[^\n]+)?$", qualification.read_text()),
             ["actions/checkout", "actions/checkout", "actions/upload-artifact",
