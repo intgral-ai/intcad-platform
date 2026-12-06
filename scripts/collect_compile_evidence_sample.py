@@ -59,8 +59,10 @@ def verify_stage_output(name, raw, target, paths, selection):
     def native_spelling(path):
         return path.replace("\\", "/").casefold() if windows else path
 
-    build_scripts = {native_spelling(path) for outputs, item in selection.items()
-                     if item["event"]["target"]["kind"] == ["custom-build"] for path in outputs}
+    executable = "build-script-build.exe" if windows else "build-script-build"
+    build_scripts = {path for outputs, item in selection.items()
+                     if item["event"]["target"]["kind"] == ["custom-build"]
+                     for path in map(native_spelling, outputs) if path.rsplit("/", 1)[-1] == executable}
     for raw_line in raw.decode("utf-8").splitlines():
         line = raw_line.strip()
         structured = (line.startswith("{") and re.search(r'"type"\s*:\s*"(?:suite|test|bench)"', line)

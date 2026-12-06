@@ -77,6 +77,19 @@ synthetic_rim_regressions
 
 
 class CompileSampleTests(unittest.TestCase):
+    def test_msvc_build_script_debug_sidecar_is_not_an_allowed_process(self):
+        target = "x86_64-pc-windows-msvc"
+        folder = "D:/build/ci/build/proc-macro2-0123456789abcdef"
+        exe = f"{folder}/build-script-build.exe"
+        pdb = f"{folder}/build_script_build.pdb"
+        selection = {(exe, pdb): {"event": {"target": {"kind": ["custom-build"]}}}}
+        paths = {"rustc": "C:/tools/bin/rustc.exe", "rustdoc": "C:/tools/bin/rustdoc.exe"}
+        sample.verify_stage_output("compile-native.log", f"     Running `{exe}`\n".encode(),
+                                   target, paths, selection)
+        with self.assertRaisesRegex(ValueError, "unexpected Cargo process invocation"):
+            sample.verify_stage_output("compile-native.log", f"     Running `{pdb}`\n".encode(),
+                                       target, paths, selection)
+
     target = "x86_64-unknown-linux-gnu"
     context = {"controlSha": "a" * 40, "runId": 331, "runAttempt": 1}
     pin = "b" * 64
