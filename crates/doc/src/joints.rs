@@ -48,6 +48,9 @@ pub enum Snap {
     /// taken (the pick only tells the pieces of a split face apart).
     FaceCenter {
         pick: Vec3,
+        /// Full root-to-face occurrence path. The first occurrence is the rigid mate endpoint.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         face: Option<String>,
         /// What turns the frame about z (default: any direction square to z).
@@ -206,7 +209,8 @@ impl Snap {
         };
         match self {
             Snap::Frame { origin, z, x } => origin.is_finite() && z.is_finite() && x.is_none_or(|x| x.is_finite()),
-            Snap::FaceCenter { pick, x, .. } | Snap::CircleCenter { pick, x, .. } => pick.is_finite() && x_ok(x),
+            Snap::FaceCenter { pick, x, path, .. } => pick.is_finite() && x_ok(x) && path.len() <= crate::MAX_PLACEMENT_DEPTH,
+            Snap::CircleCenter { pick, x, .. } => pick.is_finite() && x_ok(x),
             Snap::Point { point, z, x } => point.is_finite() && z.is_none_or(|z| z.is_finite()) && x.is_none_or(|x| x.is_finite()),
             Snap::Edge { pick, axis, .. } => pick.is_finite() && axis.is_none_or(|a| a.dir().is_finite()),
         }
@@ -840,7 +844,30 @@ fn origin_frame(doc: &Document, st: &ModelState, o: &JointOrigin, legacy_face_fa
     match &o.snap {
         Snap::Frame { origin, z, x } => frame(*origin, *z, *x).ok_or_else(bad),
         Snap::Point { point, z, x } => frame(*point, z.unwrap_or(Vec3::Z), *x).ok_or_else(bad),
-        Snap::FaceCenter { pick, face, x } => {
+        Snap::FaceCenter { pick, path, face, x } => {
+            if !path.is_empty() {
+                let lost =
+                    || DocError::Invalid("joint origin: the selected occurrence path no longer resolves (edit the joint to pick again)".into());
+                let [anchor, tail @ ..] = path.as_slice() else { return Err(lost()) };
+                if *anchor != o.occurrence {
+                    return Err(lost());
+                }
+                let (component, placed, base) = if *anchor == 0 {
+                    let (component, placed) = doc.path_placement(tail).ok_or_else(lost)?;
+                    (component, placed, IDENTITY)
+                } else {
+                    let (component, placed) = doc.path_placement(path).ok_or_else(lost)?;
+                    let (_, base) = doc.path_placement(&[*anchor]).ok_or_else(lost)?;
+                    (component, placed, base)
+                };
+                let name = face.as_deref().ok_or_else(planar_pick_required)?;
+                let selected = face::named_face_on_component(doc, st, component, *pick, name)
+                    .ok_or_else(|| DocError::Invalid(format!("joint origin: face `{name}` is missing on the selected occurrence path")))?;
+                let (c, n) = selected.plane()?.ok_or_else(planar_pick_required)?;
+                let x = face::x_axis(doc, st, component, x.as_ref(), c, true)?;
+                let local = frame(c, n, x).ok_or_else(bad)?;
+                return Ok(mat_mul(&mat_mul(&mat_inverse(&base).ok_or_else(bad)?, &placed), &local));
+            }
             let comp = component_of(doc, o.occurrence)?;
             let named = match face.as_deref() {
                 Some(n) => Some(face::named_face(doc, st, comp, *pick, n)?),
@@ -849,20 +876,20 @@ fn origin_frame(doc: &Document, st: &ModelState, o: &JointOrigin, legacy_face_fa
             let (c, n) = match named.as_ref().map(face::NamedFace::plane).transpose()?.flatten() {
                 Some(cn) => cn,
                 None if legacy_face_fallback => nearest_plane(doc, st, o, named.as_ref().map_or(*pick, |f| f.point))?,
-                None => {
-                    return Err(DocError::Invalid(
-                        "joint origin: pick a planar face for `face`, a cylindrical face for `circle`, or specify a `point`".into(),
-                    ));
-                }
+                None => return Err(planar_pick_required()),
             };
-            frame(c, n, face::x_axis(doc, st, comp, x.as_ref(), c)?).ok_or_else(bad)
+            frame(c, n, face::x_axis(doc, st, comp, x.as_ref(), c, false)?).ok_or_else(bad)
         }
         Snap::Edge { .. } => edge::edge_frame(doc, st, component_of(doc, o.occurrence)?, &o.snap),
         Snap::CircleCenter { x, .. } => {
             let r = round_of(doc, st, o)?;
-            frame(r.centre, r.z, face::x_axis(doc, st, component_of(doc, o.occurrence)?, x.as_ref(), r.centre)?).ok_or_else(bad)
+            frame(r.centre, r.z, face::x_axis(doc, st, component_of(doc, o.occurrence)?, x.as_ref(), r.centre, false)?).ok_or_else(bad)
         }
     }
+}
+
+fn planar_pick_required() -> DocError {
+    DocError::Invalid("joint origin: pick a planar face for `face`, a cylindrical face for `circle`, or specify a `point`".into())
 }
 
 /// A circle-centre snap's cylinder and the end it takes (component coordinates): through its
@@ -2208,7 +2235,7 @@ mod reach;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{end_faces, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{end_faces, face_name_at, named_face_spot, named_face_spot_in, pin_end, round_end_at};
 #[path = "joints_relations.rs"]
 mod relations;
 pub use reach::{REACH_TOL, Reach, Reached, reach};

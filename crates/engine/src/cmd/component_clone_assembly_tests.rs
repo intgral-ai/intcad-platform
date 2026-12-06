@@ -40,6 +40,7 @@ fn documents() -> (Document, Document) {
                 occurrence: 1,
                 snap: Snap::FaceCenter {
                     pick: Vec3::new(1.0, 2.0, 3.0),
+                    path: vec![1, 2],
                     face: Some("F1:start@F10.2".into()),
                     x: Some(XRef::Face { face: "F10:side".into(), pick: None }),
                 },
@@ -89,8 +90,8 @@ fn internal_relationships_receive_independent_ids_and_remapped_typed_references(
     assert_eq!(a.joints[4].name, "Joint1 (2)");
     assert_eq!(a.origins.len(), 4);
     // Its x reference's face is the copy's too.
-    assert!(matches!(&a.origins[3].origin.snap, Snap::FaceCenter { face: Some(face), x: Some(XRef::Face { face: x, .. }), .. }
-        if face == "F11:start@F110.2" && x == "F110:side"));
+    assert!(matches!(&a.origins[3].origin.snap, Snap::FaceCenter { path, face: Some(face), x: Some(XRef::Face { face: x, .. }), .. }
+        if path == &[101, 102] && face == "F11:start@F110.2" && x == "F110:side"));
     assert_eq!((a.links[2].a, a.links[2].b, a.links[2].ratio), (1000, 1001, -2.0));
     assert_eq!(a.contact_sets[2].id, 1002);
     assert_eq!(a.contact_sets[2].occurrences, vec![101, 102]);

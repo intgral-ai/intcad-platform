@@ -26,11 +26,11 @@ mod inspect;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("joint.origin", "Joint Origin", joint_origin).at("SOLID", "CREATE").icon("joint_origin").params(
-        "name?, occurrence?: id|name (default: from the pick, or the named face's component), face: [x,y,z] | \"<name>\" (centre of a planar face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | point: [x,y,z], z?: [x,y,z]; a circle's z?: [x,y,z] (a round edge's centre with the way out of it: its end by name when that is the frame it shows, else a point there); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces are kept by name: the origin follows its face, and a circle its end, when the design changes",
+        "name?, occurrence?: id|name (default: from the pick, or the named face's component), face: [x,y,z] | \"<name>\" (centre of a planar face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | point: [x,y,z], z?: [x,y,z]; a circle's z?: [x,y,z] (a round edge's centre with the way out of it: its end by name when that is the frame it shows, else a point there); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). For a planar face, path?: root-to-face occurrence IDs (the first placement is the rigid mate endpoint). Faces are kept by name: the origin follows its face, and a circle its end, when the design changes",
     ),
     CommandSpec::new("joint.create", "Joint", joint).at("SOLID", "ASSEMBLE").icon("joint").key("J").params(
         "type: rigid|revolute|slider|cylindrical|pin_slot|planar|ball, or a relation: parallel|perpendicular|angle|point_on_plane|point_on_line|line_on_plane \
-         (ties only some directions or points, made where the parts are; several between two parts add up); a, b: joint origins ({occurrence, face|circle|edge|point: [x,y,z] in world, or face|circle: \"<face name>\"; z? for a point, end?, x? as joint.origin} | origin name); \
+         (ties only some directions or points, made where the parts are; several between two parts add up); a, b: joint origins ({occurrence, face|circle|edge|point: [x,y,z] in world, or face|circle: \"<face name>\"; z? for a point, end?, x?, path? as joint.origin} | origin name); \
          values?: [angles in deg or expressions, distances]; limits?: [[min, max] | null…]; flip?: bool (default false: the origins are mated, \
          b's z against a's as two faces meet; true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
@@ -370,6 +370,9 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
             .map(|o| o.origin.clone())
             .ok_or_else(|| bad(cmd, format!("no joint origin `{name}`")));
     }
+    if v.get("path").is_some() {
+        return origin_on_face_path(s, v, cmd);
+    }
     // A face given by its name, as `model.faces` lists it.
     if let Some((what, name)) = ["face", "circle"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(|n| (*k, n))) {
         return origin_by_name(s, v, what, name, cmd);
@@ -384,6 +387,9 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => occurrence_at(s, world).ok_or_else(|| bad(cmd, "no body there"))?,
     };
+    if what == "face" && occurrence != 0 {
+        super::component::occurrence_path(s, v, occurrence, cmd)?;
+    }
     // World → the component's own coordinates.
     let t = if occurrence == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, occurrence) };
     let inv = solidcraft_doc::mat_inverse(&t).ok_or_else(|| bad(cmd, "occurrence transform"))?;
@@ -397,7 +403,7 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
             // The face's name, which it is found by from then on (a circle's is its wall's).
             let face = joints::face_name_at(&s.doc, &st, component, pick, what == "circle");
             let x = x_param(s, v, component, &inv, cmd)?;
-            if what == "face" { Snap::FaceCenter { pick, face, x } } else { Snap::CircleCenter { pick, face, end: None, x } }
+            if what == "face" { Snap::FaceCenter { pick, path: Vec::new(), face, x } } else { Snap::CircleCenter { pick, face, end: None, x } }
         }
         "edge" => {
             let (on, corner) = (v.get("on").and_then(vec3).map(local), v.get("corner").and_then(vec3).map(local));
@@ -505,6 +511,47 @@ pub(crate) fn component_of(s: &Session, occurrence: u64) -> u64 {
 /// A joint origin on a face given by its name (`face: "<name>"`: its centre; `circle: "<name>"`:
 /// a round end of it), on `body?`, of `occurrence?` (default: the first occurrence of the
 /// face's component).
+fn origin_on_face_path(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
+    let leaf = v
+        .get("path")
+        .and_then(Value::as_array)
+        .and_then(|path| path.last())
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad(cmd, "`path` must list 1..64 occurrence ids"))?;
+    if let Some(occurrence) = v.get("occurrence")
+        && occurrence_id(s, Some(occurrence), cmd)? != leaf
+    {
+        return Err(bad(cmd, "path and occurrence disagree"));
+    }
+    let path = super::component::occurrence_path(s, v, leaf, cmd)?;
+    let (component, placed) = s.doc.path_placement(&path).ok_or_else(|| bad(cmd, "occurrence path no longer resolves"))?;
+    let inv = solidcraft_doc::mat_inverse(&placed).ok_or_else(|| bad(cmd, "occurrence transform"))?;
+    let st = s.model.state();
+    let (pick, face) = match v.get("face") {
+        Some(Value::String(name)) if !name.is_empty() && name.len() <= MAX_FACE_NAME => {
+            let (_, pick) = joints::named_face_spot_in(&s.doc, &st, str_(v, "body"), name, Some(component)).map_err(|why| bad(cmd, why))?;
+            (pick, Some(name.clone()))
+        }
+        Some(v) => {
+            let world =
+                vec3(v).filter(|p| p.is_finite()).ok_or_else(|| bad(cmd, "`path` requires a planar `face` name or a world point on the face"))?;
+            let pick = solidcraft_doc::apply_point(&inv, world);
+            (pick, joints::face_name_at(&s.doc, &st, component, pick, false))
+        }
+        None => return Err(bad(cmd, "`path` requires a planar `face` origin")),
+    };
+    let x = x_param_on_component(s, v, component, &inv, cmd, true)?;
+    // Set the persistent x in the face's own frame before changing the solver endpoint.
+    let mut origin = settle(s, JointOrigin { occurrence: leaf, snap: Snap::FaceCenter { pick, path: Vec::new(), face, x } }, v, cmd)?;
+    let anchor = *path.first().ok_or_else(|| bad(cmd, "empty occurrence path"))?;
+    if let Snap::FaceCenter { path: saved, .. } = &mut origin.snap {
+        *saved = path;
+    }
+    origin.occurrence = anchor;
+    joints::resolve_new_origin(&s.doc, &st, &origin).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(origin)
+}
+
 fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> Result<JointOrigin> {
     if name.is_empty() || name.len() > MAX_FACE_NAME {
         return Err(bad(cmd, format!("a face name is 1…{MAX_FACE_NAME} characters")));
@@ -527,11 +574,14 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     if component_of(s, occurrence) != component {
         return Err(bad(cmd, format!("face `{name}` is not on that occurrence's component")));
     }
+    if what == "face" && occurrence != 0 {
+        super::component::occurrence_path(s, v, occurrence, cmd)?;
+    }
     let t = if occurrence == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, occurrence) };
     let inv = solidcraft_doc::mat_inverse(&t).ok_or_else(|| bad(cmd, "occurrence transform"))?;
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
-    let snap = if what == "face" { Snap::FaceCenter { pick, face, x } } else { Snap::CircleCenter { pick, face, end: None, x } };
+    let snap = if what == "face" { Snap::FaceCenter { pick, path: Vec::new(), face, x } } else { Snap::CircleCenter { pick, face, end: None, x } };
     settle(s, JointOrigin { occurrence, snap }, v, cmd)
 }
 
@@ -563,9 +613,13 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
 /// A joint origin's x reference (its turn about z): `x: [x, y, z]` (a direction, world), `x:
 /// "<face name>"`, or `x: {face: [x, y, z]}` (the face of the origin's component there, world).
 fn x_param(s: &Session, v: &Value, component: u64, inv: &solidcraft_doc::Mat, cmd: &str) -> Result<Option<XRef>> {
+    x_param_on_component(s, v, component, inv, cmd, false)
+}
+
+fn x_param_on_component(s: &Session, v: &Value, component: u64, inv: &solidcraft_doc::Mat, cmd: &str, local_only: bool) -> Result<Option<XRef>> {
     let st = s.model.state();
     let named = |name: &str| -> Result<Option<XRef>> {
-        joints::named_face_spot(&s.doc, &st, None, name).map_err(|why| bad(cmd, format!("`x`: {why}")))?;
+        joints::named_face_spot_in(&s.doc, &st, None, name, local_only.then_some(component)).map_err(|why| bad(cmd, format!("`x`: {why}")))?;
         Ok(Some(XRef::Face { face: name.to_string(), pick: None }))
     };
     let wrong = || bad(cmd, "`x` is a direction [x, y, z], a face's name, or {face: [x, y, z]}");

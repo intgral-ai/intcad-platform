@@ -170,7 +170,7 @@ fn new_face_picks_refuse_a_cylindrical_wall_without_changing_the_design() {
 
     let saved = solidcraft_doc::joints::JointOrigin {
         occurrence: occ(&s, "Tray"),
-        snap: Snap::FaceCenter { pick: Vec3::new(283.0, 50.0, 0.5), face: Some(wall), x: None },
+        snap: Snap::FaceCenter { pick: Vec3::new(283.0, 50.0, 0.5), path: Vec::new(), face: Some(wall), x: None },
     };
     assert!(s.doc.origin_world(&s.model.state(), &saved).is_ok(), "an existing origin still resolves");
 }
@@ -205,6 +205,80 @@ fn planar_face_joint_on_the_second_placement_preserves_its_origin_on_reopen() {
     run(&mut s, "file.new", json!({}));
     run(&mut s, "doc.open", json!({"path": path}));
     verify(&mut s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nested_face_mate_keeps_the_selected_parent_and_full_path_after_reopen() {
+    let mut s = Session::default();
+    let parent = run(&mut s, "component.create", json!({"name": "Subassembly"}));
+    let first = parent["occurrence"].as_u64().unwrap();
+    let child = run(&mut s, "component.create", json!({"name": "Plate", "parent": parent["component"]}));
+    let leaf = child["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": leaf, "translate": [10, 0, 0]}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let first_path = [first, leaf];
+    let selected = [second, leaf];
+    let first_before = s.doc.path_placement(&first_path).unwrap().1;
+    let second_before = s.doc.path_placement(&selected).unwrap().1;
+    let world = [120.0, 5.0, 4.0];
+    let before = s.doc.clone();
+    let bad_picks = [
+        json!({"occurrence": leaf, "face": world}),
+        json!({"occurrence": second, "path": selected, "face": world}),
+        json!({"path": [second, first], "face": world}),
+        json!({"path": selected, "face": [20, 5, 4]}),
+    ];
+    for pick in bad_picks {
+        let error = s.execute("joint.origin", &pick).unwrap_err().to_string();
+        assert!(error.contains("path") || error.contains("planar face"), "{pick}: {error}");
+        assert_eq!(s.doc, before);
+    }
+    let face = face_name(&mut s, "Plate", Vec3::new(10.0, 5.0, 4.0));
+    assert!(!face.is_empty());
+    run(&mut s, "joint.origin", json!({"name": "Named face", "path": selected, "face": face}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "Nested mate", "type": "revolute", "flip": true,
+               "a": {"occurrence": 0, "point": world},
+               "b": {"occurrence": leaf, "path": selected, "face": world}}),
+    );
+    let verify = |s: &mut Session| {
+        let joint = &run(s, "joint.inspect", json!({"joint": "Nested mate"}))["joints"][0];
+        assert_eq!(joint["b"]["occurrence"], second);
+        assert_eq!(joint["b"]["occurrence_path"], json!(selected));
+        assert_eq!(joint["b"]["snap"]["path"], json!(selected));
+        assert_eq!(joint["b"]["resolves"], true);
+        let p = joint["b"]["frame"]["origin"].as_array().unwrap();
+        let at = Vec3::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap());
+        assert!(near(at, Vec3::new(world[0], world[1], world[2])), "{joint}");
+        let named = &s.doc.assembly.origins.iter().find(|o| o.name == "Named face").unwrap().origin;
+        let named = s.doc.origin_world(&s.model.state(), named).unwrap();
+        assert!(near(Vec3::new(named[3][0], named[3][1], named[3][2]), at));
+        assert_eq!(s.doc.path_placement(&first_path).unwrap().1, first_before);
+    };
+    verify(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "Nested mate", "value": 90}));
+    verify(&mut s);
+    let driven = s.doc.path_placement(&selected).unwrap().1;
+    assert_ne!(driven, second_before);
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-mate-nested-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nested.solidcraft");
+    run(&mut s, "file.save", json!({"path": path}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    verify(&mut s);
+    assert_eq!(s.doc.path_placement(&selected).unwrap().1, driven);
+    s.doc_mut().occurrences.retain(|p| p.id != leaf);
+    let lost = run(&mut s, "joint.inspect", json!({"joint": "Nested mate"}));
+    let side = &lost["joints"][0]["b"];
+    assert_eq!(side["occurrence_path"], json!(selected));
+    assert_eq!(side["resolves"], false);
+    assert!(side["error"].as_str().is_some_and(|s| s.contains("occurrence path")));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -315,7 +389,7 @@ fn an_origin_without_an_end_or_turn_opens_as_before() {
     assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, x: None });
     let back: Value = serde_json::to_value(&snap).unwrap_or_default();
     assert_eq!(back, json!({"type": "circle_center", "pick": [1.0, 2.0, 3.0], "face": "F1:side"}));
-    let turned = Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }) };
+    let turned = Snap::FaceCenter { pick: Vec3::ZERO, path: Vec::new(), face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }) };
     let v = serde_json::to_value(&turned).unwrap_or_default();
     assert_eq!(v["x"], json!({"face": "F2:+x"}));
     assert_eq!(serde_json::from_value::<Snap>(v).ok(), Some(turned));
@@ -386,8 +460,8 @@ fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
         (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]))
     };
     // The top face's centre: by its name, and by the point alone.
-    let named = resolve(Snap::FaceCenter { pick: top_pick, face: top, x: None });
-    let unnamed = resolve(Snap::FaceCenter { pick: top_pick, face: None, x: None });
+    let named = resolve(Snap::FaceCenter { pick: top_pick, path: Vec::new(), face: top, x: None });
+    let unnamed = resolve(Snap::FaceCenter { pick: top_pick, path: Vec::new(), face: None, x: None });
     assert!(near(named.0, unnamed.0) && near(named.1, unnamed.1), "{named:?} {unnamed:?}");
     assert!(near(named.1, up) && (named.0 - at(Vec3::new(0.0, 0.0, 5.0))).dot(up).abs() < 1e-6, "{named:?}");
     // The hole's top end (the pick nearer it): by the wall's name, and by the point alone.
@@ -439,7 +513,10 @@ fn a_face_centre_stays_put_when_a_hole_in_its_face_moves_or_goes() {
     let top = face_name(&mut s, "Plate", pick);
     run(&mut s, "joint.origin", json!({"name": "Top", "face": top}));
     let by_point = |s: &Session| {
-        let o = solidcraft_doc::joints::JointOrigin { occurrence: occ(s, "Plate"), snap: Snap::FaceCenter { pick, face: None, x: None } };
+        let o = solidcraft_doc::joints::JointOrigin {
+            occurrence: occ(s, "Plate"),
+            snap: Snap::FaceCenter { pick, path: Vec::new(), face: None, x: None },
+        };
         let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).ok()?;
         Some((Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2])))
     };

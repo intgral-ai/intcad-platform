@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::Document;
 use solidcraft_doc::joints::cam::CamProfile;
-use solidcraft_doc::joints::{Assembly, Coupling, JointOrigin, Size};
+use solidcraft_doc::joints::{Assembly, Coupling, JointOrigin, Size, Snap};
 use solidcraft_doc::persistent_name::{Base, FaceName, FeatureId, Place};
 
 use crate::{EngineError, Result};
@@ -247,6 +247,11 @@ fn origin(
 ) -> Option<JointOrigin> {
     let mut out = origin.clone();
     out.occurrence = *occurrences.get(&origin.occurrence)?;
+    if let Snap::FaceCenter { path, .. } = &mut out.snap {
+        for id in path {
+            *id = *occurrences.get(id)?;
+        }
+    }
     for face in out.snap.face_names_mut() {
         *face = face_name(face, features, bodies)?;
     }

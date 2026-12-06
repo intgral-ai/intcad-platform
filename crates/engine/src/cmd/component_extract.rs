@@ -151,7 +151,11 @@ fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTre
         }
     };
     let fix = |o: &mut JointOrigin| {
-        if own.contains(&o.occurrence) {
+        let occurrence = match &o.snap {
+            Snap::FaceCenter { path, .. } => path.last().copied().unwrap_or(o.occurrence),
+            _ => o.occurrence,
+        };
+        if own.contains(&occurrence) {
             let near = match &o.snap {
                 Snap::FaceCenter { pick, .. } | Snap::CircleCenter { pick, .. } | Snap::Edge { pick, .. } => *pick,
                 _ => Vec3::ZERO,
