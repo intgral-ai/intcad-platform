@@ -827,13 +827,20 @@ fn nearest_plane(doc: &Document, st: &ModelState, o: &JointOrigin, pick: Vec3) -
 
 /// Resolve a joint origin to a frame in its component's coordinates.
 pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
+    origin_frame(doc, st, o, true)
+}
+
+/// Validate a new pick without the planar fallback kept for saved origins.
+pub fn resolve_new_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
+    origin_frame(doc, st, o, false)
+}
+
+fn origin_frame(doc: &Document, st: &ModelState, o: &JointOrigin, legacy_face_fallback: bool) -> Result<Mat> {
     let bad = || DocError::Invalid("joint origin: degenerate frame".into());
     match &o.snap {
         Snap::Frame { origin, z, x } => frame(*origin, *z, *x).ok_or_else(bad),
         Snap::Point { point, z, x } => frame(*point, z.unwrap_or(Vec3::Z), *x).ok_or_else(bad),
         Snap::FaceCenter { pick, face, x } => {
-            // A named planar face gives its own centre and normal; another face (or none) the
-            // planar face nearest the point.
             let comp = component_of(doc, o.occurrence)?;
             let named = match face.as_deref() {
                 Some(n) => Some(face::named_face(doc, st, comp, *pick, n)?),
@@ -841,7 +848,12 @@ pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Resul
             };
             let (c, n) = match named.as_ref().map(face::NamedFace::plane).transpose()?.flatten() {
                 Some(cn) => cn,
-                None => nearest_plane(doc, st, o, named.as_ref().map_or(*pick, |f| f.point))?,
+                None if legacy_face_fallback => nearest_plane(doc, st, o, named.as_ref().map_or(*pick, |f| f.point))?,
+                None => {
+                    return Err(DocError::Invalid(
+                        "joint origin: pick a planar face for `face`, a cylindrical face for `circle`, or specify a `point`".into(),
+                    ));
+                }
             };
             frame(c, n, face::x_axis(doc, st, comp, x.as_ref(), c)?).ok_or_else(bad)
         }

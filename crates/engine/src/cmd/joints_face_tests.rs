@@ -151,6 +151,64 @@ fn face_name(s: &mut Session, component: &str, p: Vec3) -> String {
 }
 
 #[test]
+fn new_face_picks_refuse_a_cylindrical_wall_without_changing_the_design() {
+    let mut s = tray();
+    let wall = face_name(&mut s, "Tray", Vec3::new(283.0, 50.0, 0.5));
+    assert!(!wall.is_empty());
+    let before = s.doc.clone();
+    for pick in [json!([283, 50, 0.5]), json!(wall), json!([900, 50, 1])] {
+        let error = s
+            .execute(
+                "joint.create",
+                &json!({"type": "rigid", "a": {"occurrence": "Tray", "face": pick}, "b": {"occurrence": "Bracket", "point": [105, 205, 0]}}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pick a planar face"), "{pick}: {error}");
+        assert_eq!(s.doc, before);
+    }
+
+    let saved = solidcraft_doc::joints::JointOrigin {
+        occurrence: occ(&s, "Tray"),
+        snap: Snap::FaceCenter { pick: Vec3::new(283.0, 50.0, 0.5), face: Some(wall), x: None },
+    };
+    assert!(s.doc.origin_world(&s.model.state(), &saved).is_ok(), "an existing origin still resolves");
+}
+
+#[test]
+fn planar_face_joint_on_the_second_placement_preserves_its_origin_on_reopen() {
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "Plate"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 0, 0]}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let result = run(
+        &mut s,
+        "joint.create",
+        json!({"name": "Mate", "type": "revolute", "flip": true,
+               "a": {"occurrence": 0, "point": [50, 10, 5]},
+               "b": {"occurrence": second, "face": [50, 10, 5]}}),
+    );
+    assert_eq!(result["errors"].as_array().map(Vec::len), Some(0), "{result}");
+    let verify = |s: &mut Session| {
+        let joint = &run(s, "joint.inspect", json!({"joint": "Mate"}))["joints"][0];
+        assert_eq!(joint["b"]["occurrence"], second);
+        assert_eq!(joint["b"]["resolves"], true);
+        let origin = joint["b"]["frame"]["origin"].as_array().unwrap();
+        let at = Vec3::new(origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap(), origin[2].as_f64().unwrap());
+        assert!(near(at, Vec3::new(50.0, 10.0, 5.0)), "{joint}");
+    };
+    verify(&mut s);
+    let dir = std::env::temp_dir().join(format!("solidcraft-mate-second-placement-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mate.json");
+    run(&mut s, "file.save", json!({"path": path}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    verify(&mut s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn origins_take_faces_by_name_and_an_end_and_turn_by_name() {
     let mut s = tray();
     let wall = face_name(&mut s, "Tray", Vec3::new(283.0, 50.0, 0.5));
