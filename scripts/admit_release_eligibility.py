@@ -36,8 +36,12 @@ def artifact_transport(context, target, job, artifact, joblog, raw):
     expires = artifact["expires_at"]
     if expires.endswith("Z"):
         expires = expires[:-1] + "+00:00"
+    # The caller fetches jobs from the authenticated attempt-1 endpoint.
+    # Reject a conflicting per-job attempt when the API repeats it.
+    job_attempt = job.get("run_attempt", 1)
     require(job["name"] == f"{JOB_PREFIX}{target})" and job["labels"] == [expected_label]
-            and job["run_id"] == context["runId"] and job["run_attempt"] == context["runAttempt"] == 1
+            and job["run_id"] == context["runId"] and type(job_attempt) is int
+            and job_attempt == context["runAttempt"] == 1
             and job["status"] == "completed" and job["conclusion"] == "success",
             "provider native job does not match the successful first attempt")
     require(artifact["name"] == artifact_name(context, target)

@@ -44,6 +44,7 @@ class ArtifactTransportTests(unittest.TestCase):
             (self.job, self.metadata, self.log, b"different bytes"),
             (self.job, self.metadata, "Artifact ID is 8120", self.raw),
             (self.job | {"run_attempt": 2}, self.metadata, self.log, self.raw),
+            (self.job | {"run_attempt": True}, self.metadata, self.log, self.raw),
             (self.job | {"conclusion": "failure"}, self.metadata, self.log, self.raw),
             (self.job, self.metadata | {"expired": True}, self.log, self.raw),
         ):
@@ -70,8 +71,11 @@ class ArtifactTransportTests(unittest.TestCase):
         raw = blob.getvalue()
         metadata = self.metadata | {"digest": "sha256:" + sha256(raw).hexdigest(), "size_in_bytes": len(raw)}
         jobs, artifacts = [{"id": 76, "name": "Bind three native results"}], []
+        # Membership comes from the authenticated attempt-scoped endpoint.
+        job_without_attempt = {key: value for key, value in self.job.items() if key != "run_attempt"}
         for index, (target, (_, _, label, _)) in enumerate(TARGETS.items()):
-            jobs.append(self.job | {"id": 77 + index, "name": f"Native regression ({target})", "labels": [label]})
+            jobs.append(job_without_attempt |
+                        {"id": 77 + index, "name": f"Native regression ({target})", "labels": [label]})
             artifacts.append(metadata | {"id": 812 + index, "name": f"platform-regression-331-1-{target}"})
         responses = {
             "runs/331/attempts/1": {
