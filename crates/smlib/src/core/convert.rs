@@ -28,6 +28,9 @@ use solidcore::curve::curve::p1::ApproximateCurveOptions;
 use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
 use solidcore::curve::line::Line;
+use solidcore::error::{
+    SM_ERR, SM_ERR_DEGENERATE_SURFACE, SM_ERR_INVALID_INPUT, SM_ERR_NOT_CONVERGING, SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN,
+};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
@@ -979,12 +982,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
                 o.r(FACE_CONE_SEMI_ANGLE).push(deg2rad(can.semi_angle_deg));
             }
             SurfaceKind::Torus(t) => {
-                let pos = t.base().position();
-                o.r3(FACE_TORUS_ORIGIN, pos.origin());
-                o.r3(FACE_TORUS_AXIS, pos.z_axis());
-                o.r3(FACE_TORUS_REF_DIRECTION, pos.x_axis());
-                o.r(FACE_TORUS_MAJOR_RADIUS).push(t.major_radius());
-                o.r(FACE_TORUS_MINOR_RADIUS).push(t.minor_radius());
+                add_torus_descriptor(&mut o, t);
             }
             SurfaceKind::BallPatch(bp) => {
                 o.i(FACE_DEFINITION_REAL_COUNT).push(4);
@@ -1010,7 +1008,35 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
-            add_bspline_surface(&mut o, part.gw_nurb().ok_or_else(|| bad("a B-spline surface without its NURB"))?)?;
+            let net = part.gw_nurb().ok_or_else(|| bad("a B-spline surface without its NURB"))?;
+            // Only a native revolution may gain a label. Do not let the reader's
+            // unclamped-spline path rebuild the candidate's parameterisation.
+            let candidate = (matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_))
+                && part.is_rational()
+                && net.p() == 2
+                && net.q() == 2
+                && is_clamped(net.u_knots(), net.p())
+                && is_clamped(net.v_knots(), net.q()))
+            .then(|| Cursor {
+                nurbs: o.i(FACE_NURBS_U_ORDER).len(),
+                cv: o.r(FACE_NURBS_CVS).len() / 3,
+                knot: o.r(FACE_NURBS_U_KNOTS).len(),
+                vknot: o.r(FACE_NURBS_V_KNOTS).len(),
+                ..Cursor::default()
+            });
+            add_bspline_surface(&mut o, net)?;
+            if let Some(mut at) = candidate {
+                // Test the emitted block with the reader, not the live surface.
+                let emitted = bspline_surface_3d(&In(&o.0), &mut at)?;
+                if let Some(found) = analytic_of_nurbs(k, &emitted, SURFACE_TORUS_I, xsect, true)?
+                    && let SurfaceKind::Torus(t) = found.kind()
+                    && valid_torus_descriptor(t)
+                {
+                    *o.i(FACE_SURFACE_TYPE).last_mut().ok_or_else(|| bad("missing face type"))? = SURFACE_TORUS_I;
+                    *o.i(FACE_NURBS_FORM).last_mut().ok_or_else(|| bad("missing face NURBS form flag"))? = 1;
+                    add_torus_descriptor(&mut o, t);
+                }
+            }
         }
     }
 
@@ -1979,9 +2005,37 @@ pub(super) fn same_nurbs(a: &NurbSurface, b: &NurbSurface, tol: f64) -> bool {
         && close(fa.r(FACE_NURBS_CVS), fb.r(FACE_NURBS_CVS), tol)
 }
 
+/// The flat torus descriptor. A face with a NURBS form keeps the original net and its UV space.
+fn add_torus_descriptor(o: &mut Out, t: &Torus) {
+    let pos = t.base().position();
+    o.r3(FACE_TORUS_ORIGIN, pos.origin());
+    o.r3(FACE_TORUS_AXIS, pos.z_axis());
+    o.r3(FACE_TORUS_REF_DIRECTION, pos.x_axis());
+    o.r(FACE_TORUS_MAJOR_RADIUS).push(t.major_radius());
+    o.r(FACE_TORUS_MINOR_RADIUS).push(t.minor_radius());
+}
+
+/// A newly recognised ring torus must fit the record and the flat reader's real-value limit.
+fn valid_torus_descriptor(t: &Torus) -> bool {
+    let pos = t.base().position();
+    let xyz = |v: Vec3| [v.x, v.y, v.z];
+    let frame = solidcore_record::brep::Frame { origin: xyz(pos.origin()), x_axis: xyz(pos.x_axis()), y_axis: xyz(pos.z_axis().cross(pos.x_axis())) };
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    (1e-12..=MAX_VALUE).contains(&minor)
+        && (minor..=MAX_VALUE).contains(&major)
+        && major > minor
+        && frame.origin.iter().all(|v| v.abs() <= MAX_VALUE)
+        && solidcraft_geom::brep::check::frame(&frame).is_ok()
+}
+
+#[cfg(test)]
+pub(super) fn valid_torus_descriptor_for_test(t: &Torus) -> bool {
+    valid_torus_descriptor(t)
+}
+
 /// `AnalyticOfNurbs`: the analytic surface of kind `ty` SMLib's own test finds in `nurbs`, kept
 /// only when its NURBS is `nurbs` (the face's trims are in its parameters).
-fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> Result<Option<Surface>> {
+fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64, export_probe: bool) -> Result<Option<Surface>> {
     let found: Option<Surface> = if ty == SURFACE_CONE_I {
         answer(Cone::is_nurb_surface_cone(k, nurbs, 1.0)).map_err(sc("SmCone::IsNurbSurfaceCone"))?.flatten().map(Surface::from)
     } else if ty == SURFACE_SPHERE_I {
@@ -1989,7 +2043,22 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
     } else if ty == SURFACE_CYLINDER_I {
         answer(Cone::is_nurb_surface_cylinder(k, nurbs, 1.0)).map_err(sc("SmCylinder::IsNurbSurfaceCylinder"))?.flatten().map(Surface::from)
     } else if ty == SURFACE_TORUS_I {
-        answer(Torus::is_nurb_surface_torus(k, nurbs, 1.0)).map_err(sc("SmTorus::IsNurbSurfaceTorus"))?.flatten().map(Surface::from)
+        let detected = Torus::is_nurb_surface_torus(k, nurbs, 1.0);
+        if export_probe
+            && let Err(e) = &detected
+            // The optional label can fall back on geometric refusal, not on cancellation
+            // or internal faults. In particular NLib errors are not all ordinary SM_ERR.
+            && !matches!(
+                e,
+                SolidError::Upstream {
+                    code: SM_ERR | SM_ERR_INVALID_INPUT | SM_ERR_DEGENERATE_SURFACE | SM_ERR_OUTSIDE_OF_DOMAIN | SM_ERR_NOT_WITHIN_TOLERANCE | SM_ERR_NOT_CONVERGING,
+                    ..
+                }
+            )
+        {
+            return Err(sc("SmTorus::IsNurbSurfaceTorus")(e.clone()));
+        }
+        answer(detected).map_err(sc("SmTorus::IsNurbSurfaceTorus"))?.flatten().map(Surface::from)
     } else {
         None
     };
@@ -2274,7 +2343,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             i_cone += usize::from(ty == SURFACE_CONE_I);
             i_torus += usize::from(ty == SURFACE_TORUS_I);
             let nurbs = bspline_surface_3d(f, &mut nurbs_cursor)?;
-            analytic_of_nurbs(k, &nurbs, ty, xsect)?.ok_or_else(|| bad("a NURBS form that is not its analytic surface"))?
+            analytic_of_nurbs(k, &nurbs, ty, xsect, false)?.ok_or_else(|| bad("a NURBS form that is not its analytic surface"))?
         } else if ty == SURFACE_SPHERE_I {
             let j = i_sphere;
             i_sphere += 1;

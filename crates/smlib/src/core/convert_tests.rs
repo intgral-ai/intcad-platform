@@ -119,6 +119,92 @@ primitive!(frustum, "frustum");
 primitive!(torus, "torus");
 
 #[test]
+fn promoted_torus_descriptor_respects_flat_real_bounds() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::surface::torus::{Torus, TorusOptions};
+    use solidcore::{Kernel, Vec3};
+
+    // The reader's bound is inclusive. Build only a native descriptor (no whole B-rep
+    // or surface NURBS), so a failure measures promotion rather than large-body validity.
+    let limit = 1.0e9_f64;
+    let above = limit.next_up();
+    let torus = |x, major, minor| {
+        Torus::new(
+            &Kernel::default(),
+            Vec3::new(x, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            major,
+            minor,
+            TorusOptions::default(),
+        )
+        .unwrap()
+    };
+    let accepted = |x, r, tube| super::convert::valid_torus_descriptor_for_test(&torus(x, r, tube));
+    assert!(accepted(0.0, 8.0, 3.0), "ordinary ring torus");
+    assert!(accepted(0.0, limit, limit / 4.0), "major radius at flat reader limit");
+    assert!(accepted(-limit, 8.0, 3.0), "origin coordinate at flat reader limit");
+    assert!(!accepted(0.0, above, limit / 4.0), "major radius just above flat reader limit");
+    assert!(!accepted(-above, 8.0, 3.0), "origin coordinate just outside flat reader limit");
+    assert!(!accepted(0.0, above.next_up(), above), "both radii outside flat reader limit");
+}
+
+#[test]
+fn a_rounded_boss_keeps_its_torus_and_form_through_the_native_reader() {
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let cylinder = make_cylinder([20.0, 20.0, 10.0], 5.0, 12.0).unwrap();
+    let boss = boolean(&plate, &cylinder, BooleanOp::Union).unwrap().unwrap();
+    let (round, _) = super::blend::blend_dropping(&boss, crate::Blend::Round, crate::Turn::Mitre, &[[15.0, 20.0, 10.0]], &[3.0], 0.1).unwrap();
+
+    let flat = to_arrays(&round).unwrap();
+    let rec = record(&flat);
+    let toroidal = |rec: &b::Brep| {
+        rec.faces
+            .iter()
+            .position(|f| {
+                matches!(&f.surface, b::Surface::Torus { frame, major_radius, minor_radius, .. }
+                    if (major_radius - 8.0).abs() < 1e-8 && (minor_radius - 3.0).abs() < 1e-8
+                    && frame.origin.iter().zip([20.0, 20.0, 13.0]).all(|(a, b)| (a - b).abs() < 1e-8))
+            })
+            .expect("rounded boss torus")
+    };
+    let face = &rec.faces[toroidal(&rec)];
+    assert!(matches!(face.nurbs, Some(b::Surface::RationalSpline { .. })));
+    // Added material is the revolution of the square-minus-quarter-disk in the root corner.
+    let expected = 16000.0 + 300.0 * PI + 2.0 * PI * (135.0 / 2.0 - 18.0 * PI);
+    for decoded in [from_arrays(&flat).unwrap(), from_arrays(&import::arrays(&rec, true).unwrap()).unwrap()] {
+        let again = record(&to_arrays(&decoded).unwrap());
+        let next = &again.faces[toroidal(&again)];
+        assert_eq!(next.domain, face.domain);
+        close(&serde_json::to_value(&face.nurbs).unwrap(), &serde_json::to_value(&next.nurbs).unwrap(), 1e-12, "boss NURBS");
+        close(&serde_json::to_value(&face.surface).unwrap(), &serde_json::to_value(&next.surface).unwrap(), 1e-12, "boss torus frame and radii");
+        let [b::Loop::Edges { edges: before }] = face.loops.as_slice() else { panic!("expected one boss edge loop") };
+        let [b::Loop::Edges { edges: after }] = next.loops.as_slice() else { panic!("expected one decoded boss edge loop") };
+        assert_eq!(before.len(), after.len());
+        let ends = |r: &b::Brep, u: &b::OrientedEdge| r.edges[u.edge as usize].vertices.map(|v| r.vertices[v as usize].point);
+        let first = ends(&rec, &before[0]);
+        // Loop start and edge IDs are producer choices. Align by the directed edge's
+        // endpoints, then compare the oriented uses and their retained UV curves.
+        let start = after
+            .iter()
+            .position(|u| {
+                u.forward == before[0].forward
+                    && ends(&again, u).into_iter().flatten().zip(first.into_iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9)
+            })
+            .expect("first directed boundary edge survived the roundtrip");
+        for (a, b) in before.iter().zip(after.iter().cycle().skip(start)) {
+            assert_eq!(a.forward, b.forward);
+            close(&serde_json::to_value(ends(&rec, a)).unwrap(), &serde_json::to_value(ends(&again, b)).unwrap(), 1e-12, "boss edge endpoints");
+            close(&serde_json::to_value(&a.pcurve).unwrap(), &serde_json::to_value(&b.pcurve).unwrap(), 1e-12, "boss edge-use pcurve");
+        }
+        assert_eq!((again.faces.len(), again.edges.len(), again.vertices.len()), (rec.faces.len(), rec.edges.len(), rec.vertices.len()));
+        let measured = volume(&decoded, 1e-10).unwrap();
+        assert!(rel(measured, expected) < 1e-8, "{measured} vs {expected}");
+    }
+}
+
+#[test]
 fn hostile_arrays_are_refused() {
     let c = case("box");
     let good = to_arrays(&c.body).unwrap();
