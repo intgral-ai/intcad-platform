@@ -277,6 +277,20 @@ class CompileObservationTests(unittest.TestCase):
             with self.subTest(command=command, artifact=artifact), self.assertRaises(BuildEvidenceError):
                 self.observe(command, artifact)
 
+    def test_msvc_build_script_allows_only_its_executable_and_optional_pdb(self):
+        target = "x86_64-pc-windows-msvc"
+        directory = fr"D:\Build Space\ci\build\proc-macro2{SUFFIX}"
+        exe = fr"{directory}\build-script-build.exe"
+        pdb = fr"{directory}\build_script_build.pdb"
+        event = unit_event("build-script-build", source=r"C:\Candidate\geom\build.rs", kind="custom-build",
+                           outputs=[exe, pdb])
+        command = (r'C:\Program Files\Rust\bin\rustc.exe --crate-name build_script_build --edition=2024 '
+                   fr'geom\build.rs -C extra-filename={SUFFIX} --out-dir "{directory}"')
+        self.assertEqual(len(self.observe(command, event, target=target, workspace="C:/Candidate")), 1)
+        for files in ([pdb], [exe, fr"{directory}\unrelated.pdb"]):
+            with self.subTest(files=files), self.assertRaises(BuildEvidenceError):
+                self.observe(command, event | {"filenames": files}, target=target, workspace="C:/Candidate")
+
     def test_windows_runner_paths_keep_drives_and_require_the_same_output_directory(self):
         target = "x86_64-pc-windows-msvc"
         deps = fr"D:\Build Space\{target}\ci\deps"
