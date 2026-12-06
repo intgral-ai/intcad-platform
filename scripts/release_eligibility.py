@@ -300,20 +300,32 @@ def read_policy(control):
     return policy, sha256(raw).hexdigest()
 
 
+def _write_diagnostics(diagnostics, files):
+    if diagnostics is None:
+        return
+    for member, data in files.items():
+        with (diagnostics / member).open("xb") as stream:
+            stream.write(data)
+
+
 def capture(command, source, env, name, *, limit, diagnostics=None):
     # Keep admitted evidence in controller memory. In particular, do not
     # reopen paths after Cargo/build scripts/tests have run. The optional
     # diagnostics directory receives the same bounded bytes for failed runs.
     stdout = BytesIO()
     stderr = BytesIO() if name == "metadata.json" else stdout
-    code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
+    try:
+        code = run_bounded(command, stdout=stdout, stderr=stderr, limit=limit, cwd=source, env=env)
+    except Exception:
+        files = {name: stdout.getvalue()}
+        if stderr is not stdout:
+            files["metadata.stderr.log"] = stderr.getvalue()
+        _write_diagnostics(diagnostics, files)
+        raise
     files = {name: stdout.getvalue()}
     if stderr is not stdout:
         files["metadata.stderr.log"] = stderr.getvalue()
-    if diagnostics is not None:
-        for member, data in files.items():
-            with (diagnostics / member).open("xb") as stream:
-                stream.write(data)
+    _write_diagnostics(diagnostics, files)
     require(code == 0, f"{name} failed with exit {code}")
     return files
 
