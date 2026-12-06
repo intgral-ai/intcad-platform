@@ -282,6 +282,11 @@ class ArtifactTransportTests(unittest.TestCase):
                                "reason": "exact test", "disposition": "required-supplement"}
                               for suite, case, _ in SUPPLEMENTS.values()]}
         pin = "b" * 64
+        measured = reconcile(policy, self.target, raw.__getitem__, paths, tools)
+        self.assertEqual(measured["nativeScope"], {
+            "requiredCases": [{"suite": suite, "case": case} for suite, case in REQUIRED_CASES],
+            "fullWorkspaceSuite": "excluded",
+        })
         lane = {"schemaVersion": 1, "kind": "platform-native-regression", "repositoryId": REPO_ID,
                 "workflowRef": WORKFLOW_REF, **self.context, "target": self.target, "policySha256": pin,
                 "source": policy["source"], "profile": "ci", "conclusion": "success",
@@ -289,7 +294,7 @@ class ArtifactTransportTests(unittest.TestCase):
                            "INVENTORY_RUNNER_LABEL": "ubuntu-22.04", "ImageOS": "ubuntu22", "ImageVersion": "2026.1"},
                  "tools": tools,
                  "paths": paths,
-                 "commands": commands(self.target), "measured": reconcile(policy, self.target, raw.__getitem__, paths, tools),
+                 "commands": commands(self.target), "measured": measured,
                 "files": {name: sha256(contents).hexdigest() for name, contents in raw.items()}}
         log = ("Image: ubuntu-22.04\nVersion: 2026.1\n" + self.log
                + "\n2026-12-05T19:10:00Z Platform compile paths: "

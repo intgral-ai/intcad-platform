@@ -65,6 +65,16 @@ class RequiredCaseTests(unittest.TestCase):
         self.assertEqual(verify_required_cases({SUITE: ["foo::a", "foo::b"]}, raw, [(SUITE, "foo::a")]),
                          {SUITE: {"foo::a": "passed"}})
 
+    def test_required_cases_keep_their_own_suite(self):
+        engine = report(["test foo::a ... ok"], passed=1, ignored=0, filtered=16)
+        geom = engine.replace(b"engine-0123456789abcdef.exe", b"geom-0123456789abcdef.exe")
+        geom = geom.replace(b"foo::a", b"bar::c")
+        required = [(SUITE, "foo::a"), ("geom [src/lib.rs]", "bar::c")]
+        self.assertEqual(
+            verify_required_cases({SUITE: ["foo::a"], "geom [src/lib.rs]": ["bar::c"]},
+                                  engine + geom, required),
+            {SUITE: {"foo::a": "passed"}, "geom [src/lib.rs]": {"bar::c": "passed"}})
+
     def test_missing_extra_ignored_or_unknown_required_cases_fail(self):
         raw = report(["test foo::a ... ok"], passed=1, ignored=0, filtered=16)
         for listed, raw_case, required in (

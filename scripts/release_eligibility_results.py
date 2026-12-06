@@ -99,4 +99,7 @@ def verify_required_cases(listed, raw, required):
     require(set(rows) == set(required), "executed native cases differ from the reviewed selection")
     for suite, case in required:
         require(suite in listed and case in listed[suite], "selected native case is outside the pinned inventory")
-    return {suite: {case: "passed" for suite, case in required}}
+    proofs = {}
+    for suite, case in required:
+        proofs.setdefault(suite, {})[case] = "passed"
+    return proofs
