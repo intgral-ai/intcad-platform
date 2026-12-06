@@ -183,9 +183,13 @@ class EligibilityTests(unittest.TestCase):
                     with self.assertRaises((eligibility.EligibilityError, FileExistsError)):
                         eligibility.collect(source, output, target, env)
                     self.assertFalse((output / "lane.json").exists())
+                    diagnostics = output.with_name("platform-regression-diagnostics")
+                    self.assertTrue((diagnostics / "compile-native.log").is_file())
+                    self.assertFalse((diagnostics / "lane.json").exists())
                     printed.assert_not_called()
                     return
                 eligibility.collect(source, output, target, env)
+            self.assertFalse(output.with_name("platform-regression-diagnostics").exists())
             lane = json.loads((output / "lane.json").read_bytes())
             self.assertEqual(set(p.name for p in output.iterdir()), {
                 "fetch.log", "metadata.json", "metadata.stderr.log", "compile-native.log",

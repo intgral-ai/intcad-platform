@@ -93,7 +93,7 @@ jobs:
         with:
           name: platform-regression-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
           path: |
-            ${{ runner.temp }}/platform-regression/*.log
+            ${{ runner.temp }}/platform-regression-diagnostics/
           if-no-files-found: ignore
           retention-days: 7
 

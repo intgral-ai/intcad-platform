@@ -76,7 +76,7 @@ class SampleWorkflowRegistrationTests(unittest.TestCase):
                  for name in {*eligibility.commands(target), "metadata.stderr.log", "lane.json"}],
             )
         self.assertEqual(paths[1].splitlines(),
-                         ["            ${{ runner.temp }}/platform-regression/*.log"])
+                         ["            ${{ runner.temp }}/platform-regression-diagnostics/"])
 
         for workflow in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
             with self.subTest(workflow=workflow.name):
