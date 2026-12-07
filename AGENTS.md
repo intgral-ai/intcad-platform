@@ -22,10 +22,9 @@ release or a grant of rights to redistribute assets.
   checkout. Follow its relative links to the current topic. Read the
   [repository workflow](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/)
   at `docs/system/repository-workflow.md` in that checkout. Read any relevant
-  proposal or documentation PR. For documentation routing, use the
-  [Wiki design](https://intcad-doc-wiki-staging.up.railway.app/proposals/documentation-wiki-v1-design/)
-  at `docs/proposals/documentation-wiki-v1-design.md`, including its
-  supersession notice. A proposal is not implementation evidence.
+  proposal or documentation PR. For documentation routing, follow the
+  [documentation lifecycle and publication rules](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/#documentation-lifecycle-and-publication).
+  A proposal is not implementation evidence.
 - Before writing or reviewing maintained technical documentation, read the
   [documentation maintenance standard](https://github.com/intgral-ai/intcad-doc/blob/main/docs/system/repository-workflow.md#documentation-navigability-standard).
   In the handoff, name the sections reviewed and evidence checked, and report
