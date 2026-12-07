@@ -1145,6 +1145,37 @@ fn a_broken_loop_does_not_stop_another() {
     assert!(near(place(&s, "Rocker", q0), rocker_pin(0.0, 60.0, q0)), "{:?}", place(&s, "Rocker", q0));
 }
 
+#[test]
+fn an_impossible_closing_joint_reports_the_loop_and_keeps_all_part_poses() {
+    let (mut s, _, _) = four_bar();
+    run(&mut s, "joint.delete", json!({"joint": "Rocker"}));
+    let parts = ["Ground", "Crank", "Coupler", "Rocker"].map(|name| occ(&s, name));
+    let poses = |s: &Session| parts.map(|id| solidcraft_doc::joints::occurrence_world(&s.doc, id));
+    let before = poses(&s);
+
+    let created = run(
+        &mut s,
+        "joint.create",
+        json!({"type":"revolute", "name":"Rocker", "flip":true, "offset":3,
+            "a":{"occurrence":"Ground", "point":[45,0,0], "z":[0,0,1]},
+            "b":{"occurrence":"Rocker", "point":[45,0,0], "z":[0,0,1]}}),
+    );
+    let assert_poses = |s: &Session| {
+        let after = poses(s);
+        let worst = before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(worst < 1e-12, "an inconsistent joint changed a part transform by {worst}");
+    };
+    assert_poses(&s);
+    for result in [created, run(&mut s, "joint.solve", json!({})), run(&mut s, "joint.list", json!({}))] {
+        assert_eq!(result["conflicts"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(result["conflicts"][0]["name"], "Rocker", "{result}");
+        assert_eq!(result["conflicts"][0]["loop"], json!(["Crank", "Crank pin", "Rocker pin", "Rocker"]), "{result}");
+        assert_poses(&s);
+    }
+    run(&mut s, "joint.delete", json!({"joint": "Rocker"}));
+    assert_poses(&s);
+}
+
 /// A loop locked rigid can't move at all: driving its crank stops at once.
 #[test]
 fn a_locked_loop_does_not_move() {
