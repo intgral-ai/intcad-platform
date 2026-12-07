@@ -1672,6 +1672,50 @@ fn a_link_chain_stored_backwards_drives_a_loop() {
 /// neither, so driving the turret moves nothing. The drive, a motion study and joint.list say
 /// so, naming the pedestal, instead of answering as if it worked.
 #[test]
+fn a_floating_pair_moves_about_its_temporary_anchor_and_reports_free_ground_dof() {
+    let mut s = Session::default();
+    for (name, corner) in [("Base", [100.0, 0.0, 0.0]), ("P1", [0.0, 0.0, 0.0]), ("P2", [40.0, 0.0, 0.0])] {
+        part(&mut s, name, corner);
+    }
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let a = occ(&s, "P1");
+    let b = occ(&s, "P2");
+    let p = Vec3::new(41.0, 0.0, 0.0);
+    let before = place(&s, "P2", p);
+    let create = run(
+        &mut s,
+        "joint.create",
+        json!({"type":"revolute", "name":"Free", "flip":true,
+        "a":{"occurrence":a,"point":[0,0,0],"z":[0,0,1]}, "b":{"occurrence":b,"point":[40,0,0],"z":[0,0,1]}}),
+    );
+    assert_eq!(create["anchored"], "P1:1", "{create}");
+    assert!(near(place(&s, "P2", p), before - Vec3::new(40.0, 0.0, 0.0)));
+
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["anchored"], json!([{"occurrence": a, "joint": create["joint"]}]));
+    assert_eq!(list["floating"], json!([{"occurrences":["P1:1","P2:1"],"joints":["Free"]}]));
+    for occurrence in [a, b] {
+        assert!(!list["fixed"].as_array().unwrap().contains(&json!(occurrence)), "{list}");
+        assert!(list["dof"].as_array().unwrap().contains(&json!({"occurrence": occurrence, "dof": 6})), "{list}");
+    }
+    let drive = run(&mut s, "joint.drive", json!({"joint":"Free", "value":30}));
+    assert_eq!((&drive["moved"], &drive["anchored"]), (&json!(true), &json!("P1:1")), "{drive}");
+    let angle = 30.0_f64.to_radians();
+    assert!(place(&s, "P2", p).dist(Vec3::new(angle.cos(), angle.sin(), 0.0)) < 1e-9);
+
+    part(&mut s, "P3", [50.0, 0.0, 0.0]);
+    part(&mut s, "P4", [50.0, 0.0, 2.0]);
+    pin(&mut s, "revolute", "Other", "P3", "P4", Vec3::new(51.0, 1.0, 2.0), Vec3::Z);
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["anchored"], json!([{"occurrence": a, "joint": create["joint"]}]));
+    assert_eq!(list["floating"].as_array().unwrap().len(), 2, "{list}");
+    let drive = run(&mut s, "joint.drive", json!({"joint":"Other", "value":30}));
+    assert_eq!((&drive["moved"], &drive["unconnected"]), (&json!(false), &json!("P3:1")), "{drive}");
+    assert!(drive.get("anchored").is_none(), "{drive}");
+}
+
+#[test]
 fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     let mut s = Session::default();
     for (name, corner) in [("Chassis", [0.0, 0.0, 0.0]), ("Arm", [10.0, 0.0, 0.0]), ("Pedestal", [50.0, 0.0, 0.0]), ("Turret", [50.0, 0.0, 2.0])] {
@@ -1692,6 +1736,7 @@ fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     assert!(near(place(&s, "Turret", corner), start));
     let l = run(&mut s, "joint.list", json!({}));
     assert_eq!(l["floating"], json!([{"occurrences": ["Pedestal:1", "Turret:1"], "joints": ["Azimuth"]}]), "{l}");
+    assert_eq!(l["anchored"], json!([]));
     // A study keying both joints moves the arm and says the turret can't move.
     let keys = json!([{"joint": "Azimuth", "points": [[0, 0], [10, 90]]}, {"joint": "Shoulder", "points": [[0, 0], [10, 45]]}]);
     run(&mut s, "motion.study", json!({"name": "Scan", "steps": 10, "keys": keys}));

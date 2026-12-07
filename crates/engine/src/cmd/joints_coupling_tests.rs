@@ -383,12 +383,10 @@ fn a_motion_link_takes_its_driven_joints_freedom_on_a_grounded_base() {
     assert_eq!(dof_of(&mut s, "Nut"), 1);
 }
 
-/// With nothing grounded, the first joint's A side stays put. A gear there (its joint to the
-/// housing made from the gear) leaves the housing one turn about it, and the driven gear on the
-/// housing turns with that same value once the gears are coupled: one, not two. With the
-/// housing first, each gear has one.
+/// The floating chain reports freedom relative to ground. Grounding its temporary base then
+/// shows the constrained degrees of freedom, including the ones shared through a gear link.
 #[test]
-fn a_motion_link_takes_its_driven_joints_freedom_with_nothing_grounded() {
+fn a_motion_link_takes_its_driven_joints_freedom_once_the_anchor_is_grounded() {
     for gear_first in [true, false] {
         let mut s = Session::default();
         part(&mut s, "Housing", [-10.0, -10.0, -20.0]);
@@ -398,6 +396,13 @@ fn a_motion_link_takes_its_driven_joints_freedom_with_nothing_grounded() {
         pin(&mut s, "revolute", "JA", a, b, Vec3::ZERO, Vec3::Z);
         pin(&mut s, "revolute", "JB", "Housing", "GB", Vec3::new(30.0, 0.0, 0.0), Vec3::Z);
         let (fixed, free) = if gear_first { ("GA", "Housing") } else { ("Housing", "GA") };
+        let occurrence = occ(&s, fixed);
+        let list = run(&mut s, "joint.list", json!({}));
+        assert_eq!(list["anchored"], json!([{"occurrence": occurrence, "joint": list["joints"][0]["id"]}]));
+        for part in [fixed, free, "GB"] {
+            assert_eq!(dof_of(&mut s, part), 6, "{part}, gear first: {gear_first}");
+        }
+        run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": true}));
         assert_eq!(dof_of(&mut s, fixed), 0, "gear first: {gear_first}");
         assert_eq!(dof_of(&mut s, free), 1, "gear first: {gear_first}");
         // Before the link GB turns on JB, and with the housing about GA when GA stays put.

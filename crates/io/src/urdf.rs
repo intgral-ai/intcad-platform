@@ -580,8 +580,8 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
         tree.traverse(&mut queue, &usable, &mut taken);
         let done = |t: &Tree, occ: u64| t.placed.contains_key(&occ) || left_out.contains(&occ);
         let ready = |t: &Tree, occ: u64| t.occurrence(occ).is_some_and(|o| t.parent_link(o, false).is_some());
-        // A floating group: anchored at its first joint's A side, as the solver anchors one
-        // when nothing is grounded; then what no joint reaches, parents first.
+        // For export, anchor each floating group at the A side of its first joint.
+        // Then export parts that no joint reaches, parents first.
         let next = usable
             .iter()
             .find(|(j, _)| !done(&tree, j.a.occurrence) && !done(&tree, j.b.occurrence) && ready(&tree, j.a.occurrence))
