@@ -262,8 +262,25 @@ fn report(messages: &mut Vec<String>, kind: &str, name: &str) {
     messages.push(format!("Skipped {kind} `{name}`: references outside the copied component tree or geometry without a copied identity."));
 }
 
+/// A face picked through a sub-assembly: its path's first occurrence is the endpoint that moves.
+fn path_bound(origin: &JointOrigin) -> bool {
+    matches!(&origin.snap, Snap::FaceCenter { path, .. } if !path.is_empty())
+}
+
+/// Under a parent component a copied face path starts at the parent's placement, so a joint or
+/// motion link on it would move that placement, outside the copy.
+fn refuse_under_parent(kind: &str, name: &str) -> EngineError {
+    invalid(&format!(
+        "{kind} `{name}` uses a face picked through a sub-assembly of the copy, which under a parent component would move the parent's placement; paste at the top level, or re-pick or delete the {kind} first"
+    ))
+}
+
 /// Called with a scratch document after geometry cloning. Only wholly internal records
 /// are copied; cross-boundary relationships are reported and omitted without truncation.
+/// Under a parent component (`parent_path` not empty) a copied face path is rebuilt from the
+/// parent's placement, so that `occurrence == path[0]` still holds: a named origin on such a
+/// face is rebased, but an internal joint, gear size or cam tip on one would drive the parent's
+/// placement, so the copy is refused with an error naming the record.
 /// The assembly is swapped in only after every map, allocation and aggregate check passes.
 pub(super) fn clone_assembly(
     doc: &mut Document,
@@ -336,13 +353,6 @@ pub(super) fn clone_assembly_with_joint_ids(
             report(&mut messages, "joint origin", &old.name);
         }
     }
-    // Rebasing a path-bound joint endpoint would attach the containing placement, outside the copy.
-    let internal_origin = |o: &JointOrigin| {
-        if !parent_path.is_empty() && matches!(&o.snap, Snap::FaceCenter { path, .. } if !path.is_empty()) {
-            return None;
-        }
-        origin(o, occurrences, features, bodies)
-    };
     let mut joint_names = a.joints.iter().map(|j| j.name.clone()).collect();
     let mut joints = BTreeMap::new();
     let mut touched_joints = BTreeSet::new();
@@ -351,7 +361,10 @@ pub(super) fn clone_assembly_with_joint_ids(
             continue;
         }
         touched_joints.insert(old.id);
-        match (internal_origin(&old.a), internal_origin(&old.b)) {
+        match (origin(&old.a, occurrences, features, bodies), origin(&old.b, occurrences, features, bodies)) {
+            (Some(aa), Some(bb)) if !parent_path.is_empty() && (path_bound(&aa) || path_bound(&bb)) => {
+                return Err(refuse_under_parent("joint", &old.name));
+            }
             (Some(aa), Some(bb)) => {
                 let mut item = old.clone();
                 item.id = next_id(&mut item_id)?;
@@ -371,14 +384,23 @@ pub(super) fn clone_assembly_with_joint_ids(
         let mut item = old.clone();
         // A gear's picked round faces are on occurrences of the copy too, and so are a cam's
         // profile and its follower's tip.
+        let mut on_path = false;
+        let mut remap = |o: &mut JointOrigin| match origin(o, occurrences, features, bodies) {
+            Some(new) => {
+                on_path |= path_bound(&new);
+                *o = new;
+                true
+            }
+            None => false,
+        };
         let faces = item.coupling.as_mut().is_none_or(|c| {
             let sizes = c.sizes_mut().into_iter().all(|size| match size {
-                Size::Circle(o) => internal_origin(o).map(|new| *o = new).is_some(),
+                Size::Circle(o) => remap(o),
                 _ => true,
             });
             let Coupling::Cam(cam) = c else { return sizes };
             let tip = match &mut cam.tip {
-                Some(t) => internal_origin(t).map(|new| *t = new).is_some(),
+                Some(t) => remap(t),
                 None => true,
             };
             let profile = match &mut cam.profile {
@@ -391,6 +413,9 @@ pub(super) fn clone_assembly_with_joint_ids(
             sizes && tip && profile
         });
         match (joints.get(&old.a), joints.get(&old.b)) {
+            (Some(_), Some(_)) if faces && on_path && !parent_path.is_empty() => {
+                return Err(refuse_under_parent("motion link", &format!("{} → {}", old.a, old.b)));
+            }
             (Some(aa), Some(bb)) if faces => {
                 item.a = *aa;
                 item.b = *bb;

@@ -156,6 +156,36 @@ fn copied_gears_take_their_picked_faces_along() {
     assert!(report.iter().any(|m| m.contains("motion link")), "{report:?}");
 }
 
+/// Under a parent component a face picked through a sub-assembly would start its path at the
+/// parent's top-level placement, which a copied joint or gear would then drive: the copy is
+/// refused and the destination is unchanged. At the top level both are copied with their paths.
+#[test]
+fn path_bound_joint_and_gear_faces_are_refused_under_a_parent_and_copied_at_the_top_level() {
+    let face = || JointOrigin { occurrence: 1, snap: Snap::FaceCenter { pick: Vec3::Z, path: vec![1, 2], face: None, x: None } };
+    let (mut joint_source, _) = documents();
+    joint_source.assembly.joints[0].b = face();
+    let (mut gear_source, _) = documents();
+    gear_source.assembly.links[0].coupling =
+        Some(Coupling::Gear { ra: Size::Circle(face()), rb: Size::Length(5.0), internal: false, reverse: false });
+    let copied_path = |o: &JointOrigin| o.occurrence == 101 && matches!(&o.snap, Snap::FaceCenter { path, .. } if path == &[101, 102]);
+    let joint_copied = |d: &Document| d.assembly.joints.iter().any(|j| j.name == "Joint1 (2)" && copied_path(&j.b));
+    let gear_copied = |d: &Document| matches!(d.assembly.links.get(2).and_then(|l| l.coupling.as_ref()), Some(Coupling::Gear { ra: Size::Circle(o), .. }) if copied_path(o));
+    let cases: [(Document, &str, &dyn Fn(&Document) -> bool); 2] =
+        [(joint_source, "joint `Joint1`", &joint_copied), (gear_source, "motion link `1 → 2`", &gear_copied)];
+    let occurrences = BTreeMap::from([(1, 101), (2, 102)]);
+    let features = BTreeMap::from([(1, 11), (10, 110)]);
+    for (source, kind, copied) in cases {
+        let mut destination = source.clone();
+        destination.occurrences.extend([7, 101, 102].map(occurrence));
+        let before = destination.clone();
+        let error = clone_assembly(&mut destination, &source, &occurrences, &features, &BTreeMap::new(), &[7]).unwrap_err().to_string();
+        assert!(error.contains(kind) && error.contains("top level"), "{error}");
+        assert_eq!(destination, before);
+        clone_assembly(&mut destination, &source, &occurrences, &features, &BTreeMap::new(), &[]).unwrap();
+        assert!(copied(&destination), "{kind}: {:?}", destination.assembly);
+    }
+}
+
 #[test]
 fn naming_remaps_exact_tokens_unicode_and_legacy_body_identity() {
     let features = BTreeMap::from([(1, 21), (10, 30)]);
@@ -256,6 +286,34 @@ fn paste_new_named_face_origin_resolves_in_nested_parent_after_reopen() {
     run(&mut reopened, "doc.open", json!({"path": path}));
     verify(&reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A joint inside the copy that ends on a face picked through the sub-assembly cannot keep its
+/// meaning under a parent component, so Paste New there refuses and the design is unchanged.
+#[test]
+fn paste_new_refuses_a_path_bound_joint_under_a_parent_component_and_changes_nothing() {
+    let mut s = crate::Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Subassembly"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate["occurrence"], "translate": [10, 0, 0]}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": sub["component"]}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [19, 4, 4]}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "Pin on plate", "type": "revolute",
+               "a": {"occurrence": pin["occurrence"], "point": [20, 5, 4]},
+               "b": {"occurrence": plate["occurrence"], "path": [sub["occurrence"], plate["occurrence"]], "face": [20, 5, 4]}}),
+    );
+    let cabinet = run(&mut s, "component.create", json!({"name": "Cabinet", "parent": "root"}));
+    let before = s.doc.clone();
+    let error = s.execute("component.paste_new", &json!({"component": sub["component"], "parent": cabinet["component"]})).unwrap_err().to_string();
+    assert!(error.contains("Pin on plate") && error.contains("top level"), "{error}");
+    assert_eq!(s.doc, before);
+    let copy = run(&mut s, "component.paste_new", json!({"component": sub["component"], "parent": "root", "translate": [0, 50, 0]}));
+    assert_eq!(copy["notices"], json!([]));
+    assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Pin on plate (2)"));
 }
 
 #[test]
