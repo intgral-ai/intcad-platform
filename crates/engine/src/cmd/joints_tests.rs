@@ -1221,6 +1221,12 @@ fn loops_sharing_only_a_rigid_joint_are_solved_apart() {
     assert!(near(place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)), Vec3::new(0.0, 10.0, 0.0)), "{:?}", place(&s, "Arm", Vec3::new(10.0, 0.0, 0.0)));
 }
 
+fn legacy_motion_link(s: &mut Session, a: &str, b: &str, ratio: f64) {
+    let id = |name| s.doc.assembly.joints.iter().find(|j| j.name == name).unwrap().id;
+    let (a, b) = (id(a), id(b));
+    s.doc_mut().assembly.links.push(solidcraft_doc::joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset: 0.0, coupling: None, lift: Vec::new() });
+}
+
 /// Two links writing one value: whichever carries a driven dial's turn into the loop, the turn
 /// is followed (here dial A turns gear B, which turns the rocker, before dial D rewrites B).
 #[test]
@@ -1232,7 +1238,7 @@ fn a_turn_carried_in_by_any_link_is_followed() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "B", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "B", "b": "Rocker", "ratio": 0.5}));
-    run(&mut s, "joint.motion_link", json!({"a": "D", "b": "B", "ratio": 1}));
+    legacy_motion_link(&mut s, "D", "B", 1.0);
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
 }
@@ -1249,7 +1255,7 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
     }
     run(&mut s, "joint.motion_link", json!({"a": "A", "b": "G", "ratio": 1}));
     run(&mut s, "joint.motion_link", json!({"a": "G", "b": "Rocker", "ratio": 1}));
-    run(&mut s, "joint.motion_link", json!({"a": "B", "b": "G", "ratio": 1}));
+    legacy_motion_link(&mut s, "B", "G", 1.0);
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
     assert!(near(place(&s, "Rocker", q0), rocker_pin(0.0, 60.0, q0)), "{:?}", place(&s, "Rocker", q0));
