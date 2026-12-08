@@ -391,6 +391,7 @@ pub(crate) fn fixes() -> UpstreamFixes {
     f.plane_first_torus_section_exact = true;
     f.keep_exact_pcurves = true;
     f.shell_one_construction = true;
+    f.topological_vertex_has_only_edge_uses = true;
     f
 }
 
