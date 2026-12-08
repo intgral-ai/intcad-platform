@@ -17,6 +17,7 @@ pub(in crate::splitface) enum TubeOrientationError {
 /// world-Z cylinder bands linked by two planar annuli are supported. This is not
 /// a cut operation or an orientation proof for arbitrary native solids. Requires
 /// independent boundary admissibility; use `tube_admissible` when proving that too.
+#[cfg(test)]
 pub(in crate::splitface) fn tube_outward(record: &Brep) -> Result<(), TubeOrientationError> {
     use TubeOrientationError::Unsupported;
     let (_, faces) = tube_structure(record)?;
@@ -28,6 +29,7 @@ pub(in crate::splitface) fn tube_outward(record: &Brep) -> Result<(), TubeOrient
 /// The scoped native-tolerant Tube contract: linked and isolated cap/rim
 /// collars, independently witnessed outward use, and native validity as an
 /// additional check. Does not claim exact embedding or select a split part.
+#[cfg(test)]
 pub(in crate::splitface) fn tube_admissible(record: &Brep) -> Result<(), TubeOrientationError> {
     proved_tube(record).map(|_| ())
 }

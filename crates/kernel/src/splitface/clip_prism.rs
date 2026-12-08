@@ -4,7 +4,7 @@ use solidcore_record::brep::{Brep, Curve, Face, Loop, Surface};
 
 use super::{
     SplitTool, failed,
-    source_band::{orientation, prism_orientation, section},
+    source_band::{joins, orientation, prism_orientation, section},
     split_body,
 };
 use crate::{
@@ -26,6 +26,10 @@ pub fn trim_prism_to_cylindrical_face(prism: &Body, start: usize, far: usize, tu
     let [Ok(a), Ok(b)] = [u32::try_from(start), u32::try_from(far)] else {
         return Err(failed(OP, "invalid original cap IDs"));
     };
+    // Independent local join certificate for the original prism, the
+    // boundary-validity precondition of the sign helper. Native `All` remains
+    // an additional check, not its premise.
+    joins::prism_boundary(prism.record()).map_err(|e| failed(OP, format!("original prism boundary: {e:?}")))?;
     prism_orientation::prism_start_outward(prism.record(), a, b).map_err(|e| failed(OP, format!("original prism: {e:?}")))?;
     let positive = lateral_travel(prism.record(), start, far).ok_or_else(|| failed(OP, "unproved signed lateral travel"))?;
     native_valid(prism, "original prism")?;
@@ -33,6 +37,8 @@ pub fn trim_prism_to_cylindrical_face(prism: &Body, start: usize, far: usize, tu
     // `split_body` operates on this exact face of this body, not a carrier
     // copied into a helper body or a different wall picked from the split.
     let parts = split_body(prism, &SplitTool::Face { body: tube, face: source_face })?;
+    #[cfg(test)]
+    let parts = super::source_band::selector_tests::inject_planar_mate(prism, start, far, parts);
     let (index, cap, section) = select_retained(prism, start, far, &parts).map_err(|e| failed(OP, format!("native split selection: {e:?}")))?;
     let part = parts.get(index).ok_or_else(|| failed(OP, "selected part is missing"))?;
     if !inherited_boundary(prism, start, far, part, cap, section) {
@@ -48,6 +54,7 @@ pub fn trim_prism_to_cylindrical_face(prism: &Body, start: usize, far: usize, tu
         .map_err(|e| failed(OP, format!("section versus Tube collars: {e:?}")))?;
     // Retained input is limited to the checked native split of the witnessed
     // prism, with the exact inherited supports and actual generated trim.
+    joins::retained_boundary(part.record(), cap, section_id, positive).map_err(|e| failed(OP, format!("retained boundary: {e:?}")))?;
     prism_orientation::retained_start_outward(part.record(), cap, section_id, positive).map_err(|e| failed(OP, format!("retained shell: {e:?}")))?;
     native_valid(part, "retained solid")?;
     let clearance = section::clearance(tube.record(), source_id, part.record(), section_id)

@@ -4,15 +4,17 @@ use solidcore_record::brep::{Face, Surface};
 
 pub(super) mod atlas;
 pub(super) mod generated;
+pub(super) mod joins;
 pub(super) mod orientation;
 pub(super) mod prism_orientation;
 mod rim;
 pub(super) mod section;
 mod trim;
+#[cfg(test)]
 pub(super) use trim::seamed_loop;
 
 #[cfg(test)]
-mod selector_tests;
+pub(super) mod selector_tests;
 
 /// Bounds for the two physical rims in axial parameter order, separate from the seam join bound.
 ///

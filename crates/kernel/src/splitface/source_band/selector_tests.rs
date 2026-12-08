@@ -16,6 +16,152 @@ use crate::{
     trim_prism_to_cylindrical_face,
 };
 
+/// Test-only mutation of the actual retained solid's planar mate. It replaces
+/// no production predicate and is applied only to the split result produced by
+/// the real native `split_body` inside the public entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PlanarMateEdit {
+    OverBudget,
+    OneUp,
+    OneDown,
+    WrongDirection,
+}
+
+std::thread_local! {
+    static EDIT_PLANAR_MATE: std::cell::Cell<Option<PlanarMateEdit>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::splitface) fn inject_planar_mate(prism: &Body, start: usize, far: usize, mut parts: Vec<Body>) -> Vec<Body> {
+    use solidcore_record::brep::{Curve, Curve2, Loop};
+
+    let Some(edit) = EDIT_PLANAR_MATE.with(|slot| slot.replace(None)) else { return parts };
+    let (part_index, cap, section_id) = select_retained(prism, start, far, &parts).unwrap();
+    let original = &parts[part_index];
+    let record = original.record();
+    let history = original.history().unwrap();
+    history.check(original, &[prism]).unwrap();
+    assert!(matches!(record.faces[section_id].surface, Surface::Cylinder { .. }));
+    let (edge_id, mate, start_xyz, end_xyz) = record
+        .edges
+        .iter()
+        .enumerate()
+        .find_map(|(id, edge)| {
+            let [a, b] = edge.uses.as_slice() else { return None };
+            let mate = if a.face as usize == section_id {
+                b
+            } else if b.face as usize == section_id {
+                a
+            } else {
+                return None;
+            };
+            let face = &record.faces[mate.face as usize];
+            let Curve::Line { start, end } = *edge.parameters() else { return None };
+            let [lo, hi] = edge.interval;
+            let Loop::Edges { edges } = &face.loops[mate.r#loop as usize] else { return None };
+            let Curve2::Spline { knots, points } = &edges[mate.position as usize].pcurve else { return None };
+            ((mate.face as usize != cap)
+                && matches!(face.parameters(), Surface::Plane { .. })
+                && start[0..2] == end[0..2]
+                && start[2] != end[2]
+                && [lo, hi] == [0.0, 1.0]
+                && knots == &[lo, lo, hi, hi]
+                && points.len() == 2)
+                .then_some((id, *mate, start, end))
+        })
+        .expect("actual planar mate of a vertical generated line, with affine UV trim");
+    let edge = &record.edges[edge_id];
+    let budget = record.tolerance.min(edge.tolerance);
+    let face_id = mate.face as usize;
+    let domain = record.faces[face_id].domain;
+    let Surface::Plane { origin, u_axis, v_axis } = *record.faces[face_id].parameters() else { unreachable!() };
+    let mut edited = record.clone();
+    let Loop::Edges { edges } = &mut edited.faces[face_id].loops[mate.r#loop as usize] else { unreachable!() };
+    let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
+    let original_points = points.clone();
+    // Both curves are affine and clamped on [0, 1]. Direct interval arithmetic
+    // at t=1/2 is a test-only witness, not a selector predicate.
+    let residual = |p: [f64; 2], q: [f64; 2]| {
+        let mid = |a, b| I::point(a).add(I::point(b)).unwrap().mul(I::point(0.5)).unwrap();
+        let [u, v] = [mid(p[0], q[0]), mid(p[1], q[1])];
+        std::array::from_fn::<_, 3, _>(|i| {
+            I::point(origin[i])
+                .add(u.mul(I::point(u_axis[i])).unwrap())
+                .unwrap()
+                .add(v.mul(I::point(v_axis[i])).unwrap())
+                .unwrap()
+                .sub(mid(start_xyz[i], end_xyz[i]))
+                .unwrap()
+        })
+    };
+    let clean_upper: f64 = residual(original_points[0], original_points[1]).iter().map(|r| r.abs_upper()).sum();
+    assert!(clean_upper < budget, "original midpoint residual {clean_upper:e} vs {budget:e}");
+    match edit {
+        PlanarMateEdit::OverBudget => {
+            let [lo, hi] = domain[0];
+            let old_u = original_points[0][0];
+            points[0][0] = if old_u <= lo.midpoint(hi) { old_u.midpoint(hi) } else { old_u.midpoint(lo) };
+        }
+        PlanarMateEdit::OneUp => points[0][0] = points[0][0].next_up(),
+        PlanarMateEdit::OneDown => points[0][0] = points[0][0].next_down(),
+        PlanarMateEdit::WrongDirection => points.swap(0, 1),
+    }
+    let bad_lower = residual(points[0], points[1]).iter().map(|r| r.lo.max(-r.hi)).fold(0.0, f64::max);
+    let mut restored = edited.clone();
+    let Loop::Edges { edges } = &mut restored.faces[face_id].loops[mate.r#loop as usize] else { unreachable!() };
+    let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
+    *points = original_points.clone();
+    assert_eq!(&restored, record, "only the planar UV trim may differ");
+    let bad = Body::from_record(edited.clone()).expect("edited record remains structurally valid in original order");
+    assert_eq!(bad.record(), &edited);
+    let bad = bad.with_checked_history(Some(history.clone()), &crate::record::counts(&[prism]));
+    assert_eq!(bad.history(), Some(history));
+    bad.history().unwrap().check(&bad, &[prism]).unwrap();
+    use solidcraft_smlib::CheckLevel::All;
+    let clean_check = original.smlib().unwrap().check(All).unwrap();
+    let bad_check = bad.smlib().unwrap().check(All).unwrap();
+    assert!(clean_check.is_valid());
+    assert_eq!(bad_check, clean_check, "the edit must not change native All");
+    eprintln!(
+        "verified {edit:?}: part={part_index} start={start} far={far} retained_cap={cap} section={section_id} edge={edge_id} mate={mate:?}; \
+         active={:?} endpoints={start_xyz:?}..{end_xyz:?}; t=0.5 clean <= {clean_upper:e} mm, edited >= {bad_lower:e} mm, budget {budget:e} mm \
+         (record={:e} edge={:e}); structure and history unchanged, native All unchanged: {} failures",
+        edge.interval, record.tolerance, edge.tolerance, bad_check.failures,
+    );
+    parts[part_index] = bad;
+    parts
+}
+
+fn inject(edit: PlanarMateEdit) {
+    EDIT_PLANAR_MATE.with(|slot| slot.set(Some(edit)));
+}
+
+#[test]
+fn native_selector_refuses_over_budget_planar_mate_trim() {
+    let c = case();
+    let [start, far] = c.caps;
+    trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source).expect("unchanged public selector control");
+    eprintln!("public clean control accepted; selected Tube face={}", c.source);
+    inject(PlanarMateEdit::OverBudget);
+    let result = trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source);
+    assert!(EDIT_PLANAR_MATE.with(|slot| slot.get()).is_none(), "must reach injection after the actual native split");
+    assert!(result.is_err(), "the selector accepted an over-budget planar mate trim");
+}
+
+#[test]
+fn native_selector_accepts_one_ulp_and_refuses_a_wrong_directed_planar_mate() {
+    let c = case();
+    let [start, far] = c.caps;
+    for edit in [PlanarMateEdit::OneUp, PlanarMateEdit::OneDown] {
+        inject(edit);
+        trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source)
+            .unwrap_or_else(|e| panic!("{edit:?} one-ULP planar CV must stay inside the original budget: {e}"));
+    }
+    inject(PlanarMateEdit::WrongDirection);
+    let result = trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source);
+    assert!(EDIT_PLANAR_MATE.with(|slot| slot.get()).is_none(), "must reach injection after the actual native split");
+    assert!(result.is_err(), "the selector accepted a reversed planar mate trim");
+}
+
 struct Case {
     prism: Body,
     tube: Body,
@@ -211,4 +357,84 @@ fn refuses_source_record_or_selected_face_substitution() {
     assert_eq!(collar.require_gap(record, c.source as u32, part.record(), id as u32), Ok(()));
     assert_eq!(collar.require_gap(&copy, c.source as u32, part.record(), id as u32), Err(SectionGapError::WrongSource));
     assert_eq!(collar.require_gap(record, other as u32, part.record(), id as u32), Err(SectionGapError::WrongSource));
+}
+
+#[test]
+fn joins_replay_exact_private_captures() {
+    use solidcore_record::brep::{Brep, Curve, Curve2, Loop};
+
+    let Ok(dir) = std::env::var("JOIN_REPLAY") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let mut directions = Vec::new();
+    for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        let prism: Brep = serde_json::from_value(data["prism_record"].clone()).unwrap();
+        super::joins::prism_boundary(&prism).expect("original captured prism boundary");
+        let start_y = data["start"][1].as_f64().unwrap();
+        let mut cap = [None; 2];
+        for (i, f) in prism.faces.iter().enumerate() {
+            if let Surface::Plane { origin, u_axis, v_axis } = f.parameters() {
+                if u_axis[1] == 0.0 && v_axis[1] == 0.0 {
+                    assert!(cap[usize::from(origin[1] != start_y)].replace((i, origin[1])).is_none());
+                }
+            }
+        }
+        let [(start_id, _), (far_id, far_y)] = cap.map(Option::unwrap);
+        let positive = far_y > start_y;
+        directions.push(positive);
+        let mut matched = 0;
+        for p in data["split_parts"].as_array().unwrap() {
+            let h = p["history"]["faces"].as_array().unwrap();
+            let matches = |f: &serde_json::Value, id| {
+                f["origins"].as_array().unwrap().iter().any(|o| o["Face"]["operand"] == 0 && o["Face"]["face"] == id)
+            };
+            let Some(start) = h.iter().position(|f| matches(f, start_id)) else { continue };
+            assert!(!h.iter().any(|f| matches(f, far_id)));
+            let mut generated = h.iter().enumerate().filter(|(_, f)| f["change"] == "Generated" && f["origins"].as_array().unwrap().is_empty());
+            let (section, _) = generated.next().unwrap();
+            assert!(generated.next().is_none());
+            let (start, section) = (start as u32, section as u32);
+            let record: Brep = serde_json::from_value(p["record"].clone()).unwrap();
+            super::joins::retained_boundary(&record, start, section, positive).expect("captured retained joins");
+
+            // The generated section's actual planar mate, mutated only in its UV
+            // control, exactly as in the durable over-budget/wrong-direction tests.
+            let mate = record.edges.iter().enumerate().find_map(|(id, edge)| {
+                let [a, b] = edge.uses.as_slice() else { return None };
+                let mate = if a.face == section { b } else if b.face == section { a } else { return None };
+                let face = &record.faces[mate.face as usize];
+                let Curve::Line { .. } = edge.parameters() else { return None };
+                let [lo, hi] = edge.interval;
+                let Loop::Edges { edges } = &face.loops[mate.r#loop as usize] else { return None };
+                let Curve2::Spline { knots, points } = &edges[mate.position as usize].pcurve else { return None };
+                matches!(&face.surface, Surface::Plane { .. }).then_some(()).filter(|_| knots == &[lo, lo, hi, hi] && points.len() == 2).map(|_| (id, *mate, [lo, hi]))
+            }).expect("captured planar mate of a generator");
+            let (edge_id, mate, [lo, hi]) = mate;
+            let mut edited = record.clone();
+            let clean = {
+                let Loop::Edges { edges } = &mut edited.faces[mate.face as usize].loops[mate.r#loop as usize] else { unreachable!() };
+                let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
+                let clean = points.clone();
+                points[0][0] = points[0][0].next_up();
+                clean
+            };
+            super::joins::retained_boundary(&edited, start, section, positive).expect("one-ULP captured planar CV");
+            {
+                let Loop::Edges { edges } = &mut edited.faces[mate.face as usize].loops[mate.r#loop as usize] else { unreachable!() };
+                let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
+                points[0][0] = if clean[0][0] <= lo.midpoint(hi) { clean[0][0].midpoint(hi) } else { clean[0][0].midpoint(lo) };
+            }
+            assert!(super::joins::retained_boundary(&edited, start, section, positive).is_err(), "{name} edge {edge_id} over-budget planar mate accepted");
+            {
+                let Loop::Edges { edges } = &mut edited.faces[mate.face as usize].loops[mate.r#loop as usize] else { unreachable!() };
+                let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
+                points.swap(0, 1);
+            }
+            assert!(super::joins::retained_boundary(&edited, start, section, positive).is_err(), "{name} edge {edge_id} reversed planar mate accepted");
+            eprintln!("{name}: captured prism and retained joins accepted; retained cap F{start} section F{section} positive={positive}; one-ULP accepted, over-budget and reversed rejected");
+            matched += 1;
+        }
+        assert_eq!(matched, 1);
+    }
+    assert_ne!(directions[0], directions[1]);
 }
