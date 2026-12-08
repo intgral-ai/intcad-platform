@@ -1167,6 +1167,74 @@ fn component_delete_removes_joints_to_its_occurrences_and_undo_restores_them() {
     assert_eq!(s.doc, before);
 }
 
+/// A joint, a named origin and a gear's round face picked through the second placement of a
+/// sub-assembly go with a placement on that path, whether Plate is deleted as a component or the
+/// second placement alone, as a joint on a deleted part goes. What doesn't run through it stays,
+/// and undo brings it all back.
+#[test]
+fn deleting_a_placement_a_face_was_picked_through_removes_what_was_picked_through_it() {
+    use solidcraft_doc::joints::{Coupling, MotionLink, Size};
+    for by_placement in [false, true] {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "Subassembly"}));
+        let first = sub["occurrence"].as_u64().unwrap();
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"]}));
+        let leaf = plate["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": leaf, "translate": [10, 0, 0]}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let mut wheels = Vec::new();
+        for (name, y) in [("A", 40), ("B", 60), ("C", 80)] {
+            let wheel = run(&mut s, "component.create", json!({"name": format!("Wheel {name}"), "parent": "root"}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, y, 0]}));
+            run(
+                &mut s,
+                "joint.create",
+                json!({"name": format!("Pivot {name}"), "type": "revolute",
+                       "a": {"occurrence": 0, "point": [2, y + 2, 0]}, "b": {"occurrence": wheel, "point": [2, y + 2, 0]}}),
+            );
+            wheels.push(wheel);
+        }
+        let picked = [second, leaf];
+        run(&mut s, "joint.origin", json!({"name": "Named face", "path": picked, "face": [120, 5, 4]}));
+        run(&mut s, "joint.origin", json!({"name": "Kept", "occurrence": wheels[0], "point": [2, 42, 4]}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Nested mate", "type": "revolute", "flip": true,
+                   "a": {"occurrence": 0, "point": [120, 5, 4]}, "b": {"path": picked, "face": [120, 5, 4]}}),
+        );
+        // A gear whose round face was picked through the second placement, as a design from
+        // elsewhere may hold it, and a plain link that doesn't run through it.
+        let face = s.doc.assembly.origins.iter().find(|o| o.name == "Named face").map(|o| o.origin.clone()).unwrap();
+        let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap();
+        let (a, b, c, nested) = (id(&s, "Pivot A"), id(&s, "Pivot B"), id(&s, "Pivot C"), id(&s, "Nested mate"));
+        let gear = Coupling::Gear { ra: Size::Circle(face), rb: Size::Length(5.0), internal: false, reverse: false };
+        let link = |to, coupling| MotionLink { a, ia: 0, b: to, ib: 0, ratio: -1.0, offset: 0.0, coupling, lift: Vec::new() };
+        s.doc_mut().assembly.links = vec![link(b, Some(gear)), link(c, None)];
+        let before = s.doc.clone();
+
+        let reply = if by_placement {
+            run(&mut s, "selection.delete", json!({"occurrences": [second]}))
+        } else {
+            run(&mut s, "component.delete", json!({"component": plate["component"]}))
+        };
+        let joints: Vec<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(joints, ["Pivot A", "Pivot B", "Pivot C"], "by placement {by_placement}: {reply}");
+        let origins: Vec<&str> = s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(origins, ["Kept"], "by placement {by_placement}");
+        let links: Vec<(u64, u64, bool)> = s.doc.assembly.links.iter().map(|l| (l.a, l.b, l.coupling.is_some())).collect();
+        assert_eq!(links, [(a, c, false)], "by placement {by_placement}: the gear picked through it goes, the plain link stays");
+        if by_placement {
+            assert_eq!(reply["deleted_joints"], json!([nested]), "{reply}");
+        }
+        run(&mut s, "joint.list", json!({}));
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "by placement {by_placement}: undo brings them back");
+    }
+}
+
 /// The stood-up nested STEP part of `a_stood_up_nested_step_part_is_cut_and_joined_from_its_face`,
 /// opened with its imported root active, and a sketch on the part's top face. Returns the
 /// session, the sketch, the middle of the top face in the root's frame, the face's outward

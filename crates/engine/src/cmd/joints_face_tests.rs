@@ -371,14 +371,22 @@ fn nested_face_mate_keeps_the_selected_parent_and_full_path_after_reopen() {
     run(&mut s, "doc.open", json!({"path": path}));
     verify(&mut s);
     assert_eq!(s.doc.path_placement(&selected).unwrap().1, driven);
-    // Deleting Plate takes the path's last placement with it: the path no longer leads to a face.
-    run(&mut s, "component.delete", json!({"component": child["component"]}));
-    assert!(s.doc.occurrences.iter().all(|o| o.id != leaf));
-    let lost = run(&mut s, "joint.inspect", json!({"joint": "Nested mate"}));
+    // A design whose saved path no longer leads to a face (Plate's placement missing, as in a
+    // damaged file) keeps the joint and reports it unresolved.
+    let mut damaged = (*s.doc).clone();
+    damaged.occurrences.retain(|o| o.id != leaf);
+    let mut damaged = Session::new(damaged);
+    let lost = run(&mut damaged, "joint.inspect", json!({"joint": "Nested mate"}));
     let side = &lost["joints"][0]["b"];
     assert_eq!(side["occurrence_path"], json!(selected));
     assert_eq!(side["resolves"], false);
     assert!(side["error"].as_str().is_some_and(|s| s.contains("occurrence path")));
+    // Deleting Plate takes the path's last placement with it, and the joint and the named origin
+    // picked through it go too, as a joint on a deleted part does.
+    run(&mut s, "component.delete", json!({"component": child["component"]}));
+    assert!(s.doc.occurrences.iter().all(|o| o.id != leaf));
+    assert!(s.doc.assembly.joints.iter().all(|j| j.name != "Nested mate"), "{:?}", s.doc.assembly.joints);
+    assert!(s.doc.assembly.origins.iter().all(|o| o.name != "Named face"), "{:?}", s.doc.assembly.origins);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
