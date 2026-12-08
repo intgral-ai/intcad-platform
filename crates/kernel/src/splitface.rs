@@ -30,6 +30,11 @@ use crate::body::Body;
 use crate::history::{EdgeOrigin, FaceOrigin, History};
 use crate::{KernelError, Result, guard, record};
 
+mod clip_prism;
+mod source_band;
+
+pub use clip_prism::trim_prism_to_cylindrical_face;
+
 /// What splits the faces.
 #[derive(Clone, Debug)]
 pub enum SplitTool<'a> {
@@ -659,6 +664,912 @@ fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Re
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure};
+    use solidcore_record::{Loop2, Region2};
+
+    #[test]
+    fn source_band_carrier_proves_one_turn_of_a_rational_tensor() {
+        let body = cylinder(Vec3::new(3.0, -2.0, 5.0), Vec3::Z, 7.0, 11.0).unwrap();
+        let record = body.record();
+        let face = record.faces.iter().find(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let bounds = super::source_band::carrier(face, record.tolerance).unwrap_or_else(|| panic!("generated cylindrical carrier: {face:?}"));
+        assert!(bounds.radial_error < record.tolerance);
+        for ([lo, hi], height) in bounds.axial.into_iter().zip([5.0, 16.0]) {
+            assert!(lo <= hi && (lo - height).abs() < 1e-9 && (hi - height).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn source_band_carrier_refuses_wrong_radius_and_repeated_winding() {
+        let body = cylinder(Vec3::ZERO, Vec3::Z, 7.0, 11.0).unwrap();
+        let record = body.record();
+        let original = record.faces.iter().find(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let mut face = original.clone();
+        let Surface::Cylinder { radius, .. } = &mut face.surface else { unreachable!() };
+        *radius *= 1.5;
+        assert!(super::source_band::carrier(&face, record.tolerance).is_none());
+        face = original.clone();
+
+        // Two turns with the same closed seam, radius, weights and axial range.
+        let Surface::RationalSpline { homogeneous, u_knots, .. } = face.nurbs.as_mut().unwrap() else { unreachable!() };
+        homogeneous.extend_from_within(1..);
+        let [lo, hi] = face.domain[0];
+        *u_knots = [lo; 3].into_iter().chain((1..8).flat_map(|i| [lo + (hi - lo) * f64::from(i) / 8.0; 2])).chain([hi; 3]).collect();
+        assert!(super::source_band::carrier(&face, record.tolerance).is_none());
+    }
+
+    #[test]
+    fn source_band_carrier_proves_a_generated_bore() {
+        let plate = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+        let bore_profile = Region2 { outer: Loop2::circle_from(Vec2::ZERO, 5.0, 0.0), holes: vec![] };
+        let tool = crate::extrude(&plate, &[bore_profile], 0.0, 12.0).unwrap().pop().unwrap();
+        let stock = cylinder(Vec3::ZERO, Vec3::Z, 9.0, 12.0).unwrap();
+        let body = crate::boolean(&stock, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let record = body.record();
+        let bore = record.faces.iter().find(|f| matches!(f.surface, Surface::Cylinder { radius, .. } if radius < 7.0)).unwrap();
+        assert!(super::source_band::carrier(bore, record.tolerance).is_some(), "{bore:?}");
+    }
+
+    #[test]
+    fn source_band_carrier_refuses_a_scaled_label_frame() {
+        let body = cylinder(Vec3::ZERO, Vec3::Z, 7.0, 11.0).unwrap();
+        let record = body.record();
+        let mut face = record.faces.iter().find(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap().clone();
+        let Surface::Cylinder { frame, .. } = &mut face.surface else { unreachable!() };
+        frame.x_axis = frame.x_axis.map(|x| x * 2.0);
+        assert!(super::source_band::carrier(&face, record.tolerance).is_none());
+    }
+
+    #[test]
+    fn source_band_carrier_refuses_a_retraced_half_circle() {
+        let body = cylinder(Vec3::ZERO, Vec3::Z, 7.0, 11.0).unwrap();
+        let record = body.record();
+        let mut face = record.faces.iter().find(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap().clone();
+        let Surface::RationalSpline { homogeneous, .. } = face.nurbs.as_mut().unwrap() else { unreachable!() };
+        // Replace the second half by a backwards copy of the first. All four spans
+        // retain their individually correct radius and the carrier still closes.
+        for i in 1..4 {
+            homogeneous[8 - i] = homogeneous[i].clone();
+        }
+        assert!(super::source_band::carrier(&face, record.tolerance).is_none());
+    }
+
+    fn trim_source() -> (brep::Brep, u32) {
+        let body = cylinder(Vec3::new(3.0, -2.0, 5.0), Vec3::Z, 7.0, 11.0).unwrap();
+        let record = body.record();
+        let face = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        (record.clone(), face as u32)
+    }
+
+    fn orientation_tube() -> brep::Brep {
+        let outer = cylinder(Vec3::new(3.0, -2.0, 4.0), Vec3::Z, 13.0, 16.0).unwrap();
+        let bore_profile = Region2 { outer: Loop2::circle(Vec2::new(3.0, -2.0), 9.0), holes: vec![] };
+        let bore = crate::extrude_planar_regions(&Plane::XY, &[bore_profile], 4.0, 20.0).unwrap();
+        let tube = crate::boolean(&outer, &bore, crate::BoolOp::Cut).unwrap().unwrap();
+        let bytes = crate::encode_native_body(&tube).unwrap();
+        crate::decode_native_body(&bytes).unwrap().record().clone()
+    }
+
+    fn reverse_orientation(record: &brep::Brep) -> brep::Brep {
+        let mut reversed = record.clone();
+        let [brep::Shell::Faces { faces, .. }] = reversed.shells.as_mut_slice() else { unreachable!() };
+        for face in faces {
+            face.forward = !face.forward;
+        }
+        reversed.canonical().unwrap().brep
+    }
+
+    fn orientation_prism() -> brep::Brep {
+        let native = solidcraft_smlib::Brep::make_box([-2.0, -7.0, 1.0], [5.0, 18.0, 4.0]).unwrap();
+        let stock = crate::native::body_from_smlib(&native).unwrap();
+        crate::decode_native_body(&crate::encode_native_body(&stock).unwrap()).unwrap().record().clone()
+    }
+
+    fn prism_orientation_y_caps(record: &brep::Brep) -> [u32; 2] {
+        [-7.0, 11.0].map(|y| {
+            record
+                .faces
+                .iter()
+                .position(
+                    |f| matches!(f.parameters(), Surface::Plane { origin, u_axis, v_axis } if origin[1] == y && u_axis[1] == 0.0 && v_axis[1] == 0.0),
+                )
+                .unwrap() as u32
+        })
+    }
+
+    #[test]
+    fn prism_orientation_rejects_inversion_for_both_start_directions() {
+        use super::source_band::prism_orientation::{PrismOrientationError, prism_start_outward};
+
+        let prism = orientation_prism();
+        let inverted = reverse_orientation(&prism);
+        for record in [&prism, &inverted] {
+            record.validate_built().unwrap();
+            assert!(solidcraft_smlib::Brep::from_record(record, true).unwrap().is_manifold_solid().unwrap());
+        }
+        let [lo, hi] = prism_orientation_y_caps(&prism);
+        for [start, far] in [[lo, hi], [hi, lo]] {
+            assert_eq!(prism_start_outward(&prism, start, far), Ok(()));
+        }
+        let [lo, hi] = prism_orientation_y_caps(&inverted);
+        for [start, far] in [[lo, hi], [hi, lo]] {
+            assert_eq!(prism_start_outward(&inverted, start, far), Err(PrismOrientationError::Inward));
+        }
+    }
+
+    #[test]
+    fn prism_orientation_proves_the_unsnapped_uv_join_and_refuses_an_interior_crossing() {
+        use super::source_band::prism_orientation::{PrismOrientationError, prism_start_outward};
+
+        let prism = orientation_prism();
+        let [start, far] = prism_orientation_y_caps(&prism);
+        // Shorten both tips (ordinary connector), extend only the incoming
+        // tip (exact retrace), then extend both tips (interior/interior X).
+        for (movement, crossing) in [([-1.0, -1.0], false), ([1.0, 0.0], false), ([1.0, 1.0], true)] {
+            let mut record = prism.clone();
+            let [brep::Loop::Edges { edges }] = record.faces[start as usize].loops.as_mut_slice() else { unreachable!() };
+            for (i, edge) in edges[..2].iter_mut().enumerate() {
+                let brep::Curve2::Spline { points, .. } = &mut edge.pcurve else { unreachable!() };
+                let tip = usize::from(edge.forward == (i == 0));
+                for d in 0..2 {
+                    let delta = (points[tip][d] - points[1 - tip][d]) * 1e-8;
+                    points[tip][d] += delta * movement[i];
+                }
+            }
+            record.validate_built().unwrap();
+            assert!(solidcraft_smlib::Brep::from_record(&record, true).unwrap().is_manifold_solid().unwrap());
+            let want = if crossing { Err(PrismOrientationError::Unsupported("face winding or corner joins")) } else { Ok(()) };
+            assert_eq!(prism_start_outward(&record, start, far), want);
+        }
+        assert_eq!(prism_start_outward(&prism, start, start), Err(PrismOrientationError::Unsupported("opposing cap IDs")));
+    }
+
+    #[test]
+    fn tube_orientation_rejects_a_native_manifold_with_inverted_uses() {
+        use super::source_band::orientation::{TubeOrientationError, tube_outward};
+
+        let tube = orientation_tube();
+        assert_eq!((tube.faces.len(), tube.edges.len()), (4, 6));
+        let inverted = reverse_orientation(&tube);
+        for record in [&tube, &inverted] {
+            record.validate_built().unwrap();
+            assert!(solidcraft_smlib::Brep::from_record(record, true).unwrap().is_manifold_solid().unwrap());
+        }
+        assert_eq!(tube_outward(&tube), Ok(()));
+        assert_eq!(tube_outward(&inverted), Err(TubeOrientationError::Inward));
+    }
+
+    #[test]
+    fn tube_orientation_refuses_unproved_boundary_geometry() {
+        use super::source_band::orientation::{TubeOrientationError, tube_outward};
+
+        let mut tube = orientation_tube();
+        let cap = tube.faces.iter_mut().find(|f| matches!(f.surface, Surface::Plane { .. })).unwrap();
+        let brep::Loop::Edges { edges } = &mut cap.loops[0] else { unreachable!() };
+        let brep::Curve2::RationalSpline { homogeneous, .. } = &mut edges[0].pcurve else { unreachable!() };
+        homogeneous[1][0] += 0.0625;
+        tube.validate_built().unwrap();
+        assert!(solidcraft_smlib::Brep::from_record(&tube, true).unwrap().is_manifold_solid().unwrap());
+        assert_eq!(tube_outward(&tube), Err(TubeOrientationError::Unsupported("annular cap links")));
+
+        let (mut cylinder, _) = trim_source();
+        assert_eq!(tube_outward(&cylinder), Err(TubeOrientationError::Unsupported("tube topology")));
+        cylinder.edges.pop();
+        assert_eq!(tube_outward(&cylinder), Err(TubeOrientationError::Structure));
+    }
+
+    #[test]
+    fn tube_collar_refuses_a_cap_plane_crossing_beyond_original_budget() {
+        use super::source_band::orientation::{TubeOrientationError, tube_admissible};
+
+        let tube = orientation_tube();
+        assert_eq!(super::source_band::orientation::tube_outward(&tube), Ok(()));
+        let cap_id = tube
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| match f.parameters() {
+                Surface::Plane { origin, .. } => Some((i, origin[2])),
+                _ => None,
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0;
+        let cap = &tube.faces[cap_id];
+        assert!(cap.nurbs.is_none());
+        let [brep::Loop::Edges { edges }, _] = cap.loops.as_slice() else { unreachable!() };
+        let [outer] = edges.as_slice() else { unreachable!() };
+        let rim = &tube.edges[outer.edge as usize];
+        let wall_link = rim.uses.iter().find(|u| u.face as usize != cap_id).unwrap();
+        let wall = &tube.faces[wall_link.face as usize];
+        let [brep::Loop::Edges { edges }] = wall.loops.as_slice() else { unreachable!() };
+        let [vertex, same] = rim.vertices;
+        assert_eq!(vertex, same);
+        let seam = edges
+            .iter()
+            .map(|u| &tube.edges[u.edge as usize])
+            .find(|e| e.vertices.contains(&vertex) && matches!(e.parameters(), brep::Curve::Line { .. }))
+            .unwrap();
+        let budget = tube.tolerance.min(rim.tolerance).min(seam.tolerance).min(tube.vertices[vertex as usize].tolerance);
+        assert!(budget.is_finite() && budget > 0.0);
+
+        let brep::Curve2::Spline { points, .. } = &edges[wall_link.position as usize].pcurve else { unreachable!() };
+        let [p, q] = points.as_slice() else { unreachable!() };
+        assert_eq!(p[1], q[1]);
+        let end = wall.domain[1].iter().position(|&v| v == p[1]).unwrap();
+        let Surface::RationalSpline { homogeneous, .. } = wall.parameters() else { unreachable!() };
+        // Use the exact clamped angular knot on the linked rim, not a
+        // sampled point on the curve. Its opposite end fixes the ruling.
+        let [a, b] = homogeneous[0].as_slice() else { unreachable!() };
+        let [at_rim, opposite] = if end == 0 { [a, b] } else { [b, a] };
+        let [x, y, rim_z, w] = *at_rim;
+        assert_eq!(w, 1.0);
+        assert_eq!([x, y, w], [opposite[0], opposite[1], opposite[3]]);
+        let far_z = opposite[2];
+        assert!(far_z < rim_z);
+
+        // Independent, test-only enclosure of the actual affine cap's height
+        // at this ruling. Use its stored axes, even if the cap has a tiny tilt.
+        let point = |x| [x, x];
+        let add = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [(a + c).next_down(), (b + d).next_up()];
+        let sub = |a, [c, d]: [f64; 2]| add(a, [-d, -c]);
+        let mul = |[a, b]: [f64; 2], [c, d]: [f64; 2]| {
+            let [p, q, r, s] = [a * c, a * d, b * c, b * d];
+            [p.min(q).min(r).min(s).next_down(), p.max(q).max(r).max(s).next_up()]
+        };
+        let det = |[a, b]: [[f64; 2]; 2], [c, d]: [[f64; 2]; 2]| sub(mul(a, d), mul(b, c));
+        let height = |face: &brep::Face| {
+            let Surface::Plane { origin, u_axis, v_axis } = face.parameters() else { unreachable!() };
+            let xy = |p: &[f64; 3]| [point(p[0]), point(p[1])];
+            let (u, v) = (xy(u_axis), xy(v_axis));
+            let offset = [sub(point(x), point(origin[0])), sub(point(y), point(origin[1]))];
+            let [lo, hi] = det(u, v);
+            assert!(lo > 0.0 || hi < 0.0, "cap must be transverse to the ruling");
+            let reciprocal = [(1.0_f64 / hi).next_down(), (1.0_f64 / lo).next_up()];
+            let [s, t] = [mul(det(offset, v), reciprocal), mul(det(u, offset), reciprocal)];
+            for (q, domain) in [s, t].into_iter().zip(face.domain) {
+                assert!(domain[0] < q[0] && q[1] < domain[1], "ruling must meet the cap chart");
+            }
+            ([s, t], add(add(point(origin[2]), mul(s, point(u_axis[2]))), mul(t, point(v_axis[2]))))
+        };
+        let (uv, baseline) = height(cap);
+        let baseline_gap = sub(baseline, point(rim_z));
+        assert!(baseline_gap[0].abs().max(baseline_gap[1].abs()) < budget / 16.0);
+
+        let mut moved = tube.clone();
+        let Surface::Plane { origin, .. } = &mut moved.faces[cap_id].surface else { unreachable!() };
+        origin[2] -= 2.0 * budget;
+        let (_, root) = height(&moved.faces[cap_id]);
+        assert!(far_z < root[0] && root[1] < rim_z, "the moved root must be in the active wall ruling");
+        assert!(sub(point(rim_z), root)[0] > budget, "the actual crossing must exceed the original budget");
+
+        let native_structure = |record: &brep::Brep| {
+            record.validate_built().unwrap();
+            solidcraft_smlib::Brep::from_record(record, true).unwrap().is_manifold_solid().unwrap()
+        };
+        assert!(native_structure(&tube));
+        assert!(native_structure(&moved), "changing only the cap plane must preserve native manifold topology");
+
+        assert_eq!(tube_admissible(&tube), Ok(()), "the unchanged native Tube is the positive control");
+        assert!(matches!(tube_admissible(&moved), Err(TubeOrientationError::Unsupported(_))), "over-budget cap-plane crossing was accepted");
+
+        let mut tilted = tube.clone();
+        let Surface::Plane { u_axis, v_axis, .. } = &mut tilted.faces[cap_id].surface else { unreachable!() };
+        let (k, [lo, hi]) = uv.into_iter().enumerate().find(|(_, [lo, hi])| *lo > 0.0 || *hi < 0.0).unwrap();
+        let coordinate = if lo > 0.0 { lo } else { hi };
+        [u_axis, v_axis][k][2] -= 2.0 * budget / coordinate;
+        let (_, root) = height(&tilted.faces[cap_id]);
+        assert!(far_z < root[0] && root[1] < rim_z && sub(point(rim_z), root)[0] > budget);
+        assert!(native_structure(&tilted));
+        assert!(matches!(tube_admissible(&tilted), Err(TubeOrientationError::Unsupported(_))), "over-budget cap tilt was accepted");
+
+        let mut composed = tube.clone();
+        let Surface::Plane { origin, .. } = &mut composed.faces[cap_id].surface else { unreachable!() };
+        origin[2] -= 0.75 * budget;
+        let (_, root) = height(&composed.faces[cap_id]);
+        let [lo, hi] = sub(point(rim_z), root);
+        assert!(far_z < root[0] && root[1] < rim_z && 0.5 * budget < lo && hi < budget);
+        assert_eq!(super::source_band::orientation::tube_outward(&composed), Ok(()), "the individual cap/rim and wall/rim checks still fit");
+        assert_eq!(tube_admissible(&composed), Err(TubeOrientationError::Unsupported("cap collar exceeds original tolerance")));
+
+        for down in [true, false] {
+            let mut near = tube.clone();
+            let Surface::Plane { origin, .. } = &mut near.faces[cap_id].surface else { unreachable!() };
+            origin[2] = if down { origin[2].next_down() } else { origin[2].next_up() };
+            assert_eq!(tube_admissible(&near), Ok(()), "one-ULP cap offset stays inside the original collar budget");
+        }
+    }
+
+    #[test]
+    fn tube_collar_refuses_the_wrong_directed_physical_rim() {
+        use super::source_band::orientation::{TubeOrientationError, tube_admissible};
+
+        let mut tube = orientation_tube();
+        assert_eq!(tube_admissible(&tube), Ok(()));
+        let cap = tube.faces.iter_mut().find(|f| matches!(f.parameters(), Surface::Plane { .. })).unwrap();
+        assert_eq!(cap.loops.len(), 2);
+        cap.loops.swap(0, 1);
+        let tube = tube.canonical().unwrap().brep;
+        tube.validate_built().unwrap();
+        assert!(solidcraft_smlib::Brep::from_record(&tube, true).unwrap().is_manifold_solid().unwrap());
+        assert_eq!(tube_admissible(&tube), Err(TubeOrientationError::Unsupported("annular cap links")));
+    }
+
+    fn trim_uses(record: &mut brep::Brep, face: u32) -> &mut Vec<brep::OrientedEdge> {
+        let [brep::Loop::Edges { edges }] = record.faces[face as usize].loops.as_mut_slice() else { unreachable!() };
+        edges
+    }
+
+    #[test]
+    fn source_trim_proves_routing_with_a_nonzero_seam_corner_gap() {
+        let (mut record, face) = trim_source();
+        let [[_, ang_hi], [_, ax_hi]] = record.faces[face as usize].domain;
+        let seam = trim_uses(&mut record, face)
+            .iter_mut()
+            .find_map(|u| match &mut u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_hi) => Some(points),
+                _ => None,
+            })
+            .unwrap();
+        let end = seam.iter_mut().find(|p| p[1] == ax_hi).unwrap();
+        end[1] = ax_hi.next_down();
+        let routing = super::source_band::seamed_loop(&record, face).expect("routed loop and bounded seam");
+        assert!(routing.material_inside);
+        assert!(0.0 < routing.seam_error && routing.seam_error < record.tolerance);
+    }
+
+    #[test]
+    fn source_trim_refuses_wrong_material_orientation() {
+        let (mut record, face) = trim_source();
+        let brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { unreachable!() };
+        let use_ = faces.iter_mut().find(|f| f.face == face).unwrap();
+        use_.forward = !use_.forward;
+        assert!(super::source_band::seamed_loop(&record, face).is_none());
+    }
+
+    #[test]
+    fn source_trim_refuses_a_pcurve_with_the_wrong_lift() {
+        let (mut record, face) = trim_source();
+        let [[_, ang_hi], _] = record.faces[face as usize].domain;
+        let [_, second] = trim_uses(&mut record, face)
+            .iter_mut()
+            .find_map(|u| match &mut u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_hi) => Some(points.as_mut_slice()),
+                _ => None,
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        second[0] = ang_hi.next_down();
+        assert!(super::source_band::seamed_loop(&record, face).is_none());
+    }
+
+    #[test]
+    fn source_trim_refuses_a_displaced_seam_and_an_extra_loop() {
+        let (mut record, face) = trim_source();
+        let mut hole = record.clone();
+        let [[ang_lo, _], _] = record.faces[face as usize].domain;
+        let seam_id = trim_uses(&mut record, face)
+            .iter()
+            .find(|u| matches!(&u.pcurve, brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_lo)))
+            .unwrap()
+            .edge;
+        let brep::Curve::Line { start, end } = &mut record.edges[seam_id as usize].curve else { unreachable!() };
+        start[0] += 1.0;
+        end[0] += 1.0;
+        assert!(super::source_band::seamed_loop(&record, face).is_none());
+        hole.faces[face as usize].loops.push(brep::Loop::Vertex { vertex: 0 });
+        assert!(super::source_band::seamed_loop(&hole, face).is_none());
+    }
+
+    #[test]
+    fn source_trim_refuses_transposition_of_an_otherwise_valid_carrier() {
+        let (mut record, face) = trim_source();
+        let f = &mut record.faces[face as usize];
+        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = f.nurbs.as_mut().unwrap() else { unreachable!() };
+        std::mem::swap(u_knots, v_knots);
+        *homogeneous = (0..2).map(|v| homogeneous.iter().map(|r| r[v]).collect()).collect();
+        f.domain.swap(0, 1);
+        assert!(super::source_band::carrier(f, record.tolerance).is_some());
+        for u in trim_uses(&mut record, face) {
+            let brep::Curve2::Spline { points, .. } = &mut u.pcurve else { unreachable!() };
+            for p in points {
+                p.swap(0, 1);
+            }
+        }
+        reverse_trim_orientation(&mut record, face);
+        assert!(super::source_band::seamed_loop(&record, face).is_none());
+    }
+
+    fn reverse_trim_orientation(record: &mut brep::Brep, face: u32) {
+        let uses = trim_uses(record, face);
+        uses.reverse();
+        for u in uses {
+            u.forward = !u.forward;
+        }
+        for u in record.edges.iter_mut().flat_map(|e| e.uses.iter_mut()).filter(|u| u.face == face) {
+            u.position = 3 - u.position;
+            u.upper = !u.upper;
+        }
+        let brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { unreachable!() };
+        let u = faces.iter_mut().find(|u| u.face == face).unwrap();
+        u.forward = !u.forward;
+    }
+
+    #[test]
+    fn source_trim_keeps_the_material_side_under_chart_axis_reversal() {
+        for axis in 0..2 {
+            let (mut record, face) = trim_source();
+            let f = &mut record.faces[face as usize];
+            let [lo, hi] = f.domain[axis];
+            let reverse = |x| lo + (hi - x);
+            let Surface::RationalSpline { u_knots, homogeneous, .. } = f.nurbs.as_mut().unwrap() else { unreachable!() };
+            if axis == 0 {
+                homogeneous.reverse();
+                u_knots.reverse();
+                u_knots.iter_mut().for_each(|k| *k = reverse(*k));
+            } else {
+                homogeneous.iter_mut().for_each(|row| row.reverse());
+            }
+            for u in trim_uses(&mut record, face) {
+                let brep::Curve2::Spline { points, .. } = &mut u.pcurve else { unreachable!() };
+                points.iter_mut().for_each(|p| p[axis] = reverse(p[axis]));
+            }
+            reverse_trim_orientation(&mut record, face);
+            assert!(super::source_band::seamed_loop(&record, face).expect("reversed chart").material_inside);
+            assert!(super::source_band::source_rim_bounds(&record, face).is_some(), "rim in reversed chart axis {axis}");
+        }
+    }
+
+    fn bottom_rim_form(record: &mut brep::Brep, face: u32) -> (&mut Vec<f64>, &mut Vec<[f64; 4]>) {
+        let z = record.faces[face as usize].domain[1][0];
+        let id = trim_uses(record, face)
+            .iter()
+            .find(|u| matches!(&u.pcurve, brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[1] == z)))
+            .unwrap()
+            .edge;
+        let edge = &mut record.edges[id as usize];
+        let parameters = edge.nurbs.as_mut().unwrap_or(&mut edge.curve);
+        let brep::Curve::RationalSpline { knots, homogeneous } = parameters else { unreachable!() };
+        (knots, homogeneous)
+    }
+
+    #[test]
+    fn source_rims_bound_the_complete_lifts_across_an_uncertain_knot_and_nonzero_join() {
+        let (mut record, face) = trim_source();
+        let [[_, ang_hi], [_, ax_hi]] = record.faces[face as usize].domain;
+        let seam = trim_uses(&mut record, face)
+            .iter_mut()
+            .find_map(|u| match &mut u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_hi) => Some(points),
+                _ => None,
+            })
+            .unwrap();
+        seam.iter_mut().find(|p| p[1] == ax_hi).unwrap()[1] = ax_hi.next_down();
+        let (knots, _) = bottom_rim_form(&mut record, face);
+        knots[3] = knots[3].next_up();
+        knots[4] = knots[3];
+        let bounds = super::source_band::source_rim_bounds(&record, face).expect("whole-interval rim agreement");
+        assert!(bounds.iter().all(|&b| b < record.tolerance));
+    }
+
+    #[test]
+    fn source_rims_refuse_a_displaced_interior_with_the_same_endpoints() {
+        let (mut record, face) = trim_source();
+        let (_, h) = bottom_rim_form(&mut record, face);
+        h[1][2] += 1.0;
+        assert!(super::source_band::seamed_loop(&record, face).is_some());
+        assert!(super::source_band::source_rim_bounds(&record, face).is_none());
+    }
+
+    #[test]
+    fn source_rims_refuse_the_right_locus_at_the_wrong_active_parameter() {
+        let (mut record, face) = trim_source();
+        let (k, _) = bottom_rim_form(&mut record, face);
+        k[3] += (k[5] - k[3]) / 4.0;
+        k[4] = k[3];
+        assert!(super::source_band::seamed_loop(&record, face).is_some());
+        assert!(super::source_band::source_rim_bounds(&record, face).is_none());
+    }
+
+    #[test]
+    fn source_rims_refuse_wrong_sign_retracing_and_extra_winding() {
+        let (original, face) = trim_source();
+        let mut reversed = original.clone();
+        bottom_rim_form(&mut reversed, face).1.reverse();
+        assert!(super::source_band::seamed_loop(&reversed, face).is_some());
+        assert!(super::source_band::source_rim_bounds(&reversed, face).is_none());
+        let mut retraced = original.clone();
+        let (_, h) = bottom_rim_form(&mut retraced, face);
+        for i in 1..4 {
+            h[8 - i] = h[i];
+        }
+        assert!(super::source_band::seamed_loop(&retraced, face).is_some());
+        assert!(super::source_band::source_rim_bounds(&retraced, face).is_none());
+        let mut twice = original;
+        let (k, h) = bottom_rim_form(&mut twice, face);
+        let (lo, hi) = (k[0], k[11]);
+        h.extend_from_within(1..);
+        *k = [lo; 3].into_iter().chain((1..8).flat_map(|i| [lo + (hi - lo) * f64::from(i) / 8.0; 2])).chain([hi; 3]).collect();
+        assert!(super::source_band::source_rim_bounds(&twice, face).is_none());
+    }
+
+    #[test]
+    fn source_rims_refuse_a_different_axis_with_the_same_seam_vertex() {
+        let (mut record, face) = trim_source();
+        let (_, h) = bottom_rim_form(&mut record, face);
+        let [_, y0, z0, w0] = h[0];
+        for p in &mut h[1..8] {
+            let scale = p[3] / w0;
+            let old_y = p[1];
+            p[1] = y0 * scale - (p[2] - z0 * scale);
+            p[2] = z0 * scale + (old_y - y0 * scale);
+        }
+        assert!(super::source_band::seamed_loop(&record, face).is_some());
+        assert!(super::source_band::source_rim_bounds(&record, face).is_none());
+    }
+
+    fn section_fixture() -> (Body, usize, Vec<Body>) {
+        section_fixture_at(7.0, 10.0)
+    }
+
+    fn section_fixture_at(lo: f64, hi: f64) -> (Body, usize, Vec<Body>) {
+        let cylinder = cylinder(Vec3::ZERO, Vec3::Z, 12.0, 20.0).unwrap();
+        let side = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let stock = box_solid(Vec3::new(-2.0, -16.0, lo), Vec3::new(2.0, -9.0, hi)).unwrap();
+        let parts = split_body(&stock, &SplitTool::Face { body: &cylinder, face: side }).unwrap();
+        assert_eq!(parts.len(), 2);
+        (cylinder, side, parts)
+    }
+
+    fn generated_section_records() -> Vec<(brep::Brep, usize)> {
+        let (_, _, parts) = section_fixture();
+        parts
+            .into_iter()
+            .map(|part| {
+                let i = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+                assert!(matches!(part.record().faces[i].surface, Surface::Cylinder { .. }));
+                (part.record().clone(), i)
+            })
+            .collect()
+    }
+
+    fn retained_orientation_controls() -> Vec<(brep::Brep, u32, u32, bool)> {
+        let target = cylinder(Vec3::ZERO, Vec3::Z, 12.0, 20.0).unwrap();
+        let face = target.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let stock = box_solid(Vec3::new(-2.0, -16.0, 7.0), Vec3::new(2.0, -9.0, 10.0)).unwrap();
+        let parts = split_body(&stock, &SplitTool::Face { body: &target, face }).unwrap();
+        assert_eq!(parts.len(), 2);
+        let original_caps =
+            [-16.0, -9.0].map(|y| {
+                stock.record().faces.iter().position(|f| {
+                matches!(f.parameters(), Surface::Plane { origin, u_axis, v_axis } if origin[1] == y && u_axis[1] == 0.0 && v_axis[1] == 0.0)
+            }).unwrap()
+            });
+        parts
+            .iter()
+            .map(|part| {
+                let h = part.history().unwrap();
+                let belongs = |cap| h.faces.iter().position(|f| f.origins.contains(&FaceOrigin::Face { operand: 0, face: cap }));
+                let (start, positive) = match original_caps.map(belongs) {
+                    [Some(start), None] => (start, true),
+                    [None, Some(start)] => (start, false),
+                    _ => unreachable!(),
+                };
+                let section = h.faces.iter().position(|f| f.origins.is_empty()).unwrap();
+                (part.record().clone(), start as u32, section as u32, positive)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retained_orientation_rejects_a_canonical_inversion_in_each_direction() {
+        use super::source_band::prism_orientation::{PrismOrientationError, retained_start_outward};
+
+        let controls = retained_orientation_controls();
+        assert_ne!(controls[0].3, controls[1].3);
+        for (record, start, section, positive) in controls {
+            assert_eq!(retained_start_outward(&record, start, section, positive), Ok(()));
+            let reversed = reverse_orientation(&record);
+            reversed.validate_built().unwrap();
+            assert!(solidcraft_smlib::Brep::from_record(&reversed, true).unwrap().is_manifold_solid().unwrap());
+            assert_eq!(retained_start_outward(&reversed, start, section, positive), Err(PrismOrientationError::Inward));
+        }
+    }
+
+    #[test]
+    fn retained_orientation_refuses_retiming_and_the_wrong_travel_direction() {
+        use super::source_band::prism_orientation::{PrismOrientationError, retained_start_outward};
+
+        for (mut record, start, section, positive) in retained_orientation_controls() {
+            assert_eq!(
+                retained_start_outward(&record, start, section, !positive),
+                Err(PrismOrientationError::Unsupported("section not strictly behind start"))
+            );
+            let [brep::Loop::Edges { edges }] = record.faces[section as usize].loops.as_mut_slice() else { unreachable!() };
+            let knots = edges
+                .iter_mut()
+                .find_map(|u| match &mut u.pcurve {
+                    brep::Curve2::Spline { points, knots } if points.len() == 13 => Some(knots),
+                    _ => None,
+                })
+                .unwrap();
+            let shifted = knots[4] + (knots[7] - knots[4]) / 4.0;
+            knots[4..7].fill(shifted);
+            record.validate_built().unwrap();
+            assert!(solidcraft_smlib::Brep::from_record(&record, true).unwrap().is_manifold_solid().unwrap());
+            assert_eq!(
+                retained_start_outward(&record, start, section, positive),
+                Err(PrismOrientationError::Unsupported("restricted generated section"))
+            );
+        }
+    }
+
+    #[test]
+    fn generated_section_bounds_active_arcs_and_generators() {
+        for (record, i) in generated_section_records() {
+            let face = &record.faces[i];
+            let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { unreachable!() };
+            assert_eq!(edges.len(), 4);
+            assert_eq!(edges.iter().filter(|e| matches!(&e.pcurve, brep::Curve2::Spline { points, .. } if points.len() == 13)).count(), 2);
+            for use_ in edges {
+                let edge = &record.edges[use_.edge as usize];
+                let bound = super::source_band::generated::lift_bound(face, use_, edge, record.tolerance)
+                    .unwrap_or_else(|| panic!("active lift for pcurve {:?}", use_.pcurve));
+                assert!(bound < record.tolerance.min(edge.tolerance));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_section_refuses_cubic_interior_excursion_and_retiming() {
+        let (record, i) = generated_section_records().pop().unwrap();
+        let face = &record.faces[i];
+        let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { unreachable!() };
+        let original = edges.iter().find(|u| matches!(&u.pcurve, brep::Curve2::Spline { points, .. } if points.len() == 13)).unwrap();
+        let edge = &record.edges[original.edge as usize];
+        let mut changed = original.clone();
+        let brep::Curve2::Spline { points, .. } = &mut changed.pcurve else { unreachable!() };
+        let angular = usize::from((points[12][1] - points[0][1]).abs() > (points[12][0] - points[0][0]).abs());
+        points[1][1 - angular] += 0.05; // Same curve endpoints and active interval.
+        assert!(super::source_band::generated::lift_bound(face, &changed, edge, record.tolerance).is_none());
+        let mut changed = original.clone();
+        let brep::Curve2::Spline { knots, .. } = &mut changed.pcurve else { unreachable!() };
+        let shifted = knots[4] + (knots[7] - knots[4]) / 4.0;
+        knots[4..7].fill(shifted); // Same geometric pcurve locus, wrong timing against the edge.
+        assert!(super::source_band::generated::lift_bound(face, &changed, edge, record.tolerance).is_none());
+    }
+
+    #[test]
+    fn section_atlas_pairs_both_native_orders_with_shifted_axis() {
+        let (source, side, parts) = section_fixture();
+        let source = source.record();
+        let mut angular_axes = [false; 2];
+        for part in parts {
+            let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+            let generated = part.record();
+            let pair = super::source_band::atlas::pair(source, side as u32, generated, f as u32).expect("selected-source atlas");
+            assert_eq!(pair.world_axis, 2);
+            angular_axes[pair.generated.angular_axis] = true;
+            assert_ne!(pair.source.reference_heights[0], pair.generated.reference_heights[0], "native form shifts the axial origin");
+            assert_eq!(pair.source.angular_axis, 0);
+            assert_eq!(pair.source.natural_outward, pair.generated.natural_outward ^ (pair.generated.angular_axis == 1));
+            for chart in [pair.source, pair.generated] {
+                assert!(chart.angular_knots.windows(2).all(|w| w[0] < w[1]));
+                assert!(chart.axial_knots[0] < chart.axial_knots[1]);
+                assert!(chart.carrier_error < source.tolerance);
+                assert!(chart.height_error < source.tolerance);
+            }
+            assert!(
+                [pair.source_seam_error, pair.source_rim_errors[0], pair.source_rim_errors[1], pair.pair_error]
+                    .iter()
+                    .all(|&r| r < source.tolerance.min(generated.tolerance))
+            );
+        }
+        assert_eq!(angular_axes, [true, true]);
+    }
+
+    #[test]
+    fn section_atlas_refuses_wrong_radius_and_cyclic_phase() {
+        let (target, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+        let mut generated = part.record().clone();
+        let mut wrong_radius = generated.clone();
+        let Surface::Cylinder { radius, .. } = &mut wrong_radius.faces[f].surface else { unreachable!() };
+        *radius += 1.0;
+        assert!(super::source_band::atlas::pair(target.record(), side as u32, &wrong_radius, f as u32).is_none());
+        let Surface::RationalSpline { homogeneous, .. } = generated.faces[f].nurbs.as_mut().unwrap() else { unreachable!() };
+        // The same labelled circle, but the stored angular form starts a quarter-turn away.
+        let rotate = |points: &mut Vec<Vec<[f64; 4]>>| {
+            points.pop();
+            points.rotate_left(2);
+            points.push(points[0].clone());
+        };
+        if homogeneous.len() == 9 {
+            rotate(homogeneous);
+        } else {
+            for row in homogeneous {
+                row.pop();
+                row.rotate_left(2);
+                row.push(row[0]);
+            }
+        }
+        generated.validate_built().unwrap();
+        assert!(super::source_band::atlas::pair(target.record(), side as u32, &generated, f as u32).is_none());
+    }
+
+    #[test]
+    fn section_atlas_requires_actual_selected_rim_interiors() {
+        let (target, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+        let mut source = target.record().clone();
+        bottom_rim_form(&mut source, side as u32).1[1][2] += 1.0;
+        assert!(super::source_band::seamed_loop(&source, side as u32).is_some());
+        assert!(super::source_band::atlas::pair(&source, side as u32, part.record(), f as u32).is_none());
+    }
+
+    #[test]
+    fn section_atlas_pairs_different_raw_knot_positions() {
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+        let mut record = part.record().clone();
+        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = record.faces[f].nurbs.as_mut().unwrap() else { unreachable!() };
+        let knots = if homogeneous.len() == 9 { u_knots } else { v_knots };
+        let moved = knots[3] + (knots[5] - knots[3]) / 8.0;
+        knots[3..5].fill(moved); // Same Bézier cells, now with a different raw parameter interval.
+        let pair = super::source_band::atlas::pair(source.record(), side as u32, &record, f as u32).expect("exact cell-wise normalization");
+        assert_ne!(pair.source.angular_knots[1], moved);
+        assert_eq!(pair.generated.angular_knots[1], moved);
+        assert!(pair.pair_error < source.record().tolerance);
+    }
+
+    #[test]
+    fn section_atlas_checks_same_circle_and_seam_with_incompatible_cell_timing() {
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+        let mut record = part.record().clone();
+        let Surface::RationalSpline { homogeneous, .. } = record.faces[f].nurbs.as_mut().unwrap() else { unreachable!() };
+        let angular_u = homogeneous.len() == 9;
+        // Geometric progression within each of two quadratic spans is a fractional-linear
+        // change of parameter: same circular loci, endpoints and seam, but wrong cell timing.
+        for (angle, scale) in [(1, 2.0), (2, 4.0), (3, 2.0)] {
+            for axial in 0..2 {
+                let p = if angular_u { &mut homogeneous[angle][axial] } else { &mut homogeneous[axial][angle] };
+                *p = p.map(|x| x * scale);
+            }
+        }
+        record.validate_built().unwrap();
+        assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, f as u32).is_none());
+    }
+
+    #[test]
+    fn section_clearance_proves_the_native_rectangle_on_both_solid_sides() {
+        let (source, side, parts) = section_fixture();
+        for part in parts {
+            let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
+            let (source, side, solid) = (source.record(), side as u32, part.record());
+            let proof = super::source_band::section::clearance(source, side, solid, id).expect("contained native section");
+            assert!(proof.lower_bound_for(source, side, solid, id).unwrap() > 0.0);
+            assert!(proof.lower_bound_for(source, side, solid, id ^ 1).is_none());
+            assert!(proof.lower_bound_for(source, side ^ 1, solid, id).is_none());
+            assert!(proof.lower_bound_for(&source.clone(), side, solid, id).is_none());
+            assert!(proof.lower_bound_for(source, side, &solid.clone(), id).is_none());
+        }
+    }
+
+    #[test]
+    fn section_clearance_refuses_an_outside_section_and_uncertain_rim_contact() {
+        for [lo, hi] in [[22.0, 25.0], [17.0, 20.0]] {
+            let (source, side, parts) = section_fixture_at(lo, hi);
+            for part in parts {
+                let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
+                assert!(super::source_band::atlas::pair(source.record(), side as u32, part.record(), id).is_some());
+                assert!(super::source_band::section::clearance(source.record(), side as u32, part.record(), id).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn section_clearance_refuses_the_opposite_loop_orientation_on_the_same_atlas() {
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
+        let mut record = part.record().clone();
+        reverse_trim_orientation(&mut record, id);
+        assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, id).is_some());
+        assert!(super::source_band::section::clearance(source.record(), side as u32, &record, id).is_none());
+    }
+
+    #[test]
+    fn section_clearance_over_an_entire_interval_refuses_seam_uncertainty_and_long_complement() {
+        use super::source_band::{atlas, section};
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+        let (source, generated) = (source.record(), part.record());
+        let pair = atlas::pair(source, side as u32, generated, id as u32).unwrap();
+        let [a, b, _, d, e] = pair.generated.angular_knots;
+        let near = a + (b - a) / 8.0;
+        let middle = a + (b - a) / 4.0;
+        let [v0, v1] = generated.faces[id].domain[1 - pair.generated.angular_axis];
+        let heights = [[v0; 2], [v1; 2]];
+        let check = |lo, hi| section::test_margins(source, side as u32, generated, id as u32, [[lo; 2], [hi; 2]], heights);
+        assert!(check(near, middle).is_some());
+        assert!(check(a, middle).is_none());
+        assert!(check(a.next_up(), middle).is_none());
+        assert!(check(near, e - (e - d) / 8.0).is_none());
+    }
+
+    #[test]
+    fn section_clearance_must_prove_even_one_retimed_edge() {
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
+        let mut record = part.record().clone();
+        let [brep::Loop::Edges { edges }] = record.faces[id as usize].loops.as_mut_slice() else { unreachable!() };
+        let knots = edges
+            .iter_mut()
+            .find_map(|u| match &mut u.pcurve {
+                brep::Curve2::Spline { knots, points } if points.len() == 13 => Some(knots),
+                _ => None,
+            })
+            .unwrap();
+        let moved = knots[4] + (knots[7] - knots[4]) / 4.0;
+        knots[4..7].fill(moved);
+        assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, id).is_some());
+        assert!(super::source_band::section::clearance(source.record(), side as u32, &record, id).is_none());
+    }
+
+    #[test]
+    fn section_clearance_rejects_an_interior_crossing_with_the_same_join_endpoints() {
+        use super::source_band::{atlas, section};
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
+        let mut record = part.record().clone();
+        let (source, side) = (source.record(), side as u32);
+        let angular = atlas::pair(source, side, &record, id).unwrap().generated.angular_axis;
+        let axial = 1 - angular;
+        let uses = trim_uses(&mut record, id);
+        let generator = uses
+            .iter()
+            .filter_map(|u| match &u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.len() == 2 => Some([points[0][angular], points[0][axial].min(points[1][axial])]),
+                _ => None,
+            })
+            .min_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap();
+        let corner = uses
+            .iter()
+            .enumerate()
+            .filter_map(|(i, u)| match &u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.len() == 13 => Some((i, points[0][axial])),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0;
+        let brep::Curve2::Spline { points, .. } = &mut uses[corner].pcurve else { unreachable!() };
+        let first = points[0][angular] < points[12][angular];
+        let index = |i| if first { i } else { 12 - i };
+        points[index(0)][angular] = generator[0] - 1e-7;
+        for i in 0..4 {
+            points[index(i)][axial] = generator[1];
+        }
+        assert!(points[index(3)][angular] > generator[0]);
+        assert!(section::clearance(source, side, &record, id).is_some(), "collinear tail and return connector cancel");
+
+        let brep::Curve2::Spline { points, .. } = &mut trim_uses(&mut record, id)[corner].pcurve else { unreachable!() };
+        // Only one interior axial coefficient changes. At the unique crossing of
+        // the generator angle the Bernstein basis for this coefficient is positive.
+        // The curve crosses the generator interior, not its joined endpoint.
+        points[index(1)][axial] += 1e-8;
+        assert!(section::clearance(source, side, &record, id).is_none(), "noncollinear interior crossing");
+    }
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)

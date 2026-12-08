@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use solidcore_record::brep::Surface;
 use solidcore_record::brep::part::Contact;
 use solidcore_record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::tess::TessPlan;
@@ -5224,7 +5225,7 @@ fn feature_tools_with_constructor(
                 Some(p) => height_at(&tst, object_face(&tst, from_name, p.0, Some(n)), &ss.plane, centre, p.0),
                 None => 0.0,
             };
-            let d = match extent.to {
+            let (d, to_offset) = match extent.to {
                 Some(p) => {
                     let off = match &extent.to_offset {
                         Some(e) => val(vals, e, Kind::Length)?,
@@ -5237,10 +5238,10 @@ fn feature_tools_with_constructor(
                     if (to - start).abs() < 1e-9 {
                         return Err(DocError::Invalid("the To object is where the extrude starts".into()));
                     }
-                    to - start
+                    (to - start, off)
                 }
-                None if extent.through_all => through_all_distance(st, &ss.plane, &crate::plain(targets))?,
-                None => val(vals, &extent.distance, Kind::Length)?,
+                None if extent.through_all => (through_all_distance(st, &ss.plane, &crate::plain(targets))?, 0.0),
+                None => (val(vals, &extent.distance, Kind::Length)?, 0.0),
             };
             if let Some(tp) = &extent.taper {
                 let taper = val(vals, tp, Kind::Angle)?;
@@ -5313,6 +5314,25 @@ fn feature_tools_with_constructor(
             let (a, b) = extent_sides(vals, extent, d, direction)?;
             // A negative distance flips the side.
             let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
+            // A resolved To gives a signed one-sided reach unless a second distance is set.
+            // The legacy curved trim uses the whole body, not the selected face's trim.
+            if *operation == Operation::Cut
+                && thin.is_none()
+                && extent.distance2.is_none()
+                && to_offset == 0.0
+                && let Some((bi, fi)) = to_face
+                && let Some(target) = tst.bodies.get(bi)
+                && let Some(face) = target.body.record().faces.get(fi)
+                && matches!(face.surface, Surface::Cylinder { .. })
+                && face.loops.len() > 1
+                && !target.body.is_mesh()
+                && target.is_closed()
+                && !tst.sheets.iter().any(|sheet| sheet.body == target.name)
+            {
+                return Err(DocError::Invalid(
+                    "cuts to cylindrical faces with multiple trim loops are not supported; select a different face or use a fixed cut distance".into(),
+                ));
+            }
             // To a curved (or slanted) face: run right through the target body, then keep what
             // lies before its surface (the tool less the body, the piece at the start).
             let curved = curved_face(&tst, to_face, Some(n));

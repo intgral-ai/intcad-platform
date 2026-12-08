@@ -219,7 +219,7 @@ pub use sew::{EdgeSpec, FaceSpec, SurfSpec, sew, sew_touching};
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::stop::{Stop, stopped};
 pub use solidcraft_smlib::trace as smlib_trace;
-pub use splitface::{SplitTool, split_body, split_faces, split_faces_with_map};
+pub use splitface::{SplitTool, split_body, split_faces, split_faces_with_map, trim_prism_to_cylindrical_face};
 pub use step::step_export;
 pub use step_in::{
     ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepNode, StepReading, step_cache_alive, step_import, step_import_shared,

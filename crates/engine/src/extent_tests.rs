@@ -234,3 +234,99 @@ fn cut_to_the_far_side_of_a_curved_wall() {
     assert!((removed - want).abs() < want * 2e-2, "removed {removed}, want {want}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+#[test]
+fn cut_to_a_cylindrical_wall_refuses_a_section_crossing_its_hole() {
+    use solidcore_record::Vec3;
+    use solidcore_record::brep::{Loop, Surface};
+    use solidcraft_doc::{appearance, naming};
+    use solidcraft_geom::Vec3Geom;
+    use solidcraft_kernel::{PointClass, measure_mass};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Tube"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "distance": 20, "operation": "cut"}));
+
+    // Blind radial pocket from the bore at y = -15 to y = -19. Its opening is
+    // strictly between the rims, x in [-1, 1] and z in [9, 11].
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 9], "p1": [1, 11]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "distance": 4, "operation": "cut"}));
+
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Window"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, 8], "p1": [3, 12]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let to = [0.0, -18.0, 8.25];
+    let pick = Vec3::new(to[0], to[1], to[2]);
+    let state = s.model.state();
+    let tube = state.body("Tube").unwrap();
+    assert_eq!(state.bodies.len(), 1, "the pick must resolve on Tube");
+    assert!(!tube.body.is_mesh());
+    assert_eq!(tube.body.classify_point(pick).unwrap(), PointClass::OnBoundary);
+    let (distance, index) = appearance::nearest_face(tube, pick).expect("pick must resolve to a real face");
+    assert!(distance < 0.05, "pick missed the wall: {distance} mm");
+    let name = &naming::face_names(tube)[index];
+    let hit = naming::locate_face(&state, name, pick).expect("pick must resolve by its stored face name");
+    assert!(hit.on_point && hit.face == index && state.bodies[hit.body].name == "Tube", "{hit:?}");
+    let hit = naming::locate_face(&state, name, hit.pick_point(&state, pick)).expect("the reevaluated pick must resolve");
+    assert!(hit.on_point && hit.face == index && state.bodies[hit.body].name == "Tube", "{hit:?}");
+
+    let record = tube.body.record();
+    let selected = &record.faces[index];
+    assert!(matches!(selected.surface, Surface::Cylinder { radius, .. } if (radius - 18.0).abs() < 1e-8));
+    assert_eq!(selected.loops.len(), 2, "the selected inner wall must have a pocket loop");
+    let Loop::Edges { edges } = &selected.loops[1] else {
+        panic!("the pocket must be an edge loop on the selected wall");
+    };
+    // Identify the recorded loop as the pocket, rather than assuming any extra
+    // loop is the obstruction. Its four corners lie inside the Window footprint.
+    for x in [-1.0_f64, 1.0] {
+        for z in [9.0, 11.0] {
+            let corner = Vec3::new(x, -(18.0_f64.powi(2) - x * x).sqrt(), z);
+            assert!(
+                edges.iter().flat_map(|u| record.edges[u.edge as usize].vertices).any(|v| {
+                    let [x, y, z] = record.vertices[v as usize].point;
+                    Vec3::new(x, y, z).dist(corner) < 1e-5
+                }),
+                "the selected wall's pocket loop has no corner at {corner:?}"
+            );
+        }
+    }
+    // The Window's center ray reaches [0, -18, 10] on the carrier but inside
+    // the pocket, not on the bounded face. The selected point is outside the hole.
+    assert_eq!(tube.body.classify_point(Vec3::new(0.0, -18.0, 10.0)).unwrap(), PointClass::Outside);
+
+    let mut failures = Vec::new();
+    // Each variant must refuse for the same trim reason, not an unrelated
+    // validation error. Start with the same geometry and no prior Cut attempt.
+    for (variant, extra) in [
+        ("plain To", None),
+        ("symmetric flag", Some(("direction", json!("symmetric")))),
+        ("through-all flag", Some(("through_all", json!(true)))),
+        ("explicit zero offset", Some(("to_offset", json!(0)))),
+        ("zero-valued offset expression", Some(("to_offset", json!("2 mm - 2 mm")))),
+    ] {
+        let mut s = Session::new(s.doc.as_ref().clone());
+        let before = measure_mass(&s.model.state().body("Tube").unwrap().body).unwrap();
+        assert_eq!(before.measured_by, "smlib");
+        assert!(before.volume.is_finite() && before.volume > 0.0);
+        let mut args = json!({"sketch": "Window", "to": to, "operation": "cut"});
+        if let Some((key, value)) = extra {
+            args[key] = value;
+        }
+        let result = s.execute("solid.extrude", &args);
+        let after = measure_mass(&s.model.state().body("Tube").unwrap().body).unwrap();
+        assert_eq!(after.measured_by, "smlib");
+        if matches!(&result, Err(crate::EngineError::Other(reason)) if reason.contains("trim loops")) && after.volume == before.volume {
+            eprintln!("{variant}: trim-loop refusal and unchanged volume");
+        } else {
+            failures.push(format!("{variant}: {result:?}; volume {} -> {}", before.volume, after.volume));
+        }
+    }
+    assert!(failures.is_empty(), "expected trim-loop refusal without changing Tube:\n{}", failures.join("\n"));
+}
