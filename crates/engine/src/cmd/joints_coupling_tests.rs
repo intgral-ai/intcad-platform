@@ -243,7 +243,9 @@ fn couplings_refuse_what_they_cannot_couple() {
     let mut s = gear_train();
     let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
     // G3 already follows G2; a second writer, or a cycle back to G1, is refused.
-    assert!(refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G3", "ra": 1, "rb": 1})).contains("already follows"));
+    assert!(
+        refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G3", "ra": 1, "rb": 1})).contains("G3 is already driven by motion link 1 (from G2)")
+    );
     assert!(refused(&mut s, "joint.gear", json!({"a": "G3", "b": "G1", "ra": 1, "rb": 1})).contains("already drives"));
     assert!(refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G1", "ra": 1, "rb": 1})).contains("two different"));
     // A gear needs turns, a rack a turn and a travel.
@@ -283,7 +285,7 @@ fn plain_motion_links_refuse_a_second_writer_or_cycle_and_replace_only_by_index(
     let before = s.doc.clone();
     let revision = s.revision;
     let undo_steps = s.undo.len();
-    for (a, b, why) in [("G1", "G2", "already follows a motion link"), ("G3", "G1", "already drives")] {
+    for (a, b, why) in [("G1", "G2", "already driven by motion link 0"), ("G3", "G1", "already drives")] {
         let error = s.execute("joint.motion_link", &json!({"a": a, "b": b, "ratio": 2})).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");
         assert_eq!(s.doc, before);
@@ -312,6 +314,30 @@ fn a_new_link_checks_every_driver_in_an_older_design_for_cycles() {
     let error = s.execute("joint.gear", &json!({"a":"G2", "b":"G3", "ra":1, "rb":1})).unwrap_err().to_string();
     assert!(error.contains("already drives"), "{error}");
     assert_eq!(s.doc, before);
+}
+
+/// A second writer is refused naming the link that drives the value now and how to replace it; in
+/// a design saved with two writers, the one not being replaced is named to be deleted first.
+#[test]
+fn a_second_writer_is_told_which_link_drives_the_value_and_how_to_replace_it() {
+    let mut s = gear_train();
+    disc(&mut s, "Motor", 100.0, "12 mm");
+    let refused = |s: &mut Session, command: &str, p: Value, wants: &[&str]| {
+        let (before, revision, undo_steps) = (s.doc.clone(), s.revision, s.undo.len());
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        for want in wants {
+            assert!(error.contains(want), "{p}: `{want}` not in: {error}");
+        }
+        assert_eq!((&s.doc, s.revision, s.undo.len()), (&before, revision, undo_steps), "{p}");
+    };
+    refused(&mut s, "joint.motion_link", json!({"a": "Motor", "b": "G2", "ratio": 2}), &["G2", "motion link 0 (from G1)", "link: 0"]);
+    // Saved with Motor as a second writer to G2 (link 2).
+    legacy_motion_link(&mut s, "Motor", "G2", 2.0);
+    refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G2", "ra": 1, "rb": 1, "link": 0}), &["motion link 2 (from Motor)", "delete", "link: 2"]);
+    refused(&mut s, "joint.motion_link", json!({"a": "Motor", "b": "G2", "ratio": 2}), &["0 (from G1)", "2 (from Motor)", "delete"]);
+    run(&mut s, "joint.delete", json!({"link": 2}));
+    let replaced = run(&mut s, "joint.gear", json!({"a": "G1", "b": "G2", "ra": 1, "rb": 1, "link": 0}));
+    assert_eq!(replaced["link"], 0, "{replaced}");
 }
 
 #[test]

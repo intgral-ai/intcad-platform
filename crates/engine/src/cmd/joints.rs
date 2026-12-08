@@ -1500,12 +1500,38 @@ fn validate_motion_link(s: &Session, p: &Value, cmd: &str, link: &MotionLink) ->
     let name = |id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone()).unwrap_or_default();
     let target = (link.b, link.ib);
     let mut drivers: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (_, other) in links.iter().enumerate().filter(|(i, _)| Some(*i) != replace) {
+    // The links other than the one replaced that drive the value already: one is named with how
+    // to replace it; a design saved with several names the ones to delete first.
+    let mut writers = Vec::new();
+    for (i, other) in links.iter().enumerate().filter(|(i, _)| Some(*i) != replace) {
         let key = (other.b, other.ib);
         if key == target {
-            return Err(bad(cmd, format!("{} already follows a motion link: couple it the other way round (as a)", name(link.b))));
+            writers.push((i, name(other.a)));
         }
         drivers.entry(key).or_default().push((other.a, other.ia));
+    }
+    let driven = name(link.b);
+    match (writers.as_slice(), replace) {
+        ([], _) => {}
+        ([(i, from)], Some(_)) => {
+            return Err(bad(
+                cmd,
+                format!("{driven} is also driven by motion link {i} (from {from}): delete it first (joint.delete with `link: {i}`)"),
+            ));
+        }
+        ([(i, from)], None) => {
+            return Err(bad(cmd, format!("{driven} is already driven by motion link {i} (from {from}): pass `link: {i}` to replace it")));
+        }
+        (several, _) => {
+            let named: Vec<String> = several.iter().map(|(i, from)| format!("{i} (from {from})")).collect();
+            return Err(bad(
+                cmd,
+                format!(
+                    "{driven} is already driven by motion links {}: delete all but one first (joint.delete with its `link`)",
+                    named.join(" and ")
+                ),
+            ));
+        }
     }
     // Check every upstream path, including designs saved with several drivers for one value.
     let mut pending = vec![(link.a, link.ia)];
