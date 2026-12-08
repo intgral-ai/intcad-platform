@@ -1358,6 +1358,15 @@ fn one_loop(tree: &Tree, id: u64, asm: &Assembly, linked: &BTreeSet<(u64, usize)
     Some((around, touches))
 }
 
+/// Whether the parts, where they are now, meet `joint` with the values it holds (measured at the
+/// joint, as a loop conflict is). A joint that can't be stepped through counts as met.
+fn met_where_placed(doc: &Document, tree: &Tree, joint: u64, vals: &Values) -> bool {
+    let (Some(j), Some(frames)) = (tree.joints.get(&joint), tree.frames.get(&joint)) else { return true };
+    let Some(want) = tree.step(joint, true, &occurrence_world(doc, j.a.occurrence), vals) else { return true };
+    let (dt, da) = mismatch(&mat_mul(&want, &frames.b), &mat_mul(&occurrence_world(doc, j.b.occurrence), &frames.b));
+    dt <= CONFLICT_MM && da <= CONFLICT_RAD
+}
+
 fn loop_joints(tree: &Tree, id: u64) -> Option<BTreeSet<u64>> {
     let j = tree.joints.get(&id)?;
     if j.a.occurrence == j.b.occurrence {
@@ -1940,56 +1949,95 @@ pub fn solve_holding(doc: &Document, st: &ModelState, held: &Held) -> Solution {
     solve_holding_with_analysis(doc, st, held, Analysis::DegreesOfFreedom)
 }
 
+/// One solve over a tree that leaves the `deferred` joints to close loops where it can, and the
+/// joints it would defer next (`defer`, worked out when `decide`): those of a loop that can't
+/// close that the parts' current places don't meet with the `start` values.
+struct Attempt<'a> {
+    sol: Solution,
+    vals: Values,
+    tree: Tree<'a>,
+    closing: Vec<u64>,
+    placed: BTreeMap<u64, Mat>,
+    dof: BTreeMap<u64, usize>,
+    defer: BTreeSet<u64>,
+}
+
+fn attempt<'a>(doc: &'a Document, st: &ModelState, held: &Held, start: &Values, deferred: &BTreeSet<u64>, decide: bool) -> Attempt<'a> {
+    let asm = &doc.assembly;
+    let mut sol = Solution::default();
+    let mut vals = start.clone();
+    let Built { tree, mut placed, closing, dof } = build_with_deferred(doc, st, &vals, &mut sol, deferred);
+    let mut stuck = BTreeSet::new();
+    if !closing.is_empty() {
+        (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
+        if !sol.values.is_empty() {
+            placed = tree.place(&vals);
+        }
+    }
+    // Past the loops the solver closes, nothing is deferred either.
+    let decide = decide && closing.len() <= MAX_CLOSING;
+    let closing_set: BTreeSet<u64> = closing.iter().copied().collect();
+    // Whether each loop joint is met where the parts are, found once however many loops share it.
+    let mut unmet: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut defer = BTreeSet::new();
+    for id in &closing {
+        let Some(j) = tree.joints.get(id) else { continue };
+        let (Some(ta), Some(tb)) = (placed.get(&j.a.occurrence), placed.get(&j.b.occurrence)) else { continue };
+        let (Some(want), Some(frames)) = (tree.step(*id, true, ta, &vals), tree.frames.get(id)) else { continue };
+        // Measured at the joint, where the loop solver closes it.
+        let (dt, da) = mismatch(&mat_mul(&want, &frames.b), &mat_mul(tb, &frames.b));
+        let why = if dt > CONFLICT_MM || da > CONFLICT_RAD {
+            format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees())
+        } else if stuck.contains(id) {
+            // The loop meets at the destination but would have to open on the way.
+            "the loop can't stay closed on the way to these values".into()
+        } else {
+            continue;
+        };
+        if let Some(members) = loop_joints(&tree, *id) {
+            if decide {
+                for m in members.iter().filter(|m| !closing_set.contains(m)) {
+                    if *unmet.entry(*m).or_insert_with(|| !met_where_placed(doc, &tree, *m, start)) {
+                        defer.insert(*m);
+                    }
+                }
+            }
+            sol.conflict_loops.insert(*id, members.iter().filter_map(|id| tree.joints.get(id).map(|j| j.name.clone())).collect());
+        }
+        sol.conflicts.push((j.id, j.name.clone(), why));
+    }
+    Attempt { sol, vals, tree, closing, placed, dof, defer }
+}
+
 /// Place occurrences and check constraints with the requested diagnostic work. Placement-only
 /// solves still close and check every loop, respect held values and limits, and report errors;
 /// they leave `Solution::dof` empty rather than returning the spanning tree's approximate count.
 pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
     let asm = &doc.assembly;
-    let mut deferred = BTreeSet::new();
-    let (mut sol, vals, tree, closing, mut placed, mut dof) = loop {
-        let mut sol = Solution::default();
-        let mut vals = joint_values(asm);
-        let Built { tree, mut placed, closing, dof } = build_with_deferred(doc, st, &vals, &mut sol, &deferred);
-        let mut stuck = BTreeSet::new();
-        if !closing.is_empty() {
-            (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
-            if !sol.values.is_empty() {
-                placed = tree.place(&vals);
+    let stored = joint_values(asm);
+    let none = BTreeSet::new();
+    let mut tried = attempt(doc, st, held, &stored, &none, held.is_empty());
+    // A joint in a loop that can't close, which the parts' current places don't meet, closes it
+    // instead of placing them: one just added, changed or unsuppressed (or saved unmet) then
+    // moves nothing and is the one reported. Driven values choose as a solve not driving them
+    // does, from where the drive started, so the pose a drive checks is the one it leaves.
+    let defer = if held.is_empty() {
+        std::mem::take(&mut tried.defer)
+    } else if tried.sol.conflicts.is_empty() {
+        BTreeSet::new()
+    } else {
+        let mut start = stored.clone();
+        for (&(id, i), &from) in held {
+            if let Some(slot) = start.get_mut(&id).and_then(|q| q.get_mut(i)) {
+                *slot = from;
             }
         }
-        let can_defer = held.is_empty() && deferred.is_empty();
-        let mut retry_without = BTreeSet::new();
-        for id in &closing {
-            let Some(j) = tree.joints.get(id) else { continue };
-            let (Some(ta), Some(tb)) = (placed.get(&j.a.occurrence), placed.get(&j.b.occurrence)) else { continue };
-            let (Some(want), Some(frames)) = (tree.step(*id, true, ta, &vals), tree.frames.get(id)) else { continue };
-            // Measured at the joint, where the loop solver closes it.
-            let (dt, da) = mismatch(&mat_mul(&want, &frames.b), &mat_mul(tb, &frames.b));
-            let why = if dt > CONFLICT_MM || da > CONFLICT_RAD {
-                format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees())
-            } else if stuck.contains(id) {
-                // The loop meets at the destination but would have to open on the way.
-                "the loop can't stay closed on the way to these values".into()
-            } else {
-                continue;
-            };
-            if let Some(members) = loop_joints(&tree, *id) {
-                if can_defer
-                    && let Some(latest) = asm.joints.iter().rev().find(|joint| members.contains(&joint.id))
-                    && !closing.contains(&latest.id)
-                {
-                    retry_without.insert(latest.id);
-                }
-                sol.conflict_loops.insert(*id, members.iter().filter_map(|id| tree.joints.get(id).map(|j| j.name.clone())).collect());
-            }
-            sol.conflicts.push((j.id, j.name.clone(), why));
-        }
-        if retry_without.is_empty() {
-            break (sol, vals, tree, closing, placed, dof);
-        }
-        // Incompatible new joints should close the loop, leaving its older joints to place the parts.
-        deferred = retry_without;
+        attempt(doc, st, &Held::new(), &start, &none, true).defer
     };
+    if !defer.is_empty() {
+        tried = attempt(doc, st, held, &stored, &defer, false);
+    }
+    let Attempt { mut sol, vals, tree, closing, mut placed, mut dof, .. } = tried;
     if analysis == Analysis::DegreesOfFreedom {
         if !closing.is_empty() {
             loop_dof(&tree, &closing, asm, &vals, &mut dof);

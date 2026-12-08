@@ -837,6 +837,8 @@ fn editing_or_unsuppressing_a_conflicting_second_planar_joint_turns_its_part_to_
     };
     planar(&mut s, "Top", [200.0, 50.0, 20.0], [200.0, 350.0, 0.0]);
     let on_top = values(&s, "Top");
+    let red = occ(&s, "Red");
+    let red_on_top = s.doc.occurrences.iter().find(|o| o.id == red).map(|o| o.transform);
     // The fronts point the same way: Side meets with Red turned a half turn on Top.
     let r = planar(&mut s, "Side", [200.0, 0.0, 10.0], [200.0, 0.0, 30.0]);
     assert_eq!(conflicts(&r), Some(0), "{r}");
@@ -847,9 +849,13 @@ fn editing_or_unsuppressing_a_conflicting_second_planar_joint_turns_its_part_to_
         let dx = Vec3::new(now[0].x - met[0].x, 0.0, 0.0);
         now.iter().zip(&met).all(|(p, q)| near(*p, *q + dx))
     };
-    // As a design saved before joint.create turned Red: Top's values from before Side.
+    // As a design saved before joint.create turned Red: Top's values from before Side, and Red
+    // where they placed it.
     if let Some(j) = s.doc_mut().assembly.joints.iter_mut().find(|j| j.name == "Top") {
         j.values = on_top;
+    }
+    if let (Some(o), Some(t)) = (s.doc_mut().occurrences.iter_mut().find(|o| o.id == red), red_on_top) {
+        o.transform = t;
     }
     let r = run(&mut s, "joint.solve", json!({}));
     assert_eq!(conflicts(&r), Some(1), "{r}");
@@ -1174,6 +1180,78 @@ fn an_impossible_closing_joint_reports_the_loop_and_keeps_all_part_poses() {
     }
     run(&mut s, "joint.delete", json!({"joint": "Rocker"}));
     assert_poses(&s);
+}
+
+/// Driving a loop that holds an impossible joint sweeps the same tree the solve after it keeps:
+/// the parts end where the sweep last checked them (contact on), and the one conflict names the
+/// impossible joint in the sweep, the drive's answer and the joint list.
+#[test]
+fn a_drive_past_an_impossible_joint_leaves_the_pose_its_sweep_checked() {
+    let (mut s, _, _) = four_bar();
+    run(&mut s, "joint.delete", json!({"joint": "Rocker"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type":"revolute", "name":"Rocker", "flip":true, "offset":3,
+            "a":{"occurrence":"Ground", "point":[45,0,0], "z":[0,0,1]},
+            "b":{"occurrence":"Rocker", "point":[45,0,0], "z":[0,0,1]}}),
+    );
+    run(&mut s, "contact.enable_all", json!({}));
+    let parts = ["Ground", "Crank", "Coupler", "Rocker"].map(|name| occ(&s, name));
+    let poses = |s: &Session| parts.map(|id| solidcraft_doc::joints::occurrence_world(&s.doc, id));
+    let crank = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Crank").map(|j| (j.id, j.values.first().copied().unwrap_or(0.0)));
+    let Some((id, from)) = crank(&s) else { panic!("no Crank joint") };
+    let start = s.scratch();
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 30}));
+    let Some((_, to)) = crank(&s) else { panic!("no Crank joint") };
+    assert!((to - from).abs() > 0.1, "the crank didn't turn: {driven}");
+    // The sweep's last check: the drive's start with the crank at the value it left, held from
+    // where it started, as joint.drive solves each step.
+    let mut checked = start;
+    if let Some(v) = checked.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.values.first_mut()) {
+        *v = to;
+    }
+    let sweep = super::place_holding(&mut checked, &std::collections::BTreeMap::from([((id, 0), from)]));
+    let (at, left) = (poses(&checked), poses(&s));
+    let worst = at.iter().flatten().flatten().zip(left.iter().flatten().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    assert!(worst < 1e-9, "the drive left the parts {worst} from where its sweep checked them: {driven}");
+    // A solve after it keeps them there.
+    let solved = run(&mut s, "joint.solve", json!({}));
+    let moved = left.iter().flatten().flatten().zip(poses(&s).iter().flatten().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    assert!(moved < 1e-9, "a solve after the drive moved the parts by {moved}: {solved}");
+    let listed = run(&mut s, "joint.list", json!({}));
+    let named = |r: &Value| r["conflicts"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str().map(String::from)).collect::<Vec<_>>();
+    assert_eq!(sweep.conflicts.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Rocker"], "the sweep");
+    for r in [&driven, &solved, &listed] {
+        assert_eq!(named(r), ["Rocker"], "{r}");
+    }
+}
+
+/// Edits `joint` of the four-bar so its loop can't close: every part stays where it was and the
+/// one conflict names the edited joint, in the edit's answer, a later solve and the joint list.
+fn assert_impossible_edit_keeps_poses(joint: &str) {
+    let (mut s, _, _) = four_bar();
+    let parts = ["Ground", "Crank", "Coupler", "Rocker"].map(|name| occ(&s, name));
+    let poses = |s: &Session| parts.map(|id| solidcraft_doc::joints::occurrence_world(&s.doc, id));
+    let before = poses(&s);
+    let edited = run(&mut s, "joint.edit", json!({"joint": joint, "offset": 3}));
+    for result in [edited, run(&mut s, "joint.solve", json!({})), run(&mut s, "joint.list", json!({}))] {
+        let after = poses(&s);
+        let worst = before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(worst < 1e-12, "editing {joint} changed a part transform by {worst}: {result}");
+        assert_eq!(result["conflicts"].as_array().map(Vec::len), Some(1), "{result}");
+        assert_eq!(result["conflicts"][0]["name"], joint, "{result}");
+    }
+}
+
+#[test]
+fn an_impossible_edit_to_the_closing_joint_keeps_all_part_poses_and_names_it() {
+    assert_impossible_edit_keeps_poses("Rocker pin");
+}
+
+#[test]
+fn an_impossible_edit_to_a_tree_joint_keeps_all_part_poses_and_names_it() {
+    assert_impossible_edit_keeps_poses("Crank pin");
 }
 
 /// A loop locked rigid can't move at all: driving its crank stops at once.
