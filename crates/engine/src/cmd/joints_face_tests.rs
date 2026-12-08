@@ -208,6 +208,104 @@ fn planar_face_joint_on_the_second_placement_preserves_its_origin_on_reopen() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A mate between two parts of a sub-assembly placed twice is a mate inside its definition: faces
+/// by name need no path, and faces picked through one placement's path are saved on the parts, as
+/// by name, so both placements carry it. Editing a side works the same way.
+#[test]
+fn internal_face_mate_in_a_repeated_subassembly_is_made_by_name_or_by_path() {
+    let fixture = || {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "Subassembly"}));
+        let first = sub["occurrence"].as_u64().unwrap();
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": sub["component"]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [9, 4, 10]}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        (s, [first, second], plate, pin)
+    };
+    let (mut probe, [_, second], plate, pin) = fixture();
+    let plate_top = face_name(&mut probe, "Plate", Vec3::new(10.0, 5.0, 4.0));
+    let pin_bottom = face_name(&mut probe, "Pin", Vec3::new(10.0, 5.0, 10.0));
+    assert!(!plate_top.is_empty() && !pin_bottom.is_empty());
+    let (pin_by_name, plate_by_name) = (json!({"occurrence": pin, "face": pin_bottom}), json!({"occurrence": plate, "face": plate_top}));
+    let (pin_by_path, plate_by_path) = (json!({"path": [second, pin], "face": [110, 5, 10]}), json!({"path": [second, plate], "face": [110, 5, 4]}));
+    for (how, a, b) in
+        [("by name", &pin_by_name, &plate_by_name), ("by path", &pin_by_path, &plate_by_path), ("by name and by path", &pin_by_name, &plate_by_path)]
+    {
+        let (mut s, placements, ..) = fixture();
+        let made = s.execute("joint.create", &json!({"name": "Seat", "type": "rigid", "flip": true, "a": a, "b": b}));
+        let made = made.unwrap_or_else(|e| panic!("{how}: {e}"));
+        assert_eq!(made["conflicts"], json!([]), "{how}: {made}");
+        assert_eq!(made["errors"], json!([]), "{how}: {made}");
+        let joint = &run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0];
+        for (side, leaf) in [("a", pin), ("b", plate)] {
+            assert_eq!(joint[side]["occurrence"], leaf, "{how}: {joint}");
+            assert_eq!(joint[side]["resolves"], true, "{how}: {joint}");
+            assert!(joint[side]["snap"]["path"].as_array().is_none_or(Vec::is_empty), "{how}: {joint}");
+        }
+        // The pin sits on the plate in both placements.
+        for placement in placements {
+            let (_, pin_at) = s.doc.path_placement(&[placement, pin]).unwrap();
+            let (_, plate_at) = s.doc.path_placement(&[placement, plate]).unwrap();
+            let bottom = solidcraft_doc::apply_point(&pin_at, Vec3::new(10.0, 5.0, 10.0));
+            let top = solidcraft_doc::apply_point(&plate_at, Vec3::new(10.0, 5.0, 4.0));
+            assert!(near(bottom, top), "{how}: placement {placement}: pin bottom {bottom:?}, plate top {top:?}");
+        }
+        let edited = s.execute("joint.edit", &json!({"joint": "Seat", "b": plate_by_name}));
+        assert!(edited.is_ok(), "{how}: {edited:?}");
+    }
+}
+
+/// A part of a sub-assembly placed twice mated to the sub-assembly's own body is a mate inside its
+/// definition too, through whichever placement the part is picked: both placements hold it.
+#[test]
+fn a_part_mated_to_its_subassemblys_own_body_through_either_placement_sits_on_it_in_both() {
+    let fixture = || {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "Subassembly"}));
+        let first = sub["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 3, "corner": [0, 0, 20]}));
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        for placement in [first, second] {
+            run(&mut s, "occurrence.ground", json!({"occurrence": placement, "grounded": true}));
+        }
+        (s, [first, second], plate)
+    };
+    let (mut probe, [first, second], plate) = fixture();
+    let plate_top = face_name(&mut probe, "Plate", Vec3::new(10.0, 5.0, 4.0));
+    let body_bottom = face_name(&mut probe, "Subassembly", Vec3::new(10.0, 5.0, 20.0));
+    assert!(!plate_top.is_empty() && !body_bottom.is_empty());
+    let picks = [
+        ("by name", json!({"occurrence": plate, "face": plate_top}), json!({"occurrence": first, "face": body_bottom})),
+        ("through the first placement", json!({"path": [first, plate], "face": [10, 5, 4]}), json!({"occurrence": first, "face": body_bottom})),
+        ("through the second placement", json!({"path": [second, plate], "face": [110, 5, 4]}), json!({"occurrence": second, "face": [110, 5, 20]})),
+    ];
+    for (how, a, b) in picks {
+        let (mut s, placements, _) = fixture();
+        let made = s.execute("joint.create", &json!({"name": "Seat", "type": "rigid", "flip": true, "a": a, "b": b}));
+        let made = made.unwrap_or_else(|e| panic!("{how}: {e}"));
+        assert_eq!(made["conflicts"], json!([]), "{how}: {made}");
+        assert_eq!(made["errors"], json!([]), "{how}: {made}");
+        let joint = &run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0];
+        assert_eq!(joint["a"]["occurrence"], plate, "{how}: {joint}");
+        for side in ["a", "b"] {
+            assert_eq!(joint[side]["resolves"], true, "{how}: {joint}");
+            assert!(joint[side]["snap"]["path"].as_array().is_none_or(Vec::is_empty), "{how}: {joint}");
+        }
+        // The plate's top sits on the body's bottom in both placements.
+        for placement in placements {
+            let (_, plate_at) = s.doc.path_placement(&[placement, plate]).unwrap();
+            let (_, body_at) = s.doc.path_placement(&[placement]).unwrap();
+            let top = solidcraft_doc::apply_point(&plate_at, Vec3::new(10.0, 5.0, 4.0));
+            let bottom = solidcraft_doc::apply_point(&body_at, Vec3::new(10.0, 5.0, 20.0));
+            assert!(near(top, bottom), "{how}: placement {placement}: plate top {top:?}, body bottom {bottom:?}");
+        }
+    }
+}
+
 #[test]
 fn nested_face_mate_keeps_the_selected_parent_and_full_path_after_reopen() {
     let mut s = Session::default();
@@ -273,7 +371,9 @@ fn nested_face_mate_keeps_the_selected_parent_and_full_path_after_reopen() {
     run(&mut s, "doc.open", json!({"path": path}));
     verify(&mut s);
     assert_eq!(s.doc.path_placement(&selected).unwrap().1, driven);
-    s.doc_mut().occurrences.retain(|p| p.id != leaf);
+    // Deleting Plate takes the path's last placement with it: the path no longer leads to a face.
+    run(&mut s, "component.delete", json!({"component": child["component"]}));
+    assert!(s.doc.occurrences.iter().all(|o| o.id != leaf));
     let lost = run(&mut s, "joint.inspect", json!({"joint": "Nested mate"}));
     let side = &lost["joints"][0]["b"];
     assert_eq!(side["occurrence_path"], json!(selected));

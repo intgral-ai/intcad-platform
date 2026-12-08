@@ -574,9 +574,7 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     if component_of(s, occurrence) != component {
         return Err(bad(cmd, format!("face `{name}` is not on that occurrence's component")));
     }
-    if what == "face" && occurrence != 0 {
-        super::component::occurrence_path(s, v, occurrence, cmd)?;
-    }
+    // A name is in the component's own coordinates, the same in every placement: it needs no path.
     let t = if occurrence == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, occurrence) };
     let inv = solidcraft_doc::mat_inverse(&t).ok_or_else(|| bad(cmd, "occurrence transform"))?;
     let x = x_param(s, v, component, &inv, cmd)?;
@@ -741,6 +739,55 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Two sides inside one placement of a sub-assembly make a mate inside its definition. A side
+/// picked through that placement's path is saved on its part, as a face by name is (its pick is in
+/// the part's own coordinates already), so every placement of the sub-assembly carries the mate
+/// and it does not move the placement it was picked through. A side on the sub-assembly's own body
+/// is in its definition too; the parts inside are placed through its first placement, so that side
+/// is found through the first placement as well.
+fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin) {
+    let anchor = |o: &JointOrigin| match &o.snap {
+        Snap::FaceCenter { path, .. } if !path.is_empty() => Some(o.occurrence),
+        _ => None,
+    };
+    // Is `o` inside the top-level placement `top`: picked through it, on its own body, or on a part
+    // within it?
+    let within = |o: &JointOrigin, top: u64| match anchor(o) {
+        Some(other) => other == top,
+        None => {
+            o.occurrence == top
+                || s.doc.occurrences.iter().find(|x| x.id == o.occurrence).is_some_and(|x| s.doc.inside_component(x.parent, component_of(s, top)))
+        }
+    };
+    let to_leaf = |o: &mut JointOrigin| {
+        if let Snap::FaceCenter { path, .. } = &mut o.snap
+            && let Some(leaf) = path.last().copied()
+        {
+            o.occurrence = leaf;
+            path.clear();
+        }
+    };
+    let (top_a, top_b) = (anchor(a), anchor(b));
+    let (inside_a, inside_b) = (top_a.is_some_and(|top| within(b, top)), top_b.is_some_and(|top| within(a, top)));
+    if inside_a {
+        to_leaf(a);
+    }
+    if inside_b {
+        to_leaf(b);
+    }
+    let top = if inside_a { top_a } else { top_b.filter(|_| inside_b) };
+    if let Some(top) = top
+        && let Some(first) = s.doc.occurrence_of(component_of(s, top)).map(|o| o.id)
+    {
+        for side in [a, b] {
+            let on_path = matches!(&side.snap, Snap::FaceCenter { path, .. } if !path.is_empty());
+            if side.occurrence == top && !on_path {
+                side.occurrence = first;
+            }
+        }
+    }
 }
 
 /// A joint's two origins on different occurrences (joint.create and joint.edit). Several parts as
@@ -960,8 +1007,9 @@ fn new_joint_name(s: &Session, p: &Value) -> String {
 fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.create";
     let kind = kind_param(p, cmd)?;
-    let a = origin_param(s, p.get("a"), cmd)?;
-    let b = origin_param(s, p.get("b"), cmd)?;
+    let mut a = origin_param(s, p.get("a"), cmd)?;
+    let mut b = origin_param(s, p.get("b"), cmd)?;
+    internal_sides(s, &mut a, &mut b);
     let id = s.doc_mut().allocate_id()?;
     let name = new_joint_name(s, p);
     let offset = match p.get("offset") {
@@ -1636,12 +1684,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     // The sides, read as joint.create reads them; a side left out keeps its place.
-    let a = p.get("a").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
-    let b = p.get("b").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
+    let mut a = p.get("a").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
+    let mut b = p.get("b").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
     let sides = a.is_some() || b.is_some();
     if sides {
         let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
-        check_sides(a.as_ref().unwrap_or(&j.a), b.as_ref().unwrap_or(&j.b), cmd)?;
+        let (mut new_a, mut new_b) = (a.clone().unwrap_or_else(|| j.a.clone()), b.clone().unwrap_or_else(|| j.b.clone()));
+        internal_sides(s, &mut new_a, &mut new_b);
+        check_sides(&new_a, &new_b, cmd)?;
+        if a.is_some() || new_a != j.a {
+            a = Some(new_a);
+        }
+        if b.is_some() || new_b != j.b {
+            b = Some(new_b);
+        }
     }
     let doc = s.doc_mut();
     let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };

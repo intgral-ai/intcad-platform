@@ -289,7 +289,8 @@ fn paste_new_named_face_origin_resolves_in_nested_parent_after_reopen() {
 }
 
 /// A joint inside the copy that ends on a face picked through the sub-assembly cannot keep its
-/// meaning under a parent component, so Paste New there refuses and the design is unchanged.
+/// meaning under a parent component, so Paste New there refuses and the design is unchanged. At
+/// the top level the copy's joint is on the copy's own face and drives the copy alone.
 #[test]
 fn paste_new_refuses_a_path_bound_joint_under_a_parent_component_and_changes_nothing() {
     let mut s = crate::Session::default();
@@ -299,12 +300,13 @@ fn paste_new_refuses_a_path_bound_joint_under_a_parent_component_and_changes_not
     run(&mut s, "occurrence.move", json!({"occurrence": plate["occurrence"], "translate": [10, 0, 0]}));
     let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": sub["component"]}));
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [19, 4, 4]}));
+    // joint.create saves a mate between two parts of the sub-assembly on the parts, so this joint
+    // is made as built on the sub-assembly's own placement, at the plate's face picked through it.
     run(
         &mut s,
-        "joint.create",
-        json!({"name": "Pin on plate", "type": "revolute",
-               "a": {"occurrence": pin["occurrence"], "point": [20, 5, 4]},
-               "b": {"occurrence": plate["occurrence"], "path": [sub["occurrence"], plate["occurrence"]], "face": [20, 5, 4]}}),
+        "joint.as_built",
+        json!({"name": "Pin on plate", "type": "revolute", "a": sub["occurrence"], "b": pin["occurrence"],
+               "at": {"path": [sub["occurrence"], plate["occurrence"]], "face": [20, 5, 4]}}),
     );
     let cabinet = run(&mut s, "component.create", json!({"name": "Cabinet", "parent": "root"}));
     let before = s.doc.clone();
@@ -313,7 +315,37 @@ fn paste_new_refuses_a_path_bound_joint_under_a_parent_component_and_changes_not
     assert_eq!(s.doc, before);
     let copy = run(&mut s, "component.paste_new", json!({"component": sub["component"], "parent": "root", "translate": [0, 50, 0]}));
     assert_eq!(copy["notices"], json!([]));
-    assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Pin on plate (2)"));
+
+    // The copy's joint is on the copy's plate, 50 mm along y from the original's face.
+    let inspect = |s: &mut crate::Session| run(s, "joint.inspect", json!({"joint": "Pin on plate (2)"}))["joints"][0].clone();
+    let at = |side: &Value| [0, 1, 2].map(|i| side["frame"]["origin"][i].as_f64().unwrap());
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    let on_the_copy = |joint: &Value| {
+        for side in ["a", "b"] {
+            assert_eq!(joint[side]["resolves"], true, "{side}: {joint}");
+            assert!(near(at(&joint[side]), [20.0, 55.0, 4.0]), "{side} is not on the copy's plate top: {joint}");
+        }
+    };
+    let joint = inspect(&mut s);
+    on_the_copy(&joint);
+    let path = &joint["a"]["occurrence_path"];
+    assert_eq!(path[0], copy["occurrence"], "{joint}");
+    let copied_plate = path[1].as_u64().unwrap();
+    assert!(s.doc.occurrences.iter().any(|o| o.id == copied_plate && Some(o.parent) == copy["component"].as_u64()), "{joint}");
+
+    // Driving it turns the copy's pin on the copy's plate (the copy starts free: grounded here, so
+    // the pin is what turns); the original stays where it was.
+    run(&mut s, "occurrence.ground", json!({"occurrence": copy["occurrence"], "grounded": true}));
+    let originals = |s: &crate::Session| {
+        [&sub, &plate, &pin].map(|v| s.doc.occurrences.iter().find(|o| Some(o.id) == v["occurrence"].as_u64()).unwrap().transform)
+    };
+    let still = originals(&s);
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Pin on plate (2)", "value": 90}));
+    assert_eq!((&driven["errors"], &driven["conflicts"], &driven["moved"]), (&json!([]), &json!([]), &json!(true)), "{driven}");
+    let joint = inspect(&mut s);
+    assert!((joint["values"][0]["value"].as_f64().unwrap() - 90.0).abs() < 1e-6, "{joint}");
+    on_the_copy(&joint);
+    assert_eq!(originals(&s), still);
 }
 
 #[test]

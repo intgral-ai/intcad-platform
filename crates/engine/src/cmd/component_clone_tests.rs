@@ -749,3 +749,58 @@ fn paste_new_of_a_mesh_import_with_one_label_on_all_objects_moves_the_copy_of_ea
     assert_eq!(corners(&s, part), lifted());
     assert_eq!(corners(&s, copied), lifted(), "{:?}", body_names(&s));
 }
+
+/// Paste New into a component placed twice, of a part that holds no face picked through a
+/// placement, needs no `parent_path`: the copy goes into the component, so into both of its
+/// placements, and is selected under the first.
+#[test]
+fn paste_new_into_a_component_placed_twice_goes_under_its_first_placement_without_a_parent_path() {
+    let mut s = Session::default();
+    let holder = run(&mut s, "component.create", json!({"name":"Holder"}));
+    let first = holder["occurrence"].as_u64().unwrap();
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence":first,"translate":[100,0,0]}))["occurrence"].as_u64().unwrap();
+    let part = run(&mut s, "component.create", json!({"name":"Part","parent":"root","grounded":false}))["component"].as_u64().unwrap();
+    box2(&mut s);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let pasted = s
+        .execute("component.paste_new", &json!({"component":part,"parent":holder["component"]}))
+        .unwrap_or_else(|e| panic!("Paste New asked for a placement nothing in the copy needs: {e}"));
+    let (copy, new) = (pasted["component"].as_u64().unwrap(), pasted["occurrence"].as_u64().unwrap());
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == new).map(|o| o.parent), holder["component"].as_u64());
+    let mut paths: Vec<Vec<u64>> = s.doc.placements().into_iter().filter(|(c, ..)| *c == copy).map(|(_, path, _)| path).collect();
+    paths.sort();
+    assert_eq!(paths, [vec![first, new], vec![second, new]]);
+    assert_eq!(s.selection, vec![crate::Sel::Occurrence { path: vec![first, new] }]);
+}
+
+/// A face picked through a sub-assembly of the copy is rebased onto the placement the copy goes
+/// under, so Paste New into a component placed twice asks which one (`parent_path`) and changes
+/// nothing; given one, the face's origin is under that placement.
+#[test]
+fn paste_new_into_a_component_placed_twice_asks_which_placement_for_a_face_path_in_the_copy() {
+    let mut s = Session::default();
+    let holder = run(&mut s, "component.create", json!({"name":"Holder"}));
+    let first = holder["occurrence"].as_u64().unwrap();
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence":first,"translate":[100,0,0]}))["occurrence"].as_u64().unwrap();
+    let bracket = run(&mut s, "component.create", json!({"name":"Bracket","parent":"root","grounded":false}));
+    let leaf = run(&mut s, "component.create", json!({"name":"Leaf","parent":bracket["component"],"grounded":false}));
+    run(&mut s, "solid.box", json!({"length":20,"width":10,"height":4,"corner":[0,0,0],"body_name":"LeafBody"}));
+    run(&mut s, "joint.origin", json!({"name":"Leaf top","path":[bracket["occurrence"],leaf["occurrence"]],"face":[10,5,4]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let before = s.doc.clone();
+    let paste = json!({"component":bracket["component"],"parent":holder["component"]});
+    let error = s.execute("component.paste_new", &paste).unwrap_err().to_string();
+    assert!(error.contains("parent_path"), "{error}");
+    assert_eq!(s.doc, before);
+
+    let mut paste = paste;
+    paste["parent_path"] = json!([second]);
+    let pasted = run(&mut s, "component.paste_new", paste)["occurrence"].as_u64().unwrap();
+    let origin = s.doc.assembly.origins.iter().find(|o| o.name == "Leaf top (2)").map(|o| o.origin.clone()).unwrap();
+    assert_eq!(origin.occurrence, second);
+    assert!(matches!(&origin.snap, solidcraft_doc::joints::Snap::FaceCenter { path, .. } if path.starts_with(&[second, pasted])), "{origin:?}");
+    let m = s.doc.origin_world(&s.model.state(), &origin).unwrap();
+    near(m[3][0], 110.0);
+    near(m[3][1], 5.0);
+    near(m[3][2], 4.0);
+}

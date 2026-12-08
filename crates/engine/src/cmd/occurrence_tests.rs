@@ -1430,6 +1430,115 @@ fn reparent_carries_a_face_sketch_made_through_another_placement_of_the_parent()
     assert_eq!(anchor.path, vec![child], "{anchor:?}");
 }
 
+/// A joint face picked through a sub-assembly keeps its path when a placement along it moves inside
+/// the same top-level placement, the one the joint moves. A move that would change that placement
+/// is refused, naming the records, and changes nothing.
+#[test]
+fn reparent_carries_joint_face_paths_or_refuses_a_move_that_changes_their_placement() {
+    let fixture = || {
+        let mut s = Session::default();
+        let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "corner": [-10, -10, -10]}));
+        let sub = run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "grounded": false}));
+        let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": sub["component"], "grounded": false}));
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": inner["component"], "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+        let frame = run(&mut s, "component.create", json!({"name": "Frame", "parent": "root", "grounded": false}));
+        let ids = |v: &Value| (v["component"].as_u64().unwrap(), v["occurrence"].as_u64().unwrap());
+        let ((sub_component, sub), (_, inner), (_, plate), (frame, _)) = (ids(&sub), ids(&inner), ids(&plate), ids(&frame));
+        let path = [sub, inner, plate];
+        run(&mut s, "joint.origin", json!({"name": "Top", "path": path, "face": [10, 5, 4]}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Seat", "type": "revolute", "flip": true,
+                   "a": {"occurrence": base, "point": [10, 5, -8]}, "b": {"path": path, "face": [10, 5, 4]}}),
+        );
+        (s, sub_component, sub, plate, frame)
+    };
+    let seat = |s: &mut Session| run(s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0]["b"].clone();
+    let at = |side: &Value| (0..3).map(|i| side["frame"]["origin"][i].as_f64().unwrap()).collect::<Vec<_>>();
+    let top = |s: &Session| {
+        let origin = s.doc.assembly.origins.iter().find(|o| o.name == "Top").unwrap().origin.clone();
+        let world = s.doc.origin_world(&s.model.state(), &origin).ok().map(|m| [m[3][0], m[3][1], m[3][2]]);
+        (origin, world)
+    };
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+
+    // Plate moves from Inner up into Sub: still inside Sub, so both paths follow it.
+    let (mut s, sub_component, sub, plate, _) = fixture();
+    let (side, (_, top_world)) = (seat(&mut s), top(&s));
+    assert_eq!(side["resolves"], true, "{side}");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": plate, "parent": sub_component}));
+    let moved = seat(&mut s);
+    assert_eq!(moved["occurrence_path"], json!([sub, plate]), "{moved}");
+    assert_eq!(moved["resolves"], true, "{moved}");
+    assert!(same(&at(&moved), &at(&side)), "the joint's face stays where it was: {moved} vs {side}");
+    let (origin, world) = top(&s);
+    assert!(matches!(&origin.snap, solidcraft_doc::joints::Snap::FaceCenter { path, .. } if path == &[sub, plate]), "{origin:?}");
+    assert_eq!(origin.occurrence, sub);
+    assert!(world.zip(top_world).is_some_and(|(w, t)| same(&w, &t)), "{world:?} vs {top_world:?}");
+
+    // Plate out to the design, or Sub into Frame: the top-level placement would change.
+    for what in ["plate to the design", "Sub into Frame"] {
+        let (mut s, _, sub, plate, frame) = fixture();
+        let before = s.doc.clone();
+        let params =
+            if what == "Sub into Frame" { json!({"occurrence": sub, "parent": frame}) } else { json!({"occurrence": plate, "parent": "root"}) };
+        let error = s.execute("occurrence.reparent", &params).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("joint `Seat`") && error.contains("joint origin `Top`"), "{what}: {error}");
+        assert_eq!(s.doc, before, "{what}");
+    }
+}
+
+/// A part moved up into a sub-assembly placed twice goes into its definition, so into both
+/// placements. A joint face picked through the second placement keeps that placement, though the
+/// move names the first, whether the sub-assembly sits in another component or in the design.
+#[test]
+fn reparent_into_a_repeated_parent_keeps_the_placement_a_joint_face_was_picked_through() {
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let at = |side: &Value| (0..3).map(|i| side["frame"]["origin"][i].as_f64().unwrap()).collect::<Vec<_>>();
+    for nested in [true, false] {
+        let mut s = Session::default();
+        let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 200, "width": 40, "height": 2, "corner": [-10, -10, -10]}));
+        let ids = |v: &Value| (v["component"].as_u64().unwrap(), v["occurrence"].as_u64().unwrap());
+        let holder = nested.then(|| ids(&run(&mut s, "component.create", json!({"name": "A", "parent": "root", "grounded": false}))));
+        let into = holder.map_or(json!("root"), |(c, _)| json!(c));
+        let sub = ids(&run(&mut s, "component.create", json!({"name": "Sub", "parent": into, "grounded": false})));
+        let inner = ids(&run(&mut s, "component.create", json!({"name": "Inner", "parent": sub.0, "grounded": false})));
+        let plate = ids(&run(&mut s, "component.create", json!({"name": "Plate", "parent": inner.0, "grounded": false})));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+        let mut copy = json!({"component": sub.0, "translate": [50, 0, 0]});
+        if let Some((holder, _)) = holder {
+            copy["parent"] = json!(holder);
+        }
+        let second = run(&mut s, "occurrence.copy", copy)["occurrence"].as_u64().unwrap();
+        let through =
+            |placement: u64, rest: &[u64]| holder.map(|(_, o)| o).into_iter().chain([placement]).chain(rest.iter().copied()).collect::<Vec<u64>>();
+        let picked = through(second, &[inner.1, plate.1]);
+        assert!(s.doc.path_placement(&picked).is_some(), "nested {nested}: {picked:?}");
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Seat", "type": "revolute", "flip": true,
+                   "a": {"occurrence": base, "point": [60, 5, -8]}, "b": {"path": picked, "face": [60, 5, 4]}}),
+        );
+        let seat = |s: &mut Session| run(s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0]["b"].clone();
+        let before = seat(&mut s);
+        assert_eq!(before["resolves"], true, "nested {nested}: {before}");
+        let moved = s.execute(
+            "occurrence.reparent",
+            &json!({"occurrence": plate.1, "parent": sub.0, "path": through(sub.1, &[inner.1, plate.1]), "parent_path": through(sub.1, &[])}),
+        );
+        assert!(moved.is_ok(), "nested {nested}: {moved:?}");
+        let after = seat(&mut s);
+        assert_eq!(after["occurrence_path"], json!(through(second, &[plate.1])), "nested {nested}: {after}");
+        assert_eq!(after["resolves"], true, "nested {nested}: {after}");
+        assert!(same(&at(&after), &at(&before)), "nested {nested}: the joint's face stays where it was: {after} vs {before}");
+    }
+}
+
 #[test]
 fn reparent_refuses_cycles_and_moves_out_of_a_named_instance() {
     let mut s = Session::default();
