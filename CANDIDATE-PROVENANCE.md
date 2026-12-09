@@ -92,3 +92,107 @@ exact upstream font revisions remain open, and the SELENE projection authority i
 reviewed Task 1 offline proof rather than stock-generator regeneration. No Server, cloud,
 network, signing, push, release, package or Client claim is made, and CI qualification is
 not claimed.
+
+## Ported upstream #16717 code sources (v4)
+
+- SolidCraft `6d37495a1be5290f518562f8b89548de5969ddff` (2026-11-14, public
+  `https://github.com/tangency-labs/solidcraft`, MIT OR Apache-2.0): the
+  `crates/doc/src/eval.rs` hunk and the three engine tests were carried
+  verbatim when the upstream Doc/test port landed. The later local routing
+  changes (offset refusal, freeform certification/refusal, exact To level,
+  contextual split refusal) are Intgral-authored; the original target body is
+  unchanged.
+- SolidCore `7074cf76ad01dd144ad89c2b4f1fe2d08f991050` (2026-11-14, public
+  `https://github.com/tangency-labs/solidcore`, Apache-2.0): the cap-plane and
+  curve-on-face predicates are in the proposed native fork. The strict
+  classifier is Intgral hardening, not upstream.
+- `crates/kernel/src/splitface.rs` duplicates upstream's cap predicate rather
+  than calling a native helper and calls the native strict curve-on-face entry
+  point; the `prism_part` decision is re-implemented (no `solidcore-ops` at this
+  pin) and is not claimed verbatim.
+- Buildability: the first Platform commit imports
+  `solidcore::topology::face::curve_on_strict`, absent at the committed pin
+  `b8847093`; the Platform branch therefore lands together with the native repin
+  and lock update. Each commit was verified locally with the path override to
+  the v4 native head.
+
+## Ported upstream #16717 — v5 on the r1 stack
+
+- SolidCraft `6d37495a1be5290f518562f8b89548de5969ddff` (MIT OR Apache-2.0):
+  the Doc hunk and three engine tests are carried verbatim in commit 2.
+  Later local routing changes (offset refusal, freeform certification, exact
+  To/From level, straddle check, second-distance refusal, typed split errors)
+  are Intgral-authored.
+- SolidCore `7074cf76a` (Apache-2.0) predicates are on the r1 native head;
+  Intgral's strict classifier is local hardening on the native v5 branch.
+- `prism_part` is re-implemented, not copied (no `solidcore-ops` at this pin).
+- Buildability: Platform commit 1 imports the strict native entry point, absent
+  at the pinned r1 head `16e9bd60`; it lands with the native v5 repin and lock
+  update. Local verification used a path replacement with the base Cargo.lock
+  restored; no pin or lock reference is committed.
+
+## v6 simplification
+
+- Direction and reach use the selected To face's exact bounding box projected on the extrusion
+  direction; the picked point only certifies that it lies on the trimmed face (checked
+  record-to-native numbering). A planar/slanted face whose bound reaches the start refuses; closed
+  analytic/freeform faces keep the picked-point sign because their picked patch can be one-sided
+  while their global bound spans the start. No public `KernelError` variant is added.
+- SMLib's pre-start and in-flight cancellation both use the canonical `"{call}: cancelled"`;
+  `KernelError::is_cancelled` classifies it and Doc passes it through.
+- A second distance on the certified route refuses any exact nonzero value.
+- The post-split section-span check and pick-point level are removed.
+- Platform commit 1 still needs the native v5/v6 repin; local verification uses a temporary path
+  override and the committed base `Cargo.lock` restored.
+
+## v7 upstream direction rule
+
+The certified route now uses upstream HEAD's exact crossing rule (SolidCraft `74e135a`
+`height_at`): exact crossings of the selected face by the line through the profile centre along the
+extrusion normal, first beyond tolerance on each side, chosen nearest the pick's exact level, with
+the further-along side winning a tie. The exact line/face query is the upstream `face_line_hits`
+piece (`cb91ccbf43`) implemented on this pin's existing surface/face line-intersection API in
+`smlib/src/core/line_hits.rs`; the checked record→native face mapping is used. Reach is start-relative
+along the chosen side. No display mesh, pick level or point sign decides direction. Refusals: no
+crossing, crossing within tolerance of start, equal opposite crossings, failed exact query.
+Square planar To/From keep the planar fast path; a non-square From face refuses; a square planar
+From face gives its exact plane level. Any nonzero second distance refuses exactly.
+Reach is a start-relative distance past both the selected face's and the whole body's exact bound
+on the chosen side. A caught panic in the stop race stays `Internal`; kernel face queries check the
+stop at their boundary because `with_body` carries no token.
+A sheet-metal partial-depth To face can be parallel to the extrusion and never be crossed by the
+centre line; sheet-metal documents keep upstream's legacy pick level for that route, preserving the
+existing partial-depth sheet regression, while the solid certified route refuses. This is a
+sheet-route compatibility exception, not a picked-point-sign rule for solids.
+
+## v8 review fixes
+
+- Certified travel is `sign(chosen_hit_level - start_level)`, computed after the within-tolerance
+  refusal, and that one value drives both the start-relative reach and the trim start/far
+  selection. The hit parameter's sign from the profile centre is no longer used.
+- The sheet exception is limited to the operation's sheet-machining target: the feature's
+  targets, else its participants, else the document's bodies when both are unnamed, tested
+  against `st.sheets`. It uses the certified pick level after the exact query succeeded with no
+  crossing of the selected face; it never calls the display-mesh `height_at` fallback.
+- `certify_point_on_face` passes `KernelError::Internal` and `is_cancelled()` through and gives
+  context only to ordinary geometry refusals.
+- `face_line_hits` errors for a missing face or a face without a surface, and still validates a
+  finite point and a non-zero finite direction. The debug print is removed.
+
+## v9 sheet-gate scope
+
+The no-crossing compatibility exception now asks the sheet module's existing eligibility rule,
+`crate::eval::more::any_eligible_sheet`: the feature's targets, else its participants, else its
+component's bodies, with `"*"` resolved, and any of those is a sheet body. This is separate from
+tool grouping: the tapered and non-To paths keep their original `sheet` flags, byte-identical to
+`4ec32c98`.
+
+No model marker links the `TrimWitness` `NewBody` to the later sheet intersect; it is a standalone
+NewBody in a session cloned before that feature. The To face owner `CurvedRoof` is a joined solid,
+not a sheet body, so the "To face owner is a sheet" fallback would not preserve the byte-unchanged
+regression. The criterion used is therefore the existing component-scoped eligibility: the
+witness's component contains the sheet, making it a default target; the same rule rejects an
+unnamed solid operation in a sheet-free component and an unnamed NewBody to a solid face whose
+sheet is in another component.
+
+A non-finite direction fixture is added to the exact line/face query test.
