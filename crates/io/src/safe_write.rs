@@ -7,6 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The backup of a file written with `backup: true`.
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -15,12 +16,105 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Tells apart the temporary files one process makes for the same destination, whatever the clock
+/// says: two threads saving one file in the same tick would otherwise pick the same name, and the
+/// second would fail before the destination existed.
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn temp_beside(path: &Path, tag: &str) -> PathBuf {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    path.with_file_name(format!(".{name}.{tag}.{}.{nanos}.tmp", std::process::id()))
+    #[cfg(test)]
+    if let Some(name) = tests::NEXT_TEMP_NAME.with(|names| names.borrow_mut().pop()) {
+        return name;
+    }
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    temp_name(path, tag, std::process::id(), sequence)
 }
 
+/// The name of the temporary file beside `path`, for the process `pid` and sequence value
+/// `sequence`. The tag names the purpose for callers but stays out of the name.
+///
+/// The bound is enforced by the fields, for every pid and sequence: a u32 is at most 7 base-36
+/// digits and a u64 at most 13, so the name is at most `name + 7 + 13 + 7` bytes. The old
+/// `.{name}.{tag}.{pid}.{9-digit nanos}.tmp` was at most `name + tag + 10 + 9 + 8`, and a tag is
+/// never empty, so a temporary name never outgrows what a destination's save allowed before.
+/// Every name still begins with `.<file>.` and ends with `.tmp`, so leftovers of older and newer
+/// versions are still found beside the file.
+fn temp_name(path: &Path, _tag: &str, pid: u32, sequence: u64) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    path.with_file_name(format!(".{name}.{}.{}.tmp", base36(u64::from(pid)), base36(sequence)))
+}
+
+/// The value in base 36 (`0`-`9`, `a`-`z`): the shortest alphabet in which a u32 pid (7 digits)
+/// and a u64 sequence (13 digits) together fill the room the old name gave the pid and the clock.
+fn base36(mut value: u64) -> String {
+    const DIGITS: [char; 36] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
+        's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    ];
+    let mut digits = ['0'; 13];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = DIGITS[(value % 36) as usize];
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    digits[at..].iter().collect()
+}
+
+/// Names tried for one temporary file before the save fails: a leftover of a crashed process
+/// whose id this process has since been given can hold the first few.
+const TEMP_NAME_ATTEMPTS: usize = 16;
+
+/// Create a new temporary file beside `path` under a fresh name. A name already taken by a
+/// leftover is tried again, a bounded number of times; every other failure goes straight back.
+/// Publication is never retried here: replacement writes rename their temporary file over the
+/// destination, `create_atomic` hard-links it into place, and only then can an existing destination
+/// refuse the save. Running out of names is therefore never the destination's `AlreadyExists`: it
+/// reports `Other` with the destination, the last temporary file tried and the last OS error, so a
+/// caller that treats an existing destination as success cannot mistake it for one.
+fn open_temp(path: &Path, tag: &str) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut taken = None;
+    for _ in 0..TEMP_NAME_ATTEMPTS {
+        let tmp = temp_beside(path, tag);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => taken = Some((tmp, error)),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(match taken {
+        Some((tmp, error)) => std::io::Error::other(format!(
+            "{}: no unused temporary name beside it in {TEMP_NAME_ATTEMPTS} attempts (last tried {}: {error})",
+            path.display(),
+            tmp.display()
+        )),
+        None => std::io::Error::other(format!("{}: no unused temporary name", path.display())),
+    })
+}
+
+/// Write `bytes` into a fresh temporary file beside `path`, flushed to disk, and return its name.
+/// When writing fails its partial temporary file is removed as far as the file system allows, so a
+/// failed save leaves no copy, complete or partial, in place of the destination.
+fn write_temp(path: &Path, tag: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let (tmp, mut file) = open_temp(path, tag)?;
+    let result = file.write_all(bytes).and_then(|_| flush(&file));
+    drop(file);
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
+/// Create a file at `path` (never replacing one) and write `bytes` into it, flushed. Only the
+/// Windows rename test uses this directly; saves go through [`write_temp`] or [`open_temp`],
+/// which pick an unused temporary name.
+#[cfg(all(test, windows))]
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(bytes)?;
@@ -187,11 +281,7 @@ fn open_to_flush(path: &Path) -> std::io::Result<fs::File> {
 
 fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> std::io::Result<()> {
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
-    let tmp = temp_beside(path, "new");
-    if let Err(e) = write_synced(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let tmp = write_temp(path, "new", bytes)?;
     keep_permissions(&permissions, &tmp);
     if stop == Some(Step::TempWritten) {
         return Ok(());
@@ -206,13 +296,15 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> s
     };
     if backup && !linked && path.is_file() {
         // Copy (not move) the old file, so the target exists at every moment.
-        let old = fs::read(path);
-        let bak_tmp = temp_beside(path, "bak");
-        let r = old
-            .and_then(|old| write_synced(&bak_tmp, &old))
-            .map(|_| keep_permissions(&permissions, &bak_tmp))
-            .and_then(|_| replace_synced(&bak_tmp, &backup_path(path)));
-        if let Err(e) = r {
+        let bak_tmp = match fs::read(path).and_then(|old| write_temp(path, "bak", &old)) {
+            Ok(bak_tmp) => bak_tmp,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        keep_permissions(&permissions, &bak_tmp);
+        if let Err(e) = replace_synced(&bak_tmp, &backup_path(path)) {
             let _ = fs::remove_file(&bak_tmp);
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -264,11 +356,7 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     if there.as_ref().is_some_and(|m| !m.is_file()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
     }
-    let tmp = temp_beside(path, "new");
-    if let Err(e) = write_synced(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let tmp = write_temp(path, "new", bytes)?;
     keep_permissions(&there.map(|m| m.permissions()), &tmp);
     // A rename replaces the name itself, so a link put there since the check above goes, and the
     // file it pointed to stays as it was.
@@ -291,9 +379,8 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         return crate::vfs::write(&name, bytes);
     }
-    let tmp = temp_beside(path, "create");
     // Only remove a temporary file that this invocation successfully created.
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let (tmp, mut file) = open_temp(path, "create")?;
     let result = file.write_all(bytes).and_then(|_| flush(&file));
     drop(file);
     let result = result.and_then(|_| fs::hard_link(&tmp, path));
@@ -332,6 +419,11 @@ mod tests {
         /// This thread's saves find hard links refused ([`link_backup`]), as on a FAT drive: the
         /// backup is copied, exactly as it is there.
         pub(super) static LINKS_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+        /// The names [`temp_beside`] returns next, in turn, taking the place of names a crashed
+        /// process would have left behind, so a test can put leftovers exactly where the next
+        /// attempts look.
+        pub(super) static NEXT_TEMP_NAME: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// A new, empty folder of its own for one test (nothing in it is removed).
@@ -581,6 +673,182 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Every save of one file gets its own temporary name, even several in the same clock tick:
+    /// before, the name held only the process id and the clock, so two threads picked one name and
+    /// the second failed before the destination existed. The process sequence tells them apart.
+    #[test]
+    fn temporary_names_are_distinct_and_still_look_like_leftovers() {
+        let d = dir("temp-names");
+        let p = d.join("a.solidcraft");
+        let first = temp_beside(&p, "new");
+        let second = temp_beside(&p, "new");
+        assert_ne!(first, second, "two saves must not name the same temporary file");
+        for name in [&first, &second] {
+            let name = name.file_name().unwrap().to_string_lossy().to_string();
+            assert!(name.starts_with(".a.solidcraft.") && name.ends_with(".tmp"), "{name}");
+            assert!(name.contains(&base36(u64::from(std::process::id()))), "{name} names the process in base 36");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Creators whose first temporary name is taken by a leftover still publish exactly one whole
+    /// file: the retry finds a free name, and the creators that lose lose only to the destination
+    /// the winner published. Each creator checks its own failure, so a failure from a temporary
+    /// name (now a different kind) can never pass as the destination's.
+    #[test]
+    fn creators_that_collide_on_a_temporary_name_publish_exactly_one_file() {
+        const CREATORS: usize = 8;
+        let d = dir("create-collision");
+        let p = d.join("render.png");
+        // The single name the old naming would give every creator at once: a leftover of a creator
+        // that crashed before publishing, which every creator here tries first.
+        let taken = d.join(format!(".render.png.create.{}.0.tmp", std::process::id()));
+        fs::write(&taken, b"left by a creator that crashed before it published").unwrap();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(CREATORS));
+        let workers: Vec<_> = (0..CREATORS)
+            .map(|i| {
+                let gate = std::sync::Arc::clone(&gate);
+                let p = p.clone();
+                let taken = taken.clone();
+                std::thread::spawn(move || {
+                    NEXT_TEMP_NAME.with(|n| n.borrow_mut().push(taken));
+                    gate.wait();
+                    let result = create_atomic(&p, format!("image {i}").as_bytes());
+                    if let Err(error) = &result {
+                        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "only the published destination refuses a creator: {error}");
+                        assert!(p.is_file(), "the destination is there when it refuses a creator: {error}");
+                    }
+                    result
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "exactly one creator publishes");
+        let bytes = fs::read(&p).unwrap();
+        assert!((0..CREATORS).any(|i| bytes == format!("image {i}").as_bytes()), "{bytes:?}");
+        fs::remove_file(&taken).unwrap();
+        assert!(stale_temps(&p).is_empty(), "every creator removes its own temporary file");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A temporary name taken by a leftover (a process that crashed, whose id this process now
+    /// has) is not the save's failure: a fresh name is tried, and the leftover keeps its bytes.
+    #[test]
+    fn a_leftover_at_the_next_temporary_name_is_skipped_and_left_alone() {
+        let d = dir("create-retry");
+        let p = d.join("render.png");
+        let foreign = temp_beside(&p, "create");
+        fs::write(&foreign, b"left by a crashed process").unwrap();
+        NEXT_TEMP_NAME.with(|n| n.borrow_mut().push(foreign.clone()));
+        create_atomic(&p, b"the complete image").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"the complete image");
+        assert_eq!(fs::read(&foreign).unwrap(), b"left by a crashed process", "the leftover is neither overwritten nor removed");
+        assert_eq!(stale_temps(&p), [foreign], "only the leftover stays");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The bounded retry must not report running out of temporary names as the destination's
+    /// `AlreadyExists`: `candidate::pin` takes an existing destination as "already pinned", so it
+    /// would report a pin that is not there. With every name taken, the pin fails and none exists.
+    #[test]
+    fn exhausted_temporary_names_are_not_reported_as_an_existing_destination() {
+        let d = dir("pin-exhaust");
+        let root = d.join("candidates");
+        fs::create_dir_all(&root).unwrap();
+        let id = "cand-pin-exhausted";
+        let pid = std::process::id();
+        let mut names = Vec::new();
+        for attempt in 0..TEMP_NAME_ATTEMPTS {
+            let name = root.join(format!(".{id}.pin.create.{pid}.{attempt}.tmp"));
+            fs::write(&name, b"left by a crashed process").unwrap();
+            names.push(name);
+        }
+        NEXT_TEMP_NAME.with(|n| *n.borrow_mut() = names.clone());
+        let error = crate::candidate::pin(&root, id).unwrap_err();
+        assert!(!crate::candidate::is_pinned(&root, id), "no pin is published: {error}");
+        assert!(error.to_string().contains("no unused temporary name"), "{error}");
+        assert!(error.to_string().contains(&root.join(format!("{id}.pin")).display().to_string()), "names the destination: {error}");
+        assert!(error.to_string().contains(&names[0].display().to_string()), "names the last temporary file tried: {error}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Running out of temporary names is its own `Other` error, never the destination's
+    /// `AlreadyExists`, and it says which destination, which temporary file and which OS error.
+    #[test]
+    fn exhausted_temporary_names_report_their_own_error_kind() {
+        let d = dir("create-exhaust");
+        let p = d.join("render.png");
+        let mut names = Vec::new();
+        for attempt in 0..TEMP_NAME_ATTEMPTS {
+            let name = d.join(format!(".render.png.create.{}.exhaust-{attempt}.tmp", std::process::id()));
+            fs::write(&name, b"left by a crashed process").unwrap();
+            names.push(name);
+        }
+        NEXT_TEMP_NAME.with(|n| *n.borrow_mut() = names.clone());
+        let error = create_atomic(&p, b"the complete image").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+        assert!(!p.exists(), "no destination is published: {error}");
+        assert!(error.to_string().contains(&p.display().to_string()), "names the destination: {error}");
+        assert!(error.to_string().contains(&names[0].display().to_string()), "names the last temporary file tried: {error}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Every tag the crate uses, every process id and every sequence value: the temporary name
+    /// never outgrows the old `.{name}.{tag}.{pid}.{9-digit nanos}.tmp`. The basename is chosen so
+    /// the old worst case is exactly the 255-byte component limit for the shortest tag.
+    #[test]
+    fn every_temporary_name_fits_the_old_nine_digit_clock_worst_case() {
+        const TAGS: [&str; 3] = ["new", "bak", "create"];
+        let d = dir("temp-name-bound");
+        let shortest_tag = TAGS.iter().map(|tag| tag.len()).min().unwrap();
+        let name_len = 255 - (1 + 1 + shortest_tag + 1 + 10 + 1 + 9 + 4);
+        let dest = d.join("a".repeat(name_len));
+        for tag in TAGS {
+            let old_worst = 1 + name_len + 1 + tag.len() + 1 + 10 + 1 + 9 + 4;
+            assert_eq!(old_worst, 255 + (tag.len() - shortest_tag), "old worst case for {tag}");
+            for pid in [0, u32::MAX] {
+                for sequence in [0, 999_999_999, 1_000_000_000, u64::MAX] {
+                    let tmp = temp_name(&dest, tag, pid, sequence);
+                    let name = tmp.file_name().unwrap().to_string_lossy().to_string();
+                    assert!(
+                        name.len() <= old_worst,
+                        "{name} ({} bytes) outgrows the old {old_worst} for tag {tag}, pid {pid}, sequence {sequence}",
+                        name.len()
+                    );
+                    assert!(name.len() <= 255, "{name} ({} bytes) outgrows a 255-byte component", name.len());
+                    assert!(name.starts_with(&format!(".{}.", "a".repeat(name_len))), "{name}");
+                    assert!(name.ends_with(".tmp"), "{name}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The same longest legal destination is really published where the filesystem allows its
+    /// names. A folder with a shorter component limit is left out rather than assumed to behave.
+    #[test]
+    fn create_atomic_publishes_a_destination_whose_temporary_name_is_near_the_limit() {
+        let d = dir("create-long-name");
+        let shortest_tag = ["new", "bak", "create"].iter().map(|tag| tag.len()).min().unwrap();
+        let name_len = 255 - (1 + 1 + shortest_tag + 1 + 10 + 1 + 9 + 4);
+        let p = d.join("b".repeat(name_len));
+        let refuses_names = |error: &std::io::Error| error.kind() == std::io::ErrorKind::InvalidFilename || error.raw_os_error() == Some(36);
+        // A folder that refuses a 255-byte component has a shorter limit than the name bound this
+        // test relies on; any other refusal is a failure.
+        let probe = d.join("c".repeat(255));
+        if let Err(error) = fs::write(&probe, b"probe") {
+            assert!(refuses_names(&error), "a 255-byte name was refused: {error}");
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        fs::remove_file(&probe).unwrap();
+        match create_atomic(&p, b"the complete image") {
+            Ok(()) => assert_eq!(fs::read(&p).unwrap(), b"the complete image"),
+            Err(error) => panic!("the folder accepted a 255-byte name, so the temporary name must fit: {error}"),
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A network share (SMB on macOS) refuses the drive flush `sync_all` asks for with "Operation
