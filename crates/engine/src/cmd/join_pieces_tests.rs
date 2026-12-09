@@ -195,40 +195,64 @@ fn a_tangent_cyl_sphere_join_is_apart_and_leaves_the_document_unchanged() {
     assert_eq!(after.body_counter, before_body_counter);
     assert_eq!(after.sketches.len(), before_sketches);
     assert_eq!(&after.reserved_body_names, &before.reserved_body_names);
-    // Continue modeling, undo and save after the refusal.
+    // Continue modeling, undo and save after the point-contact Join.
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "join", "targets": ["Base"]}));
     run(&mut s, "edit.undo", json!({}));
     let path = std::env::temp_dir().join(format!("sc-cyl-sphere-{}.solidcraft", std::process::id()));
     run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
-    assert!(path.is_file(), "the document saves after the refusal");
+    assert!(path.is_file(), "the document saves after the point-contact Join");
     let _ = std::fs::remove_file(path);
 }
 
-/// A Join that really fails (an invalid construction) leaves the document unchanged, and
-/// modeling, undo and saving still work afterwards. No native boolean refusal remains in
-/// the join fixture set after WR-727: this control covers the failure path with an invalid
-/// tool, not a geometry refusal.
+/// A valid tool with an explicitly missing target fails the Join command: the tool builds,
+/// the command returns the specific invalid-target error, and the serialized document,
+/// undo/redo history and selection are unchanged.
 #[test]
 fn a_failed_join_leaves_the_document_unchanged() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [22.5, 12.5, 2.5], "axis": [1, 0, 0], "radius": 11.25, "height": 5, "body_name": "Base"}));
-    let before = s.model.state();
-    let before_names: Vec<String> = before.bodies.iter().map(|b| b.name.clone()).collect();
-    let before_threads = before.threads.len();
-    let before_body_counter = before.body_counter;
-    let before_sketches = before.sketches.len();
-    let failing = vec![("solid.sphere".to_string(), json!({"center": [10, 2.5, 0], "radius": 0.0, "operation": "join", "targets": ["Base"]}))];
-    assert_eq!(addition(&s, &failing, false), None, "an invalid tool makes the Join fail");
-    let after = s.model.state();
-    assert_eq!(after.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), before_names);
-    assert_eq!(after.threads.len(), before_threads);
-    assert_eq!(after.body_counter, before_body_counter);
-    assert_eq!(after.sketches.len(), before_sketches);
-    assert_eq!(&after.reserved_body_names, &before.reserved_body_names);
-    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "join", "targets": ["Base"]}));
-    run(&mut s, "edit.undo", json!({}));
-    let path = std::env::temp_dir().join(format!("sc-failed-join-{}.solidcraft", std::process::id()));
+    s.selection = vec![crate::Sel::Body { name: "Base".into() }];
+    let params = json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "join", "targets": ["Missing"]});
+    // The tool itself builds: the same box with New Body succeeds.
+    let mut probe = s.scratch();
+    run(&mut probe, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "new"}));
+    let doc_before = serde_json::to_vec(&*s.doc).expect("serialize the document");
+    let undo_before = s.undo.len();
+    let redo_before = s.redo.len();
+    let selection_before = s.selection.clone();
+    let err = s.execute("solid.box", &params).expect_err("the missing target must fail the Join");
+    assert!(err.to_string().contains("`targets` must list existing bodies"), "specific Join error: {err}");
+    assert_eq!(serde_json::to_vec(&*s.doc).expect("serialize the document"), doc_before, "document bytes unchanged");
+    assert_eq!(s.undo.len(), undo_before, "undo history unchanged");
+    assert_eq!(s.redo.len(), redo_before, "redo history unchanged");
+    assert_eq!(s.selection, selection_before, "selection unchanged");
+    assert!(!s.selection.is_empty(), "selection is still nonempty");
+}
+
+/// The committed tangent Cylinder/Sphere Join saves and reopens: both bodies keep their names,
+/// one lump each, and their volumes.
+#[test]
+fn a_tangent_cyl_sphere_join_round_trips_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [22.5, 12.5, 2.5], "axis": [1, 0, 0], "radius": 11.25, "height": 5, "body_name": "Base"}));
+    run(&mut s, "solid.sphere", json!({"center": [10, 2.5, 0], "radius": 12.5, "operation": "join", "targets": ["Base"]}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let lumps: Vec<usize> = s.model.state().bodies.iter().map(|b| b.body.lumps().map_or(99, |l| l.len())).collect();
+    let volumes: Vec<Option<f64>> = s.model.state().bodies.iter().map(|b| b.body.volume_at(0.01)).collect();
+    let path = std::env::temp_dir().join(format!("sc-cyl-sphere-round-trip-{}.solidcraft", std::process::id()));
     run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
-    assert!(path.is_file(), "the document saves after a failed Join");
+    assert!(path.is_file(), "the joined document saves");
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let state = reopened.model.state();
+    assert_eq!(state.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), names, "body names after reopen");
+    assert_eq!(state.bodies.iter().map(|b| b.body.lumps().map_or(99, |l| l.len())).collect::<Vec<_>>(), lumps, "lump counts after reopen");
+    for (before, now) in volumes.iter().zip(state.bodies.iter().map(|b| b.body.volume_at(0.01))) {
+        if let (Some(before), Some(now)) = (before, now) {
+            assert!((before - now).abs() <= 1e-6 * before.abs().max(1.0), "volume after reopen: {before} -> {now}");
+        } else {
+            assert_eq!(before, &now, "volume availability after reopen");
+        }
+    }
     let _ = std::fs::remove_file(path);
 }
