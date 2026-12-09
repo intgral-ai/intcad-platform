@@ -5315,7 +5315,8 @@ fn feature_tools_with_constructor(
             // A negative distance flips the side.
             let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
             // A resolved To gives a signed one-sided reach unless a second distance is set.
-            // The legacy curved trim uses the whole body, not the selected face's trim.
+            // The bounded cylindrical cut has one prism tool and a single-loop wall; anything
+            // else still refuses rather than falling back to another wall or a fixed distance.
             if *operation == Operation::Cut
                 && thin.is_none()
                 && extent.distance2.is_none()
@@ -5330,17 +5331,45 @@ fn feature_tools_with_constructor(
                 && !tst.sheets.iter().any(|sheet| sheet.body == target.name)
             {
                 return Err(DocError::Invalid(
-                    "cuts to cylindrical faces with multiple trim loops are not supported; select a different face or use a fixed cut distance".into(),
+                    "cuts to cylindrical faces with multiple trim loops are not supported; select a different face or use a fixed cut distance"
+                        .into(),
                 ));
             }
+            let cylinder_cut =
+                if *operation == Operation::Cut && thin.is_none() && extent.distance2.is_none() && to_offset == 0.0 && !extent.through_all {
+                    to_face.filter(|(bi, fi)| {
+                        let Some(target) = tst.bodies.get(*bi) else { return false };
+                        let Some(face) = target.body.record().faces.get(*fi) else { return false };
+                        matches!(face.surface, Surface::Cylinder { .. })
+                            && face.loops.len() == 1
+                            && !target.body.is_mesh()
+                            && target.is_closed()
+                            && !tst.sheets.iter().any(|sheet| sheet.body == target.name)
+                    })
+                } else {
+                    None
+                };
             // To a curved (or slanted) face: run right through the target body, then keep what
             // lies before its surface (the tool less the body, the piece at the start).
             let curved = curved_face(&tst, to_face, Some(n));
             if let Some(bi) = curved
                 && let Some(tb) = tst.bodies.get(bi)
             {
-                let m = tb.mesh();
-                let hs: Vec<f64> = m.positions.iter().map(|q| (*q - ss.plane.origin).dot(n) - off).collect();
+                // The bounded cylindrical route extends the trial tool with the target's exact
+                // B-rep outline, never its display mesh. Other curved targets keep the legacy
+                // conservative mesh reach.
+                let hs: Vec<f64> = if cylinder_cut.is_some() {
+                    let b = tb.body.outline_bounds();
+                    (0..8)
+                        .map(|k| {
+                            let pick = |bit: usize, lo: f64, hi: f64| if k & bit == 0 { lo } else { hi };
+                            Vec3::new(pick(1, b.min.x, b.max.x), pick(2, b.min.y, b.max.y), pick(4, b.min.z, b.max.z))
+                        })
+                        .map(|q| (q - ss.plane.origin).dot(n) - off)
+                        .collect()
+                } else {
+                    tb.mesh().positions.iter().map(|q| (*q - ss.plane.origin).dot(n) - off).collect()
+                };
                 let margin = tb.body.size() * 0.05 + 1.0;
                 if hi > 0.0 {
                     hi = hs.iter().cloned().fold(hi, f64::max) + margin;
@@ -5373,7 +5402,14 @@ fn feature_tools_with_constructor(
                     tools = vec![Traced::step(one, &tools.iter().collect::<Vec<_>>())];
                 }
             }
-            if let Some(tb) = curved.and_then(|bi| tst.bodies.get(bi)) {
+            if let Some((bi, fi)) = cylinder_cut
+                && tools.len() == 1
+                && let Some(tb) = tst.bodies.get(bi)
+            {
+                // One prism, the resolved (body,face), exact cap provenance and checked
+                // history. An inconclusive proof refuses this cut: no legacy fallback.
+                tools = vec![trim_prism_to_cylinder(&tools[0], tb, fi, d < 0.0, off, &ss.plane, n)?];
+            } else if let Some(tb) = curved.and_then(|bi| tst.bodies.get(bi)) {
                 let start = if hi > 0.0 { lo + off } else { hi + off };
                 tools = trim_to_body(tools, tb, |q: Vec3| ((q - ss.plane.origin).dot(n) - start).abs())?;
             }
@@ -7020,6 +7056,66 @@ fn trim_to_body(tools: Vec<Traced>, target: &ModelBody, dist_to_start: impl Fn(V
         return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
     }
     Ok(out)
+}
+
+/// A one-prism Cut to the resolved bounded circular cylindrical face: split the trial
+/// prism by that exact face, keep the unique part inheriting the construction start cap
+/// and carry its checked history over the prism. The start cap is identified by the
+/// exact construction planes; inconclusive proofs
+/// refuse rather than fall back.
+fn trim_prism_to_cylinder(
+    tool: &Traced,
+    target: &ModelBody,
+    face: usize,
+    start_is_end: bool,
+    start_level: f64,
+    plane: &Plane,
+    normal: Vec3,
+) -> Result<Traced> {
+    use solidcore_record::brep::{Curve, Loop, Surface};
+    use solidcraft_kernel::history::BodyHistory;
+
+    let body = &tool.body;
+    let record = body.record();
+    if body.history().is_none() || (record.faces.len(), record.edges.len(), record.vertices.len()) != (6, 12, 8) {
+        return Err(DocError::Invalid("the extrusion tool is not one checked rectangular prism".into()));
+    }
+    // Exact construction caps: the two opposing planar faces square to the sketch
+    // normal, each one four-line loop. No mesh, builder tag or requested stop is
+    // used; the kernel proof checks the full prism and its signed travel next.
+    let mut caps: Vec<(u32, f64)> = Vec::new();
+    for (i, f) in record.faces.iter().enumerate() {
+        let Surface::Plane { origin, u_axis, v_axis } = f.parameters() else { continue };
+        let cap_normal = Vec3::new(u_axis[0], u_axis[1], u_axis[2]).cross(Vec3::new(v_axis[0], v_axis[1], v_axis[2]));
+        if cap_normal.normalized().is_none_or(|c| c.cross(normal).len() > 1e-9) {
+            continue;
+        }
+        let [Loop::Edges { edges }] = f.loops.as_slice() else {
+            return Err(DocError::Invalid("the tool's cap is not one four-line loop".into()));
+        };
+        if edges.len() != 4 || edges.iter().any(|u| !matches!(record.edges[u.edge as usize].parameters(), Curve::Line { .. })) {
+            return Err(DocError::Invalid("the tool's cap is not a four-line planar loop".into()));
+        }
+        caps.push((i as u32, (Vec3::new(origin[0], origin[1], origin[2]) - plane.origin).dot(normal)));
+    }
+    let [a, b] = caps.as_slice() else { return Err(DocError::Invalid("the extrusion tool has no exact start and far caps".into())) };
+    let tol = 1e-9 * (1.0 + body.size() + start_level.abs());
+    let (start, far) = if (a.1 - start_level).abs() <= tol {
+        (a.0, b.0)
+    } else if (b.1 - start_level).abs() <= tol {
+        (b.0, a.0)
+    } else {
+        return Err(DocError::Invalid("the tool's start cap is not the construction start plane".into()));
+    };
+    let start_at = if start == a.0 { a.1 } else { b.1 };
+    let far_at = if far == a.0 { a.1 } else { b.1 };
+    if if start_is_end { !(far_at < start_at - tol) } else { !(far_at > start_at + tol) } {
+        return Err(DocError::Invalid("the tool's caps are not on the travel sides of its start".into()));
+    }
+    let part = kernel::trim_prism_to_cylindrical_face(body, start as usize, far as usize, &target.body, face)?;
+    let h = part.history().ok_or_else(|| DocError::Invalid("the trimmed prism has no checked history".into()))?;
+    h.check(&part, &[body])?;
+    Ok(Traced::step(part, &[tool]))
 }
 
 /// One point on each face of a body (a triangle centre, so it lies on the face).

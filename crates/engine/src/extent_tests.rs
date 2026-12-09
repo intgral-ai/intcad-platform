@@ -330,3 +330,51 @@ fn cut_to_a_cylindrical_wall_refuses_a_section_crossing_its_hole() {
     }
     assert!(failures.is_empty(), "expected trim-loop refusal without changing Tube:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn cut_to_a_cylindrical_wall_survives_a_cold_reopen() {
+    use solidcraft_doc::Document;
+
+    let ms = |s: &mut Session| body(s, "Tube")["volume_mm3"].as_f64().unwrap_or(0.0);
+    let mut live = Session::default();
+    run(&mut live, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Tube"}));
+    run(&mut live, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+    run(&mut live, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
+    run(&mut live, "sketch.finish", json!({}));
+    run(&mut live, "solid.extrude", json!({"sketch": "Bore", "distance": 20, "operation": "cut"}));
+    let whole = ms(&mut live);
+    run(&mut live, "sketch.create", json!({"plane": {"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Window"}));
+    run(&mut live, "sketch.rectangle.two_point", json!({"p0": [-3, 8], "p1": [3, 12]}));
+    run(&mut live, "sketch.finish", json!({}));
+    run(&mut live, "solid.extrude", json!({"sketch": "Window", "to": [0, -18, 10], "operation": "cut"}));
+    assert!(live.model.results.iter().all(|r| r.error.is_none()), "{:?}", live.model.results);
+    let cut = ms(&mut live);
+
+    let doc = Document::from_json(&live.doc.to_json()).unwrap();
+    let mut cold = Session::new(doc);
+    let rebuilt = ms(&mut cold);
+    assert!((rebuilt - cut).abs() < cut.max(1.0) * 1e-6, "cold reopen volume {rebuilt} vs {cut}");
+    assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{:?}", cold.model.results);
+    // Both checks of the unchanged original test hold on the rebuilt design too.
+    let window = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Plain"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Bore", "distance": 20, "operation": "cut"}));
+        let whole = body(s, "Plain")["volume_mm3"].as_f64().unwrap_or(0.0);
+        run(s, "sketch.create", json!({"plane": {"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Window"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-3, 8], "p1": [3, 12]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Window", "distance": -20, "operation": "cut"}));
+        whole - body(s, "Plain")["volume_mm3"].as_f64().unwrap_or(0.0)
+    };
+    let mut reference = Session::default();
+    let twenty = window(&mut reference);
+    let removed = whole - cut;
+    assert!((removed - twenty).abs() < twenty * 1e-6, "cold removed {removed}, a 20 mm cut {twenty}");
+    let wall = |x: f64, r: f64| (r * r - x * x).sqrt();
+    let n = 2000;
+    let want: f64 = (0..n).map(|i| -3.0 + 6.0 * (i as f64 + 0.5) / n as f64).map(|x| (wall(x, 20.0) - wall(x, 18.0)) * 4.0 * 6.0 / n as f64).sum();
+    assert!((removed - want).abs() < want * 2e-2, "cold removed {removed}, want {want}");
+}
