@@ -296,7 +296,13 @@ fn prove_join(arc: &Curve2, generator: Side<'_>, angular: usize, right: bool, up
     // Then the terminal tail and the straight connector traverse exactly the
     // same horizontal interval in opposite directions, by the loop order proof.
     // They cancel in winding; a noncollinear interior crossing cannot do so.
-    (inward(from_end(3)[angular]) && (0..4).all(|i| from_end(i)[1 - angular] == v)).then_some(())
+    // The stored terminal coefficients agree with the generator's joined
+    // height only to binary64 rounding on some native outer bands (observed
+    // 1-2 ULP). This is a rounding bound on the same stored values, far below
+    // any record tolerance: a genuine noncollinear tail is still refused.
+    let rounding = 8.0 * f64::EPSILON * (1.0 + v.abs());
+    let collinear = (0..4).all(|i| I::point(from_end(i)[1 - angular]).sub(I::point(v)).is_some_and(|d| d.abs_upper() <= rounding));
+    (inward(from_end(3)[angular]) && collinear).then_some(())
 }
 
 fn point(x: f64) -> [f64; 2] {

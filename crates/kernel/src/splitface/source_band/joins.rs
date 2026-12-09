@@ -217,10 +217,7 @@ fn planar_lift(face: &Face, use_: &OrientedEdge, edge: &Edge) -> Option<f64> {
     let lift_affine = |[u, v]: [f64; 2]| -> Option<[f64; 4]> {
         let mut out = [0.0; 4];
         for d in 0..3 {
-            out[d] = I::point(origin[d])
-                .add(I::point(u_axis[d]).mul(I::point(u))?)?
-                .add(I::point(v_axis[d]).mul(I::point(v))?)?
-                .hi;
+            out[d] = I::point(origin[d]).add(I::point(u_axis[d]).mul(I::point(u))?)?.add(I::point(v_axis[d]).mul(I::point(v))?)?.hi;
         }
         out[3] = 1.0;
         Some(out)
@@ -228,11 +225,8 @@ fn planar_lift(face: &Face, use_: &OrientedEdge, edge: &Edge) -> Option<f64> {
     let lift_rational = |[hu, hv, w]: [f64; 3]| -> Option<[f64; 4]> {
         let mut out = [0.0; 4];
         for d in 0..3 {
-            out[d] = I::point(origin[d])
-                .mul(I::point(w))?
-                .add(I::point(u_axis[d]).mul(I::point(hu))?)?
-                .add(I::point(v_axis[d]).mul(I::point(hv))?)?
-                .hi;
+            out[d] =
+                I::point(origin[d]).mul(I::point(w))?.add(I::point(u_axis[d]).mul(I::point(hu))?)?.add(I::point(v_axis[d]).mul(I::point(hv))?)?.hi;
         }
         out[3] = w;
         Some(out)
@@ -250,13 +244,7 @@ fn planar_lift(face: &Face, use_: &OrientedEdge, edge: &Edge) -> Option<f64> {
             if homogeneous.len() != 3 {
                 return None;
             }
-            (
-                homogeneous
-                    .iter()
-                    .map(|p| lift_rational([p[0], p[1], p[2]]))
-                    .collect::<Option<Vec<_>>>()?,
-                knots,
-            )
+            (homogeneous.iter().map(|p| lift_rational([p[0], p[1], p[2]])).collect::<Option<Vec<_>>>()?, knots)
         }
     };
     let (physical, physical_knots) = actual_edge(edge)?;

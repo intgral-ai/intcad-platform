@@ -129,8 +129,8 @@ fn l1_rate(span: [H; 3], width: I) -> Option<f64> {
     let w_sq = w.mul(w)?;
     let dw = derivative(3)?;
     let mut speed = I::point(0.0);
-    for d in 0..3 {
-        let n = I::point(span[0][d].abs().max(span[1][d].abs()).max(span[2][d].abs()));
+    for (d, (a, (b, c))) in span[0][..3].iter().zip(span[1][..3].iter().zip(span[2][..3].iter())).enumerate() {
+        let n = I::point(a.abs().max(b.abs()).max(c.abs()));
         speed = speed.add(derivative(d)?.div_pos(w)?)?.add(n.mul(dw)?.div_pos(w_sq)?)?;
     }
     Some(speed.hi)

@@ -385,9 +385,8 @@ fn joins_replay_exact_private_captures() {
         let mut matched = 0;
         for p in data["split_parts"].as_array().unwrap() {
             let h = p["history"]["faces"].as_array().unwrap();
-            let matches = |f: &serde_json::Value, id| {
-                f["origins"].as_array().unwrap().iter().any(|o| o["Face"]["operand"] == 0 && o["Face"]["face"] == id)
-            };
+            let matches =
+                |f: &serde_json::Value, id| f["origins"].as_array().unwrap().iter().any(|o| o["Face"]["operand"] == 0 && o["Face"]["face"] == id);
             let Some(start) = h.iter().position(|f| matches(f, start_id)) else { continue };
             assert!(!h.iter().any(|f| matches(f, far_id)));
             let mut generated = h.iter().enumerate().filter(|(_, f)| f["change"] == "Generated" && f["origins"].as_array().unwrap().is_empty());
@@ -399,16 +398,30 @@ fn joins_replay_exact_private_captures() {
 
             // The generated section's actual planar mate, mutated only in its UV
             // control, exactly as in the durable over-budget/wrong-direction tests.
-            let mate = record.edges.iter().enumerate().find_map(|(id, edge)| {
-                let [a, b] = edge.uses.as_slice() else { return None };
-                let mate = if a.face == section { b } else if b.face == section { a } else { return None };
-                let face = &record.faces[mate.face as usize];
-                let Curve::Line { .. } = edge.parameters() else { return None };
-                let [lo, hi] = edge.interval;
-                let Loop::Edges { edges } = &face.loops[mate.r#loop as usize] else { return None };
-                let Curve2::Spline { knots, points } = &edges[mate.position as usize].pcurve else { return None };
-                matches!(&face.surface, Surface::Plane { .. }).then_some(()).filter(|_| knots == &[lo, lo, hi, hi] && points.len() == 2).map(|_| (id, *mate, [lo, hi]))
-            }).expect("captured planar mate of a generator");
+            let mate = record
+                .edges
+                .iter()
+                .enumerate()
+                .find_map(|(id, edge)| {
+                    let [a, b] = edge.uses.as_slice() else { return None };
+                    let mate = if a.face == section {
+                        b
+                    } else if b.face == section {
+                        a
+                    } else {
+                        return None;
+                    };
+                    let face = &record.faces[mate.face as usize];
+                    let Curve::Line { .. } = edge.parameters() else { return None };
+                    let [lo, hi] = edge.interval;
+                    let Loop::Edges { edges } = &face.loops[mate.r#loop as usize] else { return None };
+                    let Curve2::Spline { knots, points } = &edges[mate.position as usize].pcurve else { return None };
+                    matches!(&face.surface, Surface::Plane { .. })
+                        .then_some(())
+                        .filter(|_| knots == &[lo, lo, hi, hi] && points.len() == 2)
+                        .map(|_| (id, *mate, [lo, hi]))
+                })
+                .expect("captured planar mate of a generator");
             let (edge_id, mate, [lo, hi]) = mate;
             let mut edited = record.clone();
             let clean = {
@@ -424,17 +437,49 @@ fn joins_replay_exact_private_captures() {
                 let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
                 points[0][0] = if clean[0][0] <= lo.midpoint(hi) { clean[0][0].midpoint(hi) } else { clean[0][0].midpoint(lo) };
             }
-            assert!(super::joins::retained_boundary(&edited, start, section, positive).is_err(), "{name} edge {edge_id} over-budget planar mate accepted");
+            assert!(
+                super::joins::retained_boundary(&edited, start, section, positive).is_err(),
+                "{name} edge {edge_id} over-budget planar mate accepted"
+            );
             {
                 let Loop::Edges { edges } = &mut edited.faces[mate.face as usize].loops[mate.r#loop as usize] else { unreachable!() };
                 let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
                 points.swap(0, 1);
             }
-            assert!(super::joins::retained_boundary(&edited, start, section, positive).is_err(), "{name} edge {edge_id} reversed planar mate accepted");
-            eprintln!("{name}: captured prism and retained joins accepted; retained cap F{start} section F{section} positive={positive}; one-ULP accepted, over-budget and reversed rejected");
+            assert!(
+                super::joins::retained_boundary(&edited, start, section, positive).is_err(),
+                "{name} edge {edge_id} reversed planar mate accepted"
+            );
+            eprintln!(
+                "{name}: captured prism and retained joins accepted; retained cap F{start} section F{section} positive={positive}; one-ULP accepted, over-budget and reversed rejected"
+            );
             matched += 1;
         }
         assert_eq!(matched, 1);
     }
     assert_ne!(directions[0], directions[1]);
+}
+
+#[test]
+fn selected_collars_decline_a_tube_around_another_world_axis() {
+    let outer = crate::cylinder(Vec3::ZERO, Vec3::X, 13.0, 16.0).unwrap();
+    let bore = crate::cylinder(Vec3::new(-2.0, 0.0, 0.0), Vec3::X, 9.0, 20.0).unwrap();
+    let tube = crate::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let tube = crate::decode_native_body(&crate::encode_native_body(&tube).unwrap()).unwrap();
+    let source = tube
+        .record()
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| match f.surface {
+            Surface::Cylinder { radius, .. } => Some((i, radius)),
+            _ => None,
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+        .0;
+    assert!(
+        matches!(super::orientation::selected_collars(tube.record(), source as u32), Err(super::orientation::TubeOrientationError::Unsupported(_))),
+        "a non-world-Z band must not be certified by the world-Z collar witness"
+    );
 }
