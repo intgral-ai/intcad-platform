@@ -75,6 +75,29 @@ jobs:
             echo "LOG_PATH=$work_dir/workspace-full.log"
             echo "CARGO_TARGET_DIR=$target_dir"
           } >> "$GITHUB_ENV"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          test -f tests/KNOWN_FAILING_TESTS || {
+            echo "::error::tests/KNOWN_FAILING_TESTS is missing"
+            exit 1
+          }
+          ledger_count=$("$python_bin" -B scripts/workspace_full.py ledger-count --ledger tests/KNOWN_FAILING_TESTS)
+          ledger_nonempty=0
+          if [ "$ledger_count" -gt 0 ]; then
+            ledger_nonempty=1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            ledger_sha=$(sha256sum tests/KNOWN_FAILING_TESTS | cut -d' ' -f1)
+          else
+            ledger_sha=$(shasum -a 256 tests/KNOWN_FAILING_TESTS | cut -d' ' -f1)
+          fi
+          printf '%s\n' "$ledger_sha" > "$work_dir/ledger.sha256"
+          printf '%s\n' "$ledger_count" > "$work_dir/ledger.count"
+          printf 'ledger_count=%s\nledger_sha256=%s\n' "$ledger_count" "$ledger_sha" > "$work_dir/ledger-context.log"
+          {
+            echo "LEDGER_COUNT=$ledger_count"
+            echo "LEDGER_NONEMPTY=$ledger_nonempty"
+          } >> "$GITHUB_ENV"
           {
             echo "head_sha=$actual"
             echo "runner_label=${{ matrix.runner }}"
@@ -106,6 +129,7 @@ jobs:
           NATIVE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          build_start=$(date -u +%s)
           host=$(rustc -vV | sed -n 's/^host: //p')
           test "$host" = "$NATIVE_TARGET" || {
             echo "::error::rustc host $host does not match $NATIVE_TARGET"
@@ -135,15 +159,122 @@ jobs:
             df -h "$WORK_DIR" "$CARGO_TARGET_DIR" || true
             du -sh "$CARGO_TARGET_DIR" || true
           } >> "$WORK_DIR/disk.log" 2>&1
+          build_status=0
           if (( build_rc != 0 || metadata_rc != 0 || inventory_rc != 0 )); then
+            build_status=1
+          fi
+          build_end=$(date -u +%s)
+          printf 'phase=build start=%s end=%s exit=%s\n' \
+            "$build_start" "$build_end" "$build_status" >> "$WORK_DIR/timings.log"
+          if (( build_status != 0 )); then
             exit 1
           fi
-      - name: Run the unfiltered workspace suite
+      - name: List the tests in every built executable
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
         env:
           NATIVE_TARGET: ${{ matrix.target }}
-        run: >-
-          bash --noprofile --norc -e -o pipefail scripts/workspace_full_run.sh
-          "$NATIVE_TARGET" "$LOG_PATH" "$WORK_DIR"
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          bash scripts/workspace_timed.sh L "$WORK_DIR/timings.log" -- \
+            "$python_bin" -B scripts/workspace_full.py list-tests \
+            --inventory "$WORK_DIR/inventory.json" \
+            --metadata "$WORK_DIR/metadata.json" \
+            --output "$WORK_DIR/tests-list.json" \
+            --log "$WORK_DIR/tests-list.log"
+      - name: Run the unfiltered suite (known-failing tests are enforced)
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash scripts/workspace_timed.sh U "$WORK_DIR/timings.log" -- \
+            bash --noprofile --norc -e -o pipefail scripts/workspace_full_run.sh \
+            "$NATIVE_TARGET" "$LOG_PATH" "$WORK_DIR" --allow-cargo-failure
+      - name: Re-hash the built executables before the complement run
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py verify-binaries \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --output "$WORK_DIR/binaries-before-k.json"
+      - name: Run the suite without the known-failing tests
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash scripts/workspace_timed.sh K "$WORK_DIR/timings.log" -- \
+            bash scripts/workspace_complement_run.sh \
+            "$NATIVE_TARGET" "$WORK_DIR" tests/KNOWN_FAILING_TESTS \
+            "$WORK_DIR/complement.log"
+      - name: Re-hash the built executables before the direct failure runs
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py verify-binaries \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --output "$WORK_DIR/binaries-before-f.json"
+      - name: Run each known-failing test alone and record its exit code
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          bash scripts/workspace_timed.sh F "$WORK_DIR/timings.log" -- \
+            "$python_bin" -B scripts/workspace_full.py run-failures \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --metadata "$WORK_DIR/metadata.json" \
+            --ledger tests/KNOWN_FAILING_TESTS \
+            --output-dir "$WORK_DIR/failures" \
+            --summary "$WORK_DIR/ledger-failures.json"
+      - name: Re-hash the built executables after the direct failure runs
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py verify-binaries \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --output "$WORK_DIR/binaries-after-f.json"
+      - name: Enforce the known-failing tests and the complement run
+        if: ${{ always() }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          mkdir -p "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          bash scripts/workspace_timed.sh evaluate "$work_dir/timings.log" -- \
+            "$python_bin" -B scripts/workspace_full.py evaluate \
+            --work-dir "$work_dir" \
+            --ledger tests/KNOWN_FAILING_TESTS \
+            --target "$NATIVE_TARGET" \
+            --head-sha "$HEAD_SHA" \
+            --output "$work_dir/evaluation.json"
+      - name: Record the run timings
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          mkdir -p "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py timings \
+            --timings "$work_dir/timings.log" \
+            --failures "$work_dir/ledger-failures.json" \
+            --output "$work_dir/timings.json" \
+            --step-summary "${GITHUB_STEP_SUMMARY:-}"
       - name: Summarize the run
         if: ${{ always() }}
         env:
@@ -189,6 +320,34 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload the known-failing ledger artifacts
+        if: ${{ always() && env.LEDGER_NONEMPTY == '1' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/workspace-full/tests-list.json
+            ${{ runner.temp }}/workspace-full/tests-list.log
+            ${{ runner.temp }}/workspace-full/complement.log
+            ${{ runner.temp }}/workspace-full/complement.exit
+            ${{ runner.temp }}/workspace-full/complement.evidence
+            ${{ runner.temp }}/workspace-full/ledger.sha256
+            ${{ runner.temp }}/workspace-full/ledger.count
+            ${{ runner.temp }}/workspace-full/ledger-context.log
+            ${{ runner.temp }}/workspace-full/skip-paths.txt
+            ${{ runner.temp }}/workspace-full/complement.argv.json
+            ${{ runner.temp }}/workspace-full/binaries-before-k.json
+            ${{ runner.temp }}/workspace-full/binaries-before-f.json
+            ${{ runner.temp }}/workspace-full/binaries-after-f.json
+            ${{ runner.temp }}/workspace-full/ledger-failures.json
+            ${{ runner.temp }}/workspace-full/evaluation.json
+            ${{ runner.temp }}/workspace-full/timings.log
+            ${{ runner.temp }}/workspace-full/timings.json
+            ${{ runner.temp }}/workspace-full/failures/*.json
+            ${{ runner.temp }}/workspace-full/failures/*.log
+          if-no-files-found: error
+          retention-days: 7
+
   bind:
     name: Bind three workspace results
     needs: workspace
@@ -223,6 +382,12 @@ jobs:
           rm -rf "$input"
           mkdir -p "$input"
           status=0
+          ledger_count=0
+          if ! ledger_count=$(python3 -B scripts/workspace_full.py ledger-count --ledger tests/KNOWN_FAILING_TESTS); then
+            echo "::error::the known-failing ledger is missing or malformed"
+            status=1
+            ledger_count=0
+          fi
           for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
             name="workspace-full-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${target}"
             if gh run download "$GITHUB_RUN_ID" --name "$name" --dir "$input/$target"; then
@@ -231,6 +396,19 @@ jobs:
               echo "::error::could not download $name"
               mkdir -p "$input/$target"
               status=1
+            fi
+            if [ "$ledger_count" -gt 0 ]; then
+              ledger_name="workspace-ledger-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${target}"
+              ledger_dir="$RUNNER_TEMP/workspace-ledger-bind/$target"
+              rm -rf "$ledger_dir"
+              mkdir -p "$ledger_dir"
+              if gh run download "$GITHUB_RUN_ID" --name "$ledger_name" --dir "$ledger_dir"; then
+                cp -R "$ledger_dir"/. "$input/$target"/
+                echo "downloaded $ledger_name"
+              else
+                echo "::error::could not download $ledger_name"
+                status=1
+              fi
             fi
           done
           echo "BIND_INPUT=$input" >> "$GITHUB_ENV"
@@ -248,6 +426,7 @@ jobs:
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --event "$GITHUB_EVENT_NAME" \
             --download-status "${BIND_DOWNLOAD_STATUS:-1}" \
+            --ledger tests/KNOWN_FAILING_TESTS \
             --output "$RUNNER_TEMP/workspace-full-record.json"
       - name: Upload the workspace record
         if: ${{ always() }}
