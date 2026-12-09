@@ -13,10 +13,10 @@ Software dependencies are listed in Cargo.lock; their licences are in THIRD-PART
 (`cargo xtask licences`), which the programs also carry (Help > About > Licences,
 `intcad-cli licences`). The geometry kernel builds on solidcore
 (https://github.com/tangency-labs/solidcore), licensed under the Apache License 2.0 and used as a
-library. Intcad pins a fork of solidcore for one reviewed release fix, recorded in that fork's
-FORK-NOTICE.md. solidcore is a Rust port of the SMLib and SM_API components of NVIDIA USD BRep; its
-notice, and NVIDIA's copyright on the portions it is derived from, are in
-THIRD-PARTY-LICENSES.txt.
+library. Intcad pins a fork of solidcore carrying several reviewed upstream changes and a few
+Intgral adaptations, recorded in that fork's FORK-NOTICE.md. solidcore is a Rust port of the SMLib
+and SM_API components of NVIDIA USD BRep; its notice, and NVIDIA's copyright on the portions it is
+derived from, are in THIRD-PARTY-LICENSES.txt.
 
 Desktop web view. The Assistant's interface on Linux is drawn by the system's GTK 3 and
 WebKitGTK 4.1 libraries: the app loads them as unmodified shared libraries through the
