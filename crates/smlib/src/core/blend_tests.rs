@@ -316,19 +316,105 @@ cases!(
     pick_ambiguous,
 );
 
+/// The fixture's raw and canonical corner classifications and the orientation `law_along`
+/// chooses for the pick: `(raw, canonical, reversed)`. This is the test's evidence that the
+/// fixtures straddle the two predicates rather than merely asserting the wrapper's answer.
+fn classify_law(body: &Body, point: [f64; 3], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> (bool, bool, bool) {
+    let b = body.0.lock().unwrap();
+    let k = solidcore::kernel::Kernel::default();
+    let (picked, _) = super::blend::pick_edges(&k, &b, &[point], TOL).unwrap().unwrap();
+    let e = *picked.first().expect("a picked edge");
+    let edge = b.edge(e).unwrap();
+    let curve = edge.curve.as_ref().unwrap();
+    let (lo, hi) = (curve.evaluate_point(&k, edge.interval.min()).unwrap(), curve.evaluate_point(&k, edge.interval.max()).unwrap());
+    let at = super::blend::p3(start);
+    let reverse = (hi - at).length() < (lo - at).length();
+    let raw = super::blend::law_has_corner(degree, knots, radii);
+    let law = super::blend::law_along(&k, &b, e, start, degree, knots, radii).unwrap().unwrap_or_else(|| panic!("the fixture's law is constructed"));
+    let canonical = !law.corner_parameters(&solidcore::geom::extent1d::Extent1d::from_min_max(0.0, 1.0), false).unwrap().is_empty();
+    (raw, canonical, reverse)
+}
+
 /// What solidcore does not have yet is refused as not supported, after the capi's own checks.
+/// A law corner is now built on an analytic straight edge, so this case uses a circle edge
+/// (a cylinder's rim): the refusal stays where the edge curve is not an analytic line.
 #[test]
 fn fork_only_blends_are_not_supported_yet() {
     let r = timed("unsupported", || {
-        let b = BLOCK.core();
-        // 1 to 2 and back to 1: a corner at the middle.
-        let bent = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]).err();
+        // 1 to 2 and back to 1 on a cylinder rim: a corner at the middle, on a curved edge.
+        let cylinder = Shape::Cylinder([0.0; 3], 10.0, 10.0).core();
+        assert_eq!(
+            classify_law(&cylinder, [0.0, 10.0, 10.0], [10.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]),
+            (true, true, false)
+        );
+        let bent = fillet_variable(&cylinder, [0.0, 10.0, 10.0], TOL, [10.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]).err();
         // A pick that fails still says so first.
-        let far = chamfer_sides(&b, &[[100.0; 3]], TOL, 2.0, ChamferSecond::Distance(3.0), [0.0, 0.0, 1.0]).err();
+        let far = chamfer_sides(&cylinder, &[[100.0; 3]], TOL, 2.0, ChamferSecond::Distance(3.0), [0.0, 0.0, 1.0]).err();
         (bent, far)
     });
     assert_eq!(r.0, Some(Error::Unsupported));
     assert_eq!(r.1, Some(Error::NoMatch { point: 0 }));
+}
+
+/// A corner the raw knot/radius check cannot see: after `law_along` reverses the law, the
+/// near-threshold slope jump becomes visible to the kernel's own `corner_parameters`. The
+/// edge is a curved rim, so the round must stay `Unsupported` (the decision is the law the
+/// kernel is handed, not sampled straightness).
+#[test]
+fn a_variable_round_with_a_corner_only_after_reversal_is_refused_on_a_curved_edge() {
+    let cylinder = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let half_box = make_box([-20.0, 0.0, -1.0], [40.0, 20.0, 22.0]).unwrap();
+    let half = boolean(&cylinder, &half_box, BooleanOp::Intersect).unwrap().unwrap();
+    // degree 1, radii 1 -> 1.000001 -> 4 at the interior knot (1.000001 - 1) / 3:
+    // the raw jump is ~4.4e-16, the reversed law's ~3.3e-10 (> SM_EFF_ZERO).
+    let knots = [0.0, 0.0, (1.000001 - 1.0) / 3.0, 1.0, 1.0];
+    let radii = [1.0, 1.000001, 4.0];
+    // `start` at the far end of the rim arc makes `law_along` reverse it.
+    assert_eq!(classify_law(&half, [0.0, 10.0, 20.0], [-10.0, 0.0, 20.0], 1, &knots, &radii), (false, true, true));
+    let result = fillet_variable(&half, [0.0, 10.0, 20.0], TOL, [-10.0, 0.0, 20.0], 1, &knots, &radii).err();
+    assert!(matches!(result, Some(Error::Unsupported)), "{result:?}");
+}
+
+/// The opposite direction: the raw predicate still sees a corner (jump ≈2.78e-11), while the
+/// canonical law after reversal/rounding has none. The approved relaxation is only on analytic
+/// lines, so a non-line edge keeps the legacy refusal as well as the canonical one.
+#[test]
+fn a_variable_round_with_a_corner_only_the_raw_check_sees_is_refused_on_a_curved_edge() {
+    let cylinder = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let half_box = make_box([-20.0, 0.0, -1.0], [40.0, 20.0, 22.0]).unwrap();
+    let half = boolean(&cylinder, &half_box, BooleanOp::Intersect).unwrap().unwrap();
+    let knots = [0.0, 0.0, (1.000001 - 1.0) + f64::powi(2.0, -55), 1.0, 1.0];
+    let radii = [1.0, 1.000001, 2.0];
+    assert_eq!(classify_law(&half, [0.0, 10.0, 20.0], [-10.0, 0.0, 20.0], 1, &knots, &radii), (true, false, true));
+    let result = fillet_variable(&half, [0.0, 10.0, 20.0], TOL, [-10.0, 0.0, 20.0], 1, &knots, &radii).err();
+    assert!(matches!(result, Some(Error::Unsupported)), "{result:?}");
+}
+
+/// On an analytic line the wrapper lifts the refusal for both counterexample laws: the one the
+/// canonical law calls cornered and the one only the raw predicate sees. Their native builds
+/// succeed (their statuses are not `Unsupported`).
+#[test]
+fn a_line_edge_admits_both_counterexample_laws() {
+    let b = BLOCK.core();
+    // Same orientation as the half-rim fixtures: `start` at the edge's high end reverses.
+    let a_knots = [0.0, 0.0, (1.000001 - 1.0) / 3.0, 1.0, 1.0];
+    let c_knots = [0.0, 0.0, (1.000001 - 1.0) + f64::powi(2.0, -55), 1.0, 1.0];
+    assert_eq!(classify_law(&b, TOP_FRONT, [30.0, 0.0, 10.0], 1, &a_knots, &[1.0, 1.000001, 4.0]), (false, true, true));
+    assert_eq!(classify_law(&b, TOP_FRONT, [30.0, 0.0, 10.0], 1, &c_knots, &[1.0, 1.000001, 2.0]), (true, false, true));
+    let a = fillet_variable(&b, TOP_FRONT, TOL, [30.0, 0.0, 10.0], 1, &a_knots, &[1.0, 1.000001, 4.0]).err();
+    let c = fillet_variable(&b, TOP_FRONT, TOL, [30.0, 0.0, 10.0], 1, &c_knots, &[1.0, 1.000001, 2.0]).err();
+    assert!(a.is_none(), "{a:?}");
+    assert!(c.is_none(), "{c:?}");
+}
+
+/// The fourth classification: a smooth linear law with no interior knot is neither a raw nor
+/// a canonical corner, and the same half-rim orientation is not reversed.
+#[test]
+fn a_curved_edge_law_with_no_corner_is_smooth_in_both_classifications() {
+    let cylinder = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let half_box = make_box([-20.0, 0.0, -1.0], [40.0, 20.0, 22.0]).unwrap();
+    let half = boolean(&cylinder, &half_box, BooleanOp::Intersect).unwrap().unwrap();
+    assert_eq!(classify_law(&half, [0.0, 10.0, 20.0], [10.0, 0.0, 20.0], 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 4.0]), (false, false, false));
 }
 
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past r 3 (a full round of the 6 mm

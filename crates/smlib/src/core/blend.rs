@@ -14,7 +14,9 @@
 //! What the capi asks of fork-only SMLib code that solidcore does not have is
 //! [`Error::Unsupported`], refused where the capi would first reach it, so every error before
 //! it is the C++ path's:
-//! - a variable radius whose law has a corner (`SplitFilletFacesAtRadiusCorners`, fork 6eecf04; solidcore#430, PR #1403).
+//! - a variable radius whose law has a corner on an edge whose curve is not an analytic line
+//!   (`SplitFilletFacesAtRadiusCorners`, fork 6eecf04; solidcore#430, PR #1403). Analytic
+//!   `CurveKind::Line` edges build exact law corners.
 //!
 //! solidcore's own refusals of code it has not ported (`SolidError::Unported`) are
 //! [`Error::Unsupported`] too.
@@ -32,7 +34,9 @@ use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+use solidcore::curve::curve::CurveKind;
 use solidcore::geom::attribute::{Attribute, AttributeHandlers, Behavior, ids as attribute_ids};
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::edge_length;
@@ -1335,12 +1339,12 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     false
 }
 
-/// Whether the law has a corner inside (0, 1) (`SmBSplineFilletLaw::GetCornerParameters`, fork
+/// Whether the raw law has a corner inside (0, 1) (`SmBSplineFilletLaw::GetCornerParameters`, fork
 /// 6eecf04): an interior knot where the radius' slope from the left and from the right differ by
-/// more than `SM_EFF_ZERO * (1 + |left| + |right|)`. The slope is the derivative B-spline's,
-/// `Q_i = p (r_{i+1} - r_i) / (u_{i+p+1} - u_{i+1})`; it jumps only at a knot repeated `m >= p`
-/// times, from `Q_{s-2}` to `Q_{s+m-1-p}` (`s` the knot's first index).
-fn law_has_corner(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
+/// more than `SM_EFF_ZERO * (1 + |left| + |right|)`. This is the legacy predicate kept for
+/// non-line refusal parity; the authoritative build decision on analytic lines is the native
+/// `FilletLaw::corner_parameters`.
+pub(super) fn law_has_corner(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     const EFF_ZERO: f64 = 1e-12;
     let p = degree;
     let q = |i: usize| -> Option<f64> {
@@ -1372,7 +1376,15 @@ fn law_has_corner(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// `law_along`: the radius law along `e`, the B-spline with the radius as its x and its own
 /// parameter as its y (control points at the Greville abscissae), reversed when `start` is
 /// nearer the end of the edge's interval than its start. `None` where the capi's is null.
-fn law_along(k: &Kernel, b: &Brep, e: EdgeId, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> solidcore::Result<Option<FilletLaw>> {
+pub(super) fn law_along(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> solidcore::Result<Option<FilletLaw>> {
     let edge = b.edge(e)?;
     let Some(curve) = edge.curve.as_ref() else { return Ok(None) };
     let ivl = edge.interval;
@@ -1441,10 +1453,34 @@ pub(crate) fn fillet_variable(
         let Some(law) = law_along(k, &w, e, start, degree, knots, radii)? else {
             return Ok(Err(Error::Status(INVALID_INPUT)));
         };
-        // A law with a corner splits the round's face there (`SplitFilletFacesAtRadiusCorners`,
-        // fork 6eecf04), which solidcore does not have.
-        if law_has_corner(degree, knots, radii) {
-            return Ok(Err(Error::Unsupported));
+        // Wrapper-gate parity holds for every input except:
+        // (i) a non-line edge whose law has a corner only in the canonical (native,
+        //     post-`law_along`-reversal) representation is now refused Unsupported
+        //     (stock proceeded to the native build);
+        // (ii) a raw-clear law whose canonical query errors now returns Status(1007)
+        //      before the native build (stock reached the native build).
+        // The approved analytic-line exception: on a CurveKind::Line edge neither predicate
+        // refuses, so the native corner construction decides. On every other edge keep the
+        // legacy raw predicate as well as the canonical query: removing the raw predicate
+        // changed decisions in both directions after `law_along`'s reversal/rounding.
+        let edge_is_line = w.edge(e)?.curve.as_ref().is_some_and(|curve| matches!(curve.kind(), CurveKind::Line(_)));
+        if !edge_is_line {
+            // The raw predicate is evaluated first, so an input the old wrapper refused
+            // keeps the same refusal without a new fallible query in front of it.
+            if law_has_corner(degree, knots, radii) {
+                return Ok(Err(Error::Unsupported));
+            }
+            let canonical_cornered = match law.corner_parameters(&Extent1d::from_min_max(0.0, 1.0), false) {
+                Ok(corners) => !corners.is_empty(),
+                // The canonical query is fallible. A raw-clear law did reach the stock
+                // build path; this class now returns the status `law_along` uses for a law
+                // it cannot construct (INVALID_INPUT, 1007), a conservative refusal before
+                // the native build (the documented delta (ii)).
+                Err(_) => return Ok(Err(Error::Status(INVALID_INPUT))),
+            };
+            if canonical_cornered {
+                return Ok(Err(Error::Unsupported));
+            }
         }
         // The round is the union of its balls (smlib#78, solidcore#2262 with
         // `fillet_gn_section_generator`): each ball touches it along the circle shifted

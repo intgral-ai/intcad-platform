@@ -367,6 +367,7 @@ pub(crate) fn fixes() -> UpstreamFixes {
     f.point_class_gap_3d_propagates_no_drop_error = true;
     f.fillet_surface_plane_curve_on_plane_equation = true;
     f.fillet_gn_section_generator = true;
+    f.subdivide_face_counts_v_knots = true;
     f.face_trim_curves_kept_where_exact = true;
     f.swap_uv_keeps_analytic_definition = true;
     f.face_shrink_bound_on_knot = true;
