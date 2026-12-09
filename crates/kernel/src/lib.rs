@@ -219,7 +219,10 @@ pub use sew::{EdgeSpec, FaceSpec, SurfSpec, sew, sew_touching};
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::stop::{Stop, stopped};
 pub use solidcraft_smlib::trace as smlib_trace;
-pub use splitface::{SplitTool, split_body, split_faces, split_faces_with_map};
+pub use splitface::{
+    SplitTool, body_height_bounds, face_height_bounds, face_line_hits, face_split_if_on_face, has_cap_at, point_on_face, split_body, split_faces,
+    split_faces_with_map,
+};
 pub use step::step_export;
 pub use step_in::{
     ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepNode, StepReading, step_cache_alive, step_import, step_import_shared,
@@ -299,6 +302,14 @@ impl KernelError {
             Some(m) => KernelError::Internal(format!("{context}: {m}")),
             None => KernelError::Failed(format!("{context}: {e}")),
         }
+    }
+}
+
+impl KernelError {
+    /// Whether this is a cancellation (the SMLib wrapper's canonical `"<call>: cancelled"`).
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, KernelError::Failed(m) if m.ends_with(": cancelled"))
     }
 }
 

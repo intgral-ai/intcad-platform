@@ -563,6 +563,275 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     sliced(body, patch.flip, |sb| sb.split_body(&surface))
 }
 
+/// `tool`, a prism through the surface of `face` of `target` (run on past it), cut at that
+/// surface (extended), keeping the pieces that start at `start`: the planar faces square to
+/// `plane`'s normal at that height along it. Whether the start lies in air or inside the
+/// target's material does not matter, and a piece never passes the face.
+///
+/// The decision is the exact on-face test, made on the split itself: `Some(pieces)` when the
+/// profile's section lies wholly on the face (no kept piece has its own end cap at `far`, the
+/// section is not empty, and every edge of it lies on the face's surface and inside its trim,
+/// [`section_lies_on_face`]); those pieces are the result (empty: no piece starts at `start`).
+/// `None` when it does not, and the caller builds the body trim instead. It is not a failed
+/// attempt: one split is built, once, and answers both.
+///
+/// The two heights are told apart by a tolerance of the body's own, never more than a quarter of
+/// the distance between them.
+///
+/// Adapted from SolidCraft `6d37495a1b` (public upstream #16717): its `solidcore_ops::cap`
+/// sequence is not available at this kernel pin (the `solidcore-ops` crate postdates it), so the
+/// same decision runs on this kernel's records and the exact face classification of its SMLib
+/// body.
+pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
+    let n = plane.normal();
+    let mut out = Vec::new();
+    // LOCAL compatibility measure, not an upstream branch: upstream `6d37495a1b` always calls
+    // the splitter (`split_body(...)?`) and has no sphere case. At this pin SMLib refuses a full,
+    // untrimmed sphere body's one closed face (no boundary edge to extend past), and Extrude To
+    // a sphere must keep its archived old-trim result. Identify it from record topology, never
+    // by surface kind alone or an error status: a cap or a sphere cut by another feature has
+    // more faces or boundary loops and takes the splitter. Every other split error propagates.
+    if is_closed_whole_sphere_face(target.record(), face) {
+        return Ok(None);
+    }
+    let parts = split_body(tool, &SplitTool::Face { body: target, face })?;
+    for part in parts {
+        let own = part.record().tolerance;
+        let cut = PrismCut {
+            origin: a3(plane.origin),
+            normal: a3(n),
+            start,
+            far,
+            cap_tolerance: own.min(0.25 * (far - start).abs()),
+            section_tolerance: own.max(target.record().tolerance),
+        };
+        let planar: Vec<PlanarFace> =
+            (0..part.face_count()).filter_map(|i| part.planar_face(i)).map(|p| PlanarFace { origin: a3(p.origin), normal: a3(p.normal()) }).collect();
+        let secs = section_edges(&part);
+        match prism_part(target, face, &part, &planar, &secs, &cut)? {
+            PrismPart::Dropped => {}
+            PrismPart::ReachesPast => return Ok(None),
+            PrismPart::Kept => out.push(part),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Whether `body` has a planar face square to `plane`'s normal at `height` along it (a prism's
+/// cap there), by the body's own tolerance never over a quarter of `span`.
+pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
+    let tol = body.record().tolerance.min(0.25 * span.abs());
+    let n = a3(plane.normal());
+    (0..body.face_count())
+        .filter_map(|i| body.planar_face(i))
+        .any(|p| is_square_plane_at(a3(p.origin), a3(p.normal()), a3(plane.origin), n, height, tol))
+}
+
+/// A planar face of a part: a point on it and its unit normal.
+struct PlanarFace {
+    origin: [f64; 3],
+    normal: [f64; 3],
+}
+
+/// The prism a part was cut from and where it was cut.
+struct PrismCut {
+    origin: [f64; 3],
+    normal: [f64; 3],
+    start: f64,
+    far: f64,
+    cap_tolerance: f64,
+    section_tolerance: f64,
+}
+
+/// What becomes of one part of a prism cut at a face.
+enum PrismPart {
+    Dropped,
+    ReachesPast,
+    Kept,
+}
+
+/// How far from parallel two unit normals may be for their planes to be square to each other:
+/// the length of their cross product.
+const SQUARE_TO: f64 = 1.0e-9;
+
+/// Whether the plane through `face_origin` with `face_normal` is square to `normal` and lies at
+/// `height` along `normal` from `origin`, within `tol` (upstream
+/// `solidcore::geom::plane_height::is_square_plane_at`, on records' numbers).
+fn is_square_plane_at(face_origin: [f64; 3], face_normal: [f64; 3], origin: [f64; 3], normal: [f64; 3], height: f64, tol: f64) -> bool {
+    let (fo, fnrm, o, n) = (v3(face_origin), v3(face_normal), v3(origin), v3(normal));
+    fnrm.cross(n).len() < SQUARE_TO && ((fo - o).dot(n) - height).abs() <= tol
+}
+
+/// What becomes of `part`, one piece of the prism `cut` cut at face `face` of `target`:
+/// [`PrismPart::Dropped`] unless one of its planar faces is the start cap; else
+/// [`PrismPart::ReachesPast`] when one is the far cap, or when an edge of its `section` is not on
+/// the target's face, or when the section is empty; else [`PrismPart::Kept`].
+fn prism_part(target: &Body, face: usize, part: &Body, planar: &[PlanarFace], section: &[usize], cut: &PrismCut) -> Result<PrismPart> {
+    let cap_at = |height: f64| planar.iter().any(|p| is_square_plane_at(p.origin, p.normal, cut.origin, cut.normal, height, cut.cap_tolerance));
+    Ok(if !cap_at(cut.start) {
+        PrismPart::Dropped
+    } else if cap_at(cut.far) || section.is_empty() || !section_lies_on_face(target, face, part, section, cut.section_tolerance)? {
+        PrismPart::ReachesPast
+    } else {
+        PrismPart::Kept
+    })
+}
+
+/// Whether every one of `edges` (record edges of `part`) has its exact native curve on face
+/// `face` of `target` within `tolerance`: each native curve cloned in record order and classified
+/// over its whole interval against the target's native face, by the kernel's exact
+/// `curve_lies_on_face` (surface coincidence including tangency, then every subinterval against
+/// the face's trim). No edges vacuously lie on any face. The record-to-native mapping is checked
+/// by [`crate::native::smlib_record_ordered`] (a record numbered unlike its SMLib body is an
+/// error); a missing curve/interval, an unsupported classification or any error is an error,
+/// never a certification.
+fn section_lies_on_face(target: &Body, face: usize, part: &Body, edges: &[usize], tolerance: f64) -> Result<bool> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(invalid("the section tolerance is not positive"));
+    }
+    if edges.is_empty() {
+        return Err(invalid("an empty section is not an on-face certification"));
+    }
+    let (target_native, target_order) = crate::native::smlib_record_ordered(target.record())?;
+    let target_order = target_order.ok_or_else(|| invalid("the target's record is numbered unlike its SMLib body"))?;
+    let (part_native, part_order) = crate::native::smlib_record_ordered(part.record())?;
+    let part_order = part_order.ok_or_else(|| invalid("a piece's record is numbered unlike its SMLib body"))?;
+    let native_face = native_index(&target_order.faces, face, "face")?;
+    let native_edges: Vec<usize> = edges.iter().map(|&e| native_index(&part_order.edges, e, "edge")).collect::<Result<_>>()?;
+    target_native.edges_on_face(&part_native, native_face, &native_edges, tolerance).map_err(|e| KernelError::smlib("split prism", e))
+}
+
+/// The canonical cancellation refusal for a face query on the certified route, whose kernel
+/// call borrows a body and so runs without a token (`smlib` `with_body`): the boundary check
+/// before and after the query is what observes a stop.
+fn cancelled(what: &str) -> KernelError {
+    KernelError::Failed(format!("{what}: cancelled"))
+}
+
+/// Certify that `p` lies on trimmed face `face` of `body` within `tolerance`, using the checked
+/// record-to-native face numbering (`smlib_record_ordered`) and the exact point-in-face test.
+pub fn point_on_face(body: &Body, face: usize, p: Vec3, tolerance: f64) -> Result<bool> {
+    if crate::stopped() {
+        return Err(cancelled("point on face"));
+    }
+    let (native, order) = crate::native::smlib_record_ordered(body.record())?;
+    let order = order.ok_or_else(|| invalid("the body's record is numbered unlike its SMLib body"))?;
+    let nf = native_index(&order.faces, face, "face")?;
+    let on = native.point_on_face(nf, a3(p), tolerance).map_err(|e| KernelError::smlib("point on face", e))?;
+    if crate::stopped() {
+        return Err(cancelled("point on face"));
+    }
+    Ok(on)
+}
+
+/// Exact crossings of the whole line through `through` along `direction` with trimmed record
+/// face `face`: `(parameter, point)` ordered along the line. The record-to-native face mapping
+/// is checked by `smlib_record_ordered`.
+pub fn face_line_hits(body: &Body, face: usize, through: Vec3, direction: Vec3) -> Result<Vec<(f64, Vec3)>> {
+    if crate::stopped() {
+        return Err(cancelled("face line hits"));
+    }
+    let (native, order) = crate::native::smlib_record_ordered(body.record())?;
+    let order = order.ok_or_else(|| invalid("the body's record is numbered unlike its SMLib body"))?;
+    let nf = native_index(&order.faces, face, "face")?;
+    let hits = native
+        .face_line_hits(nf, a3(through), a3(direction))
+        .map(|hits| hits.into_iter().map(|(t, p)| (t, v3(p))).collect())
+        .map_err(|e| KernelError::smlib("face line hits", e))?;
+    if crate::stopped() {
+        return Err(cancelled("face line hits"));
+    }
+    Ok(hits)
+}
+
+/// The conservative exact height span of trimmed face `face` along `plane`'s normal, from its
+/// origin: the exact face bounding box projected on the direction.
+pub fn face_height_bounds(body: &Body, face: usize, plane: &Plane) -> Result<(f64, f64)> {
+    if crate::stopped() {
+        return Err(cancelled("face bounds"));
+    }
+    let (native, order) = crate::native::smlib_record_ordered(body.record())?;
+    let order = order.ok_or_else(|| invalid("the body's record is numbered unlike its SMLib body"))?;
+    let nf = native_index(&order.faces, face, "face")?;
+    let (min, max) = native.face_bounds(nf).map_err(|e| KernelError::smlib("face bounds", e))?;
+    let (origin, n) = (plane.origin, plane.normal());
+    let mut span = (f64::INFINITY, f64::NEG_INFINITY);
+    for k in 0..8 {
+        let pick = |bit: usize, lo: f64, hi: f64| if k & bit == 0 { lo } else { hi };
+        let c = Vec3::new(pick(1, min[0], max[0]), pick(2, min[1], max[1]), pick(4, min[2], max[2]));
+        let h = (c - origin).dot(n);
+        span = (span.0.min(h), span.1.max(h));
+    }
+    if crate::stopped() {
+        return Err(cancelled("face bounds"));
+    }
+    Ok(span)
+}
+
+/// The conservative exact height span of the whole body `body` along `plane`'s normal, from its
+/// origin: every trimmed face's exact bounding box projected on the direction, combined. This is
+/// what the legacy whole-body fallback must also reach past.
+pub fn body_height_bounds(body: &Body, plane: &Plane) -> Result<(f64, f64)> {
+    if crate::stopped() {
+        return Err(cancelled("body bounds"));
+    }
+    let mut span = (f64::INFINITY, f64::NEG_INFINITY);
+    for fi in 0..body.face_count() {
+        let (lo, hi) = face_height_bounds(body, fi, plane)?;
+        span = (span.0.min(lo), span.1.max(hi));
+    }
+    if !(span.0.is_finite() && span.1.is_finite()) {
+        return Err(invalid("a body with no faces has no height bound"));
+    }
+    if crate::stopped() {
+        return Err(cancelled("body bounds"));
+    }
+    Ok(span)
+}
+
+/// Whether face `face` is a full sphere body's single untrimmed spherical face: one face in the
+/// body, a sphere surface, one loop, and that loop is the seam edge used twice in opposite
+/// directions. A spherical cap or a sphere split by another feature fails at least one of these.
+fn is_closed_whole_sphere_face(record: &brep::Brep, face: usize) -> bool {
+    if record.faces.len() != 1 {
+        return false;
+    }
+    let Some(f) = record.faces.get(face) else { return false };
+    if !matches!(f.surface, brep::Surface::Sphere { .. }) || f.loops.len() != 1 {
+        return false;
+    }
+    let brep::Loop::Edges { edges } = &f.loops[0] else { return false };
+    edges.len() == 2 && edges[0].edge == edges[1].edge && edges[0].forward != edges[1].forward
+}
+
+/// The SMLib index of record entity `record` in `order` (empty: the record and SMLib orders are
+/// the same, as [`crate::native::smlib_record_ordered`] verifies).
+fn native_index(order: &[usize], record: usize, what: &str) -> Result<usize> {
+    if order.is_empty() {
+        return Ok(record);
+    }
+    order.iter().position(|&r| r == record).ok_or_else(|| invalid(format!("the {what} {record} is not in the SMLib body's numbering")))
+}
+
+/// The record edges of the section a split made (the faces with no origin in the body it
+/// split).
+fn section_edges(part: &Body) -> Vec<usize> {
+    let Some(history) = part.history() else { return Vec::new() };
+    let record = part.record();
+    let mut edges = std::collections::BTreeSet::new();
+    for (face, prov) in history.faces.iter().enumerate() {
+        if !prov.origins.is_empty() {
+            continue;
+        }
+        for l in record.faces.get(face).map(|f| f.loops.as_slice()).unwrap_or_default() {
+            if let brep::Loop::Edges { edges: used } = l {
+                edges.extend(used.iter().map(|e| e.edge as usize));
+            }
+        }
+    }
+    edges.into_iter().collect()
+}
+
 const SPLIT_BODY: &str = "split body";
 
 /// `body` cut in two by `cut` (SMLib's slice of its tagged copy, giving the parts behind and in
@@ -658,7 +927,8 @@ fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{box_solid, cylinder, measure};
+    use crate::{box_solid, cylinder, extrude, extrude_tapered, measure};
+    use solidcore_record::{Loop2, Region2};
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -892,6 +1162,190 @@ mod tests {
         assert!(split_faces(&b, &[side], &SplitTool::Plane(mid)).is_ok());
         let e = split_faces(&b, &[side, t], &SplitTool::Plane(mid)).unwrap_err().to_string();
         assert!(e.contains(&format!("face {t}")), "{e}");
+    }
+
+    /// RED control for the on-face decision: the section circle crosses a 0.05 mm hole in the
+    /// picked top face between the old 33 sample points. Sampling at 33 points says Kept; the
+    /// exact whole-interval test must say the section is not on the face.
+    #[test]
+    fn a_section_through_a_tiny_hole_in_the_picked_face_is_not_kept() {
+        let outer = Loop2::polygon(&[Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]);
+        // The hole's centre lies on the r 5 section circle at angle 0.1 rad, between the old
+        // samples at 0 and 2*pi/32.
+        let hole = Loop2::circle(Vec2::new(5.0 * 0.1f64.cos(), 5.0 * 0.1f64.sin()), 0.05);
+        let target = extrude(&Plane::XY, &[Region2 { outer, holes: vec![hole] }], 0.0, 10.0).unwrap().remove(0);
+        let face = top(&target, 10.0);
+        let tool = cylinder(Vec3::new(0.0, 0.0, 9.0), Vec3::Z, 5.0, 2.0).unwrap();
+        let kept = face_split_if_on_face(&tool, &target, face, &Plane::XY, 9.0, 11.0).unwrap();
+        assert!(kept.is_none(), "a section crossing a hole in the face was certified as on it");
+    }
+
+    /// RED control for error handling: a face index the target does not have is an actual split
+    /// error, not a certified geometric miss. The legacy fallback must not swallow it.
+    #[test]
+    fn a_missing_face_is_an_error_not_a_certified_miss() {
+        let target = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tool = box_solid(Vec3::new(0.0, 0.0, 40.0), Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY };
+        assert!(face_split_if_on_face(&tool, &target, 99, &plane, 28.0, 32.0).is_err(), "a missing face silently became a miss");
+    }
+
+    /// A stopped job's split is an error, not a geometric miss the legacy trim may hide.
+    #[test]
+    fn a_stopped_split_is_an_error_not_a_miss() {
+        let target = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tool = box_solid(Vec3::new(2.0, 2.0, 20.0), Vec3::new(4.0, 4.0, 22.0)).unwrap();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let r = stop.within(|| face_split_if_on_face(&tool, &target, 0, &Plane::XY, 20.0, 32.0));
+        let e = r.expect_err("a stopped split silently became a miss").to_string();
+        assert!(e.to_lowercase().contains("cancel"), "{e}");
+    }
+
+    /// A full sphere's closed face is the one known construction the legacy trim still serves:
+    /// identified by the stored surface, ahead of the splitter, and returned as a miss.
+    #[test]
+    fn a_sphere_face_is_the_known_legacy_trim_case() {
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 40.0), 15.0).unwrap();
+        let tool = box_solid(Vec3::new(-1.0, -1.0, 20.0), Vec3::new(1.0, 1.0, 22.0)).unwrap();
+        let r = face_split_if_on_face(&tool, &ball, 0, &Plane::XY, 20.0, 26.0).unwrap();
+        assert!(r.is_none(), "the closed sphere face must take the legacy trim path");
+    }
+
+    /// A spherical cap is not the full closed sphere: the typed exception must not swallow it.
+    #[test]
+    fn a_spherical_cap_is_not_the_closed_whole_sphere_exception() {
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 40.0), 15.0).unwrap();
+        assert!(is_closed_whole_sphere_face(ball.record(), 0), "the full ball is the exception");
+        let cutter = box_solid(Vec3::new(-20.0, -20.0, 40.0), Vec3::new(20.0, 20.0, 60.0)).unwrap();
+        let cap = crate::boolean(&ball, &cutter, crate::BoolOp::Cut).unwrap().unwrap();
+        let spherical = (0..cap.face_count()).find(|i| matches!(cap.record().faces[*i].surface, brep::Surface::Sphere { .. })).unwrap();
+        assert!(!is_closed_whole_sphere_face(cap.record(), spherical), "a trimmed sphere is not the exception");
+    }
+
+    /// A freeform (spline) face exactly on a plane is not proved square-planar, so the Extrude
+    /// route treats it as certified: the split stops on the plane with the known lower volume.
+    #[test]
+    fn a_spline_face_exactly_planar_certifies_the_stop() {
+        let target = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = top(&target, 30.0);
+        let mut rec = target.record().clone();
+        let (origin, u, v, domain) = {
+            let face = &rec.faces[top];
+            let Surface::Plane { origin, u_axis, v_axis } = face.surface else { panic!("the box top is a plane") };
+            (v3(origin), v3(u_axis), v3(v_axis), face.domain)
+        };
+        let [[u0, u1], [v0, v1]] = domain;
+        let p = |ui: f64, vi: f64| a3(origin + u * ui + v * vi);
+        let points = vec![vec![p(u0, v0), p(u0, v1)], vec![p(u1, v0), p(u1, v1)]];
+        rec.faces[top].surface = Surface::Spline { u_knots: vec![u0, u0, u1, u1], v_knots: vec![v0, v0, v1, v1], points };
+        rec.faces[top].nurbs = None;
+        let target = Body::from_record(rec).unwrap();
+        assert!(crate::face_surface(&target, top).is_none(), "the spline face is freeform to the analytic query");
+        let tool = box_solid(Vec3::new(2.0, 5.0, 20.0), Vec3::new(8.0, 15.0, 40.0)).unwrap();
+        let plane = Plane { origin: Vec3::ZERO, ..Plane::XY };
+        let parts = face_split_if_on_face(&tool, &target, top, &plane, 20.0, 40.0).unwrap().expect("the section is certified");
+        let v = volumes(&parts);
+        assert_eq!(v.len(), 1, "one piece starts at z 20: {v:?}");
+        assert!(rel(v[0], 6.0 * 10.0 * 10.0) < 1e-6, "{v:?}");
+    }
+
+    #[test]
+    fn exact_line_face_hits_are_analytic() {
+        let boxed = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = top(&boxed, 30.0);
+        let hits = face_line_hits(&boxed, top, Vec3::new(5.0, 5.0, 10.0), Vec3::Z).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!((hits[0].0 - 20.0).abs() < 1e-9 && (hits[0].1 - Vec3::new(5.0, 5.0, 30.0)).len() < 1e-9);
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let side = (0..cyl.face_count()).find(|i| matches!(crate::face_surface(&cyl, *i), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+        let hits = face_line_hits(&cyl, side, Vec3::new(-10.0, 0.0, 5.0), Vec3::X).unwrap();
+        assert_eq!(hits.len(), 2, "a diameter crosses the cylinder side twice: {hits:?}");
+        assert!((hits[0].0 - 5.0).abs() < 1e-9 && (hits[1].0 - 15.0).abs() < 1e-9);
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 40.0), 15.0).unwrap();
+        let hits = face_line_hits(&ball, 0, Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap();
+        assert_eq!(hits.len(), 2, "a diameter crosses the sphere twice: {hits:?}");
+        // A slanted planar face: the exact plane answer, not a mesh facet.
+        let region = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)]),
+            holes: vec![],
+        };
+        let prism = extrude_tapered(&Plane::XY, &region, 20.0, 1.0, 10f64.to_radians(), crate::DraftCorner::default()).unwrap();
+        let (face, plane_point, plane_normal) = (0..prism.face_count())
+            .find_map(|i| match crate::face_surface(&prism, i) {
+                Some(crate::FaceSurface::Plane { normal, point }) if Vec3::from(normal).z.abs() < 0.9 => Some((i, point, Vec3::from(normal))),
+                _ => None,
+            })
+            .expect("a slanted side face");
+        let through = Vec3::new(0.0, 0.0, 10.0);
+        let dir = Vec3::X;
+        let hits = face_line_hits(&prism, face, through, dir).unwrap();
+        assert_eq!(hits.len(), 1, "a line crosses one planar side once: {hits:?}");
+        let want = (plane_point - through).dot(plane_normal) / dir.dot(plane_normal);
+        assert!((hits[0].0 - want).abs() < 1e-9, "{} vs {want}", hits[0].0);
+        assert!((hits[0].1 - (through + dir * want)).len() < 1e-9, "{:?}", hits[0].1);
+        assert!(face_line_hits(&boxed, 99, Vec3::new(5.0, 5.0, 10.0), Vec3::Z).is_err(), "a missing face is an error");
+        assert!(face_line_hits(&boxed, top, Vec3::new(5.0, 5.0, 10.0), Vec3::ZERO).is_err(), "a zero direction is an error");
+        assert!(face_line_hits(&boxed, top, Vec3::new(f64::NAN, 5.0, 10.0), Vec3::Z).is_err(), "a non-finite point is an error");
+        assert!(face_line_hits(&boxed, top, Vec3::new(5.0, 5.0, 10.0), Vec3::new(f64::NAN, 0.0, 0.0)).is_err(), "a non-finite direction is an error");
+    }
+
+    /// A freeform (bilinear spline) face exactly on a plane: the exact query agrees with the
+    /// analytic plane it reproduces.
+    #[test]
+    fn exact_line_hits_on_a_spline_face_match_the_plane() {
+        let target = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = top(&target, 30.0);
+        let mut rec = target.record().clone();
+        let (origin, u, v, domain) = {
+            let face = &rec.faces[top];
+            let Surface::Plane { origin, u_axis, v_axis } = face.surface else { panic!("the box top is a plane") };
+            (v3(origin), v3(u_axis), v3(v_axis), face.domain)
+        };
+        let [[u0, u1], [v0, v1]] = domain;
+        let p = |ui: f64, vi: f64| a3(origin + u * ui + v * vi);
+        let points = vec![vec![p(u0, v0), p(u0, v1)], vec![p(u1, v0), p(u1, v1)]];
+        rec.faces[top].surface = Surface::Spline { u_knots: vec![u0, u0, u1, u1], v_knots: vec![v0, v0, v1, v1], points };
+        rec.faces[top].nurbs = None;
+        let target = Body::from_record(rec).unwrap();
+        let hits = face_line_hits(&target, top, Vec3::new(5.0, 5.0, 10.0), Vec3::Z).unwrap();
+        assert_eq!(hits.len(), 1, "the spline reproduces the plane z = 30: {hits:?}");
+        assert!((hits[0].0 - 20.0).abs() < 1e-9 && (hits[0].1 - Vec3::new(5.0, 5.0, 30.0)).len() < 1e-9, "{hits:?}");
+    }
+
+    /// The target test's tube: both exact crossings of each cylinder, with the pick's levels.
+    #[test]
+    fn exact_line_hits_on_the_target_tube_cross_twice() {
+        let outer = crate::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 20.0).unwrap();
+        let inner = crate::cylinder(Vec3::ZERO, Vec3::Z, 18.0, 20.0).unwrap();
+        let tube = crate::boolean(&outer, &inner, crate::BoolOp::Cut).unwrap().unwrap();
+        let face = |radius: f64| {
+            (0..tube.face_count())
+                .find(|i| matches!(crate::face_surface(&tube, *i), Some(crate::FaceSurface::Cylinder { radius: r, .. }) if (r - radius).abs() < 1e-9))
+                .unwrap_or_else(|| panic!("a cylinder face at radius {radius}"))
+        };
+        let dir = Vec3::new(0.0, -1.0, 0.0);
+        let inner_hits = face_line_hits(&tube, face(18.0), Vec3::new(0.0, -30.0, 10.0), dir).unwrap();
+        assert_eq!(inner_hits.len(), 2, "{inner_hits:?}");
+        assert!((inner_hits[0].0 + 48.0).abs() < 1e-9 && (inner_hits[1].0 + 12.0).abs() < 1e-9, "{inner_hits:?}");
+        let outer_hits = face_line_hits(&tube, face(20.0), Vec3::new(0.0, -30.0, 10.0), dir).unwrap();
+        assert_eq!(outer_hits.len(), 2, "{outer_hits:?}");
+        assert!((outer_hits[0].0 + 50.0).abs() < 1e-9 && (outer_hits[1].0 + 10.0).abs() < 1e-9, "{outer_hits:?}");
+        let from_inside = face_line_hits(&tube, face(20.0), Vec3::new(0.0, -19.0, 10.0), dir).unwrap();
+        assert_eq!(from_inside.len(), 2, "{from_inside:?}");
+        assert!((from_inside[0].0 + 39.0).abs() < 1e-9 && (from_inside[1].0 - 1.0).abs() < 1e-9, "{from_inside:?}");
+    }
+
+    /// A stop while a face query is at its boundary is a cancellation, not a geometric miss.
+    #[test]
+    fn a_stopped_face_query_is_cancelled_not_a_miss() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = top(&b, 30.0);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let r = stop.within(|| face_line_hits(&b, top, Vec3::new(5.0, 5.0, 10.0), Vec3::Z));
+        let e = r.expect_err("a stopped face query").to_string();
+        assert!(e.to_lowercase().contains("cancel"), "{e}");
     }
 
     #[test]

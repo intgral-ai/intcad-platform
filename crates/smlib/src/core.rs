@@ -29,6 +29,7 @@ mod convert_tests;
 pub(crate) mod dump;
 pub(crate) mod file;
 pub(crate) mod history;
+pub(crate) mod line_hits;
 mod measure;
 #[cfg(test)]
 mod measure_tests;
@@ -54,7 +55,10 @@ pub(crate) mod trim;
 mod trim_tests;
 
 pub(crate) use convert::{from_arrays, record_torus, to_arrays};
-pub(crate) use measure::{area, bounds, check, classify_point, edge_face_distance, is_manifold_solid, mass_properties, solid_count};
+pub(crate) use line_hits::face_line_hits;
+pub(crate) use measure::{
+    area, bounds, check, classify_point, edge_face_distance, face_bounds, is_manifold_solid, mass_properties, point_on_face, solid_count,
+};
 
 /// A solidcore body. Its own lock: solidcore's operations take `&mut Brep`, even to measure.
 pub(crate) struct Body(pub(crate) Mutex<solidcore::topology::Brep>);
@@ -573,9 +577,12 @@ fn call_on<T: dump::Answer>(
     };
     drop(in_flight);
     // Stopped, it is no failure to look into, and solidcore may have left the kernel part way.
-    if stop.is_some_and(|s| s.is_cancelled()) {
+    // Use the same canonical cancellation form as the pre-start check so every caller classifies
+    // in-flight cancellation alike. A panic caught in the same race stays Internal: a panic is
+    // never reported as a cancellation, and the fresh kernel keeps the evidence of what failed.
+    if stop.is_some_and(|s| s.is_cancelled()) && !matches!(&r, Err(Error::Internal(_))) {
         put_kernel(None);
-        return r;
+        return Err(Error::Solidcore(format!("{call}: cancelled")));
     }
     let why = match &r {
         Ok(v) => v.refusal(),
@@ -737,5 +744,20 @@ mod tests {
         let r: Result<()> = run("test", |_| panic!("boom"));
         assert!(matches!(r, Err(Error::Internal(ref m)) if m.contains("boom")), "{r:?}");
         assert!(make_box([0.0; 3], [1.0; 3]).is_ok());
+    }
+
+    /// A panic that races a stop is the panic: the caught `Internal` is kept before the
+    /// in-flight check may normalize a raced result to cancellation.
+    #[test]
+    fn a_panic_that_raced_a_stop_stays_internal() {
+        let stop = crate::stop::Stop::new();
+        let trigger = stop.clone();
+        let r: Result<()> = stop.within(|| {
+            run("test", |_| {
+                trigger.stop();
+                panic!("boom");
+            })
+        });
+        assert!(matches!(r, Err(Error::Internal(ref m)) if m.contains("boom")), "{r:?}");
     }
 }
