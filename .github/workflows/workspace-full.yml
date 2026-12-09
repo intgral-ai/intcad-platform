@@ -1,0 +1,259 @@
+name: Platform full workspace suite
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-workspace-full-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  workspace:
+    name: Full workspace (${{ matrix.target }})
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'full-workspace')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_TERM_COLOR: never
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Enable long Windows paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Record the candidate, runner and toolchain
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$HEAD_SHA" || {
+            echo "::error::checked out $actual, expected $HEAD_SHA"
+            exit 1
+          }
+          work_dir="${RUNNER_TEMP//\\//}/workspace-full"
+          mkdir -p "$work_dir"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            target_dir='C:/ci-target'
+          else
+            target_dir="$work_dir/target"
+          fi
+          mkdir -p "$target_dir"
+          {
+            echo "WORK_DIR=$work_dir"
+            echo "LOG_PATH=$work_dir/workspace-full.log"
+            echo "CARGO_TARGET_DIR=$target_dir"
+          } >> "$GITHUB_ENV"
+          {
+            echo "head_sha=$actual"
+            echo "runner_label=${{ matrix.runner }}"
+            echo "runner_os=$RUNNER_OS"
+            echo "runner_arch=$RUNNER_ARCH"
+            echo "image_os=${ImageOS:-unknown}"
+            echo "image_version=${ImageVersion:-unknown}"
+            echo "cargo_target_dir=$target_dir"
+            git rev-parse HEAD
+            git --version
+            rustc -Vv
+            cargo -V
+            uname -a || true
+            nproc || sysctl -n hw.ncpu || true
+          } | tee "$work_dir/context.log"
+          {
+            printf 'disk before fetch\n'
+            df -h "$work_dir" "$target_dir" || true
+            du -sh "$target_dir" || true
+          } > "$work_dir/disk.log" 2>&1
+      - name: Fetch locked dependencies
+        env:
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked 2>&1 | tee "$WORK_DIR/fetch.log"
+      - name: Build the workspace test targets without running
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          test "$host" = "$NATIVE_TARGET" || {
+            echo "::error::rustc host $host does not match $NATIVE_TARGET"
+            exit 1
+          }
+          free_kb=$(df -Pk "$CARGO_TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
+          printf 'host=%s\npre_test_free_kb=%s\n' "$host" "$free_kb" | tee "$WORK_DIR/build-context.log"
+          set +e
+          cargo test --locked --offline --profile ci --target "$NATIVE_TARGET" --workspace --no-run \
+            --message-format=json > "$WORK_DIR/build.jsonl" 2> "$WORK_DIR/build.log"
+          build_rc=$?
+          cargo metadata --locked --offline --format-version 1 --no-deps \
+            > "$WORK_DIR/metadata.json" 2>> "$WORK_DIR/build.log"
+          metadata_rc=$?
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py inventory \
+            --build-jsonl "$WORK_DIR/build.jsonl" \
+            --metadata "$WORK_DIR/metadata.json" \
+            --head-sha "$HEAD_SHA" \
+            --target "$NATIVE_TARGET" \
+            --output "$WORK_DIR/inventory.json" > "$WORK_DIR/inventory.log" 2>&1
+          inventory_rc=$?
+          set -e
+          {
+            printf 'disk after build\n'
+            df -h "$WORK_DIR" "$CARGO_TARGET_DIR" || true
+            du -sh "$CARGO_TARGET_DIR" || true
+          } >> "$WORK_DIR/disk.log" 2>&1
+          if (( build_rc != 0 || metadata_rc != 0 || inventory_rc != 0 )); then
+            exit 1
+          fi
+      - name: Run the unfiltered workspace suite
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: >-
+          bash --noprofile --norc -e -o pipefail scripts/workspace_full_run.sh
+          "$NATIVE_TARGET" "$LOG_PATH" "$WORK_DIR"
+      - name: Summarize the run
+        if: ${{ always() }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          mkdir -p "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py summary \
+            --log "$work_dir/workspace-full.log" \
+            --cargo-exit-file "$work_dir/cargo.exit" \
+            --output "$work_dir/summary.json" \
+            --head-sha "$HEAD_SHA" \
+            --target "$NATIVE_TARGET" \
+            --runner-label "$RUNNER_LABEL" \
+            --step-summary "${GITHUB_STEP_SUMMARY:-}"
+          {
+            printf 'disk after tests\n'
+            df -h "$work_dir" "${CARGO_TARGET_DIR:-$work_dir}" || true
+            du -sh "${CARGO_TARGET_DIR:-$work_dir}" || true
+          } >> "$work_dir/disk.log" 2>&1
+      - name: Upload the workspace log and evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-full-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/workspace-full/workspace-full.log
+            ${{ runner.temp }}/workspace-full/log.evidence
+            ${{ runner.temp }}/workspace-full/cargo.exit
+            ${{ runner.temp }}/workspace-full/summary.json
+            ${{ runner.temp }}/workspace-full/inventory.json
+            ${{ runner.temp }}/workspace-full/metadata.json
+            ${{ runner.temp }}/workspace-full/inventory.log
+            ${{ runner.temp }}/workspace-full/context.log
+            ${{ runner.temp }}/workspace-full/build-context.log
+            ${{ runner.temp }}/workspace-full/build.log
+            ${{ runner.temp }}/workspace-full/fetch.log
+            ${{ runner.temp }}/workspace-full/disk.log
+          if-no-files-found: error
+          retention-days: 7
+
+  bind:
+    name: Bind three workspace results
+    needs: workspace
+    if: >-
+      ${{ always() && (github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'full-workspace')) ) }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Download the three workspace artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          input="$RUNNER_TEMP/workspace-full-bind"
+          rm -rf "$input"
+          mkdir -p "$input"
+          status=0
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            name="workspace-full-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${target}"
+            if gh run download "$GITHUB_RUN_ID" --name "$name" --dir "$input/$target"; then
+              echo "downloaded $name"
+            else
+              echo "::error::could not download $name"
+              mkdir -p "$input/$target"
+              status=1
+            fi
+          done
+          echo "BIND_INPUT=$input" >> "$GITHUB_ENV"
+          echo "BIND_DOWNLOAD_STATUS=$status" >> "$GITHUB_ENV"
+      - name: Validate the logs and write the workspace record
+        env:
+          WORKSPACE_RESULT: ${{ needs.workspace.result }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/workspace_full.py bind \
+            --input-dir "$BIND_INPUT" \
+            --expected-head "$HEAD_SHA" \
+            --workspace-result "$WORKSPACE_RESULT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --event "$GITHUB_EVENT_NAME" \
+            --download-status "${BIND_DOWNLOAD_STATUS:-1}" \
+            --output "$RUNNER_TEMP/workspace-full-record.json"
+      - name: Upload the workspace record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-full-record-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-full-record.json
+          if-no-files-found: error
+          retention-days: 7
