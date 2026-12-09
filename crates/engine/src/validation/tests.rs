@@ -1548,6 +1548,162 @@ fn a_stale_replay_of_a_purged_run_is_not_returned_a_pin() {
 }
 
 #[test]
+fn a_cross_port_sweep_blocks_pin_acquisition_then_removes() {
+    let root = scratch("cross-port-sweep-first");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-sweep-first", analytic_design());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(now));
+    let limits = Limits { retention: std::time::Duration::ZERO, ..Limits::default() };
+    let port_a = Arc::new(port_with(&store, &candidates, runner_with(Vec::new()), limits.clone(), clock.clone()));
+    let port_b = Arc::new(port_with(&store, &candidates, runner_with(Vec::new()), limits, clock));
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let run = port_a.submit(&candidate, &reference, &generate_submission_key(now)).unwrap();
+    port_a.unpin_run(&run.run_id, "cand-sweep-first").unwrap();
+    let (cleanup_events, cleanup_event_rx) = std::sync::mpsc::channel::<GuardEvent>();
+    let (cleanup_at_tx, cleanup_at_rx) = std::sync::mpsc::channel();
+    let (cleanup_release_tx, cleanup_release_rx) = std::sync::mpsc::channel::<()>();
+    let cleanup_release = Arc::new(Mutex::new(cleanup_release_rx));
+    let _cleanup_unblock = TestRelease(cleanup_release_tx);
+    let cleanup = {
+        let port = Arc::clone(&port_b);
+        let events = cleanup_events.clone();
+        let at = cleanup_at_tx.clone();
+        let release = Arc::clone(&cleanup_release);
+        thread::spawn(move || {
+            let event_hook: Arc<dyn Fn(GuardEvent) + Send + Sync> = Arc::new(move |event| {
+                let _ = events.send(event);
+            });
+            let at_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = at.send(());
+                let _ = release.lock().unwrap_or_else(|p| p.into_inner()).recv();
+            });
+            set_guard_event_hook(Some(event_hook));
+            set_cleanup_guarded_hook(Some(at_hook));
+            port.cleanup(now)
+        })
+    };
+    cleanup_at_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the sweep reaches its guarded section");
+    let mut sweep_acquired = false;
+    while let Ok(event) = cleanup_event_rx.try_recv() {
+        sweep_acquired |= event == GuardEvent::Acquired;
+    }
+    assert!(sweep_acquired, "the sweep must hold the shared candidate guard");
+    let (pin_events, pin_event_rx) = std::sync::mpsc::channel::<GuardEvent>();
+    let pin = {
+        let port = Arc::clone(&port_a);
+        let run_id = run.run_id.clone();
+        let events = pin_events.clone();
+        thread::spawn(move || {
+            let event_hook: Arc<dyn Fn(GuardEvent) + Send + Sync> = Arc::new(move |event| {
+                let _ = events.send(event);
+            });
+            set_guard_event_hook(Some(event_hook));
+            port.pin_run(&run_id, "cand-sweep-first")
+        })
+    };
+    let event = pin_event_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the pin reaches the guard");
+    assert_eq!(event, GuardEvent::Contended, "the pin must report observed contention while the sweep holds the guard");
+    assert!(pin_event_rx.try_recv().is_err(), "no acquired event may appear while the sweep holds the guard");
+    drop(_cleanup_unblock);
+    let _ = cleanup.join().unwrap();
+    let acquired = pin_event_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the pin acquires after the sweep releases");
+    assert_eq!(acquired, GuardEvent::Acquired);
+    let pinned = pin.join().unwrap();
+    assert!(matches!(pinned, Err(PinError::MissingBacking(_))));
+    assert!(!candidates.join("cand-sweep-first.zip").exists(), "the sweep removed the container");
+    assert!(!candidates.join("cand-sweep-first.json").exists(), "the sweep removed the lookup record");
+    assert!(!candidate::is_pinned(&candidates, "cand-sweep-first"), "no candidate marker on removed inputs");
+    assert!(!port_a.store.run_pin_path("cand-sweep-first", &run.run_id).is_file(), "no run pin on removed inputs");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_pin_before_a_cross_port_sweep_keeps_inputs_marker_and_run_pin() {
+    let root = scratch("cross-port-pin-first");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-pin-first", analytic_design());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(now));
+    let limits = Limits { retention: std::time::Duration::ZERO, ..Limits::default() };
+    let port_a = Arc::new(port_with(&store, &candidates, runner_with(Vec::new()), limits.clone(), clock.clone()));
+    let port_b = Arc::new(port_with(&store, &candidates, runner_with(Vec::new()), limits, clock));
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let run = port_a.submit(&candidate, &reference, &generate_submission_key(now)).unwrap();
+    port_a.unpin_run(&run.run_id, "cand-pin-first").unwrap();
+    let (pin_events, pin_event_rx) = std::sync::mpsc::channel::<GuardEvent>();
+    let (pin_at_tx, pin_at_rx) = std::sync::mpsc::channel();
+    let (pin_release_tx, pin_release_rx) = std::sync::mpsc::channel::<()>();
+    let pin_release = Arc::new(Mutex::new(pin_release_rx));
+    let _pin_unblock = TestRelease(pin_release_tx);
+    let pin = {
+        let port = Arc::clone(&port_a);
+        let run_id = run.run_id.clone();
+        let events = pin_events.clone();
+        let at = pin_at_tx.clone();
+        let release = Arc::clone(&pin_release);
+        thread::spawn(move || {
+            let event_hook: Arc<dyn Fn(GuardEvent) + Send + Sync> = Arc::new(move |event| {
+                let _ = events.send(event);
+            });
+            let at_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = at.send(());
+                let _ = release.lock().unwrap_or_else(|p| p.into_inner()).recv();
+            });
+            set_guard_event_hook(Some(event_hook));
+            set_pin_after_inputs_hook(Some(at_hook));
+            port.pin_run(&run_id, "cand-pin-first")
+        })
+    };
+    pin_at_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the pin passes its input check");
+    let mut pin_holds = false;
+    while let Ok(event) = pin_event_rx.try_recv() {
+        pin_holds |= event == GuardEvent::Acquired;
+    }
+    assert!(pin_holds, "the pin holds the shared candidate guard");
+    let (cleanup_events, cleanup_event_rx) = std::sync::mpsc::channel::<GuardEvent>();
+    let (cleanup_at_tx, cleanup_at_rx) = std::sync::mpsc::channel();
+    let (cleanup_release_tx, cleanup_release_rx) = std::sync::mpsc::channel::<()>();
+    let cleanup_release = Arc::new(Mutex::new(cleanup_release_rx));
+    let _cleanup_unblock = TestRelease(cleanup_release_tx);
+    let cleanup = {
+        let port = Arc::clone(&port_b);
+        let events = cleanup_events.clone();
+        let at = cleanup_at_tx.clone();
+        let release = Arc::clone(&cleanup_release);
+        thread::spawn(move || {
+            let event_hook: Arc<dyn Fn(GuardEvent) + Send + Sync> = Arc::new(move |event| {
+                let _ = events.send(event);
+            });
+            let at_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = at.send(());
+                let _ = release.lock().unwrap_or_else(|p| p.into_inner()).recv();
+            });
+            set_guard_event_hook(Some(event_hook));
+            set_cleanup_guarded_hook(Some(at_hook));
+            port.cleanup(now)
+        })
+    };
+    let event = cleanup_event_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the sweep reaches the guard");
+    assert_eq!(event, GuardEvent::Contended, "the sweep must report observed contention while the pin holds the guard");
+    assert!(cleanup_event_rx.try_recv().is_err(), "no acquired event may appear while the pin holds the guard");
+    drop(_pin_unblock);
+    let pinned = pin.join().unwrap();
+    assert!(matches!(pinned, Ok(PinOutcome::Pinned)));
+    let acquired = cleanup_event_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("the sweep acquires after the pin releases");
+    assert_eq!(acquired, GuardEvent::Acquired);
+    cleanup_at_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the sweep reaches its guarded section");
+    drop(_cleanup_unblock);
+    let _ = cleanup.join().unwrap();
+    assert!(candidate::lookup(&candidates, "cand-pin-first").is_ok());
+    assert!(candidate::is_pinned(&candidates, "cand-pin-first"));
+    assert!(port_a.store.run_pin_path("cand-pin-first", &run.run_id).is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_unbacked_pin_is_refused_without_files() {
     let root = scratch("unbacked-pin-run");
     let candidates = root.join("candidates");
