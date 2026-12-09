@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 
 TARGETS = (
     "x86_64-unknown-linux-gnu",
@@ -753,7 +754,7 @@ def lexical_components(value: str, triple: str) -> tuple[str, ...] | None:
         return None
     if value != value.strip():
         return None
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
+    if any(unicodedata.category(character) == "Cc" for character in value):
         return None
     platform = target_platform(triple)
     text = value

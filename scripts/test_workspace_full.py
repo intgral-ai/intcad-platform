@@ -2647,6 +2647,11 @@ class DynamicEnvironmentTests(unittest.TestCase):
                 "/x/sysroot/lib\x01", "/x/sysroot", LINUX, strict=True
             )
         )
+        self.assertFalse(
+            workspace_full.path_within(
+                "/x/sysroot/lib\x85", "/x/sysroot", LINUX, strict=True
+            )
+        )
         self.assertTrue(
             workspace_full.path_within(
                 r"\\?\C:\a\lib", r"C:\a", WINDOWS, strict=True
