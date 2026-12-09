@@ -5,6 +5,15 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Releases a blocked worker when the test returns, even by panic.
+struct TestRelease(std::sync::mpsc::Sender<()>);
+
+impl Drop for TestRelease {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -1405,6 +1414,236 @@ fn pin_run_and_cleanup_never_leave_a_pin_on_a_removed_candidate() {
     let lookup_ok = candidate::lookup(&candidates, "cand-pin-cleanup").is_ok();
     assert_eq!(pinned.is_ok(), lookup_ok, "a pin exists exactly when the candidate still exists");
     assert_eq!(candidate::is_pinned(&candidates, "cand-pin-cleanup"), lookup_ok);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_backed_pin_run_keeps_the_candidate_when_its_pin_wins_the_cleanup_race() {
+    let root = scratch("backed-pin-cleanup-race");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-backed-cleanup", analytic_design());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(now));
+    let limits = Limits { retention: std::time::Duration::ZERO, ..Limits::default() };
+    let port = port_with(&store, &candidates, runner_with(Vec::new()), limits, clock.clone());
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let run = port.submit(&candidate, &reference, &generate_submission_key(now)).unwrap();
+    // The admitted, queued run whose pin was lost before a restart: exactly the state
+    // `pin_recovered` sees. It is visible, so cleanup may not sweep it as a crash leftover.
+    port.unpin_run(&run.run_id, "cand-backed-cleanup").unwrap();
+    assert!(!candidate::is_pinned(&candidates, "cand-backed-cleanup"));
+    let port = Arc::new(port);
+    let barrier = Arc::new(Barrier::new(2));
+    let pin = {
+        let port = Arc::clone(&port);
+        let barrier = Arc::clone(&barrier);
+        let run_id = run.run_id.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            port.pin_run(&run_id, "cand-backed-cleanup")
+        })
+    };
+    let cleanup = {
+        let port = Arc::clone(&port);
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            port.cleanup(now)
+        })
+    };
+    let pinned = pin.join().unwrap();
+    let _ = cleanup.join().unwrap();
+    let lookup_ok = candidate::lookup(&candidates, "cand-backed-cleanup").is_ok();
+    assert_eq!(pinned.is_ok(), lookup_ok, "a pin exists exactly when the candidate still exists");
+    assert_eq!(candidate::is_pinned(&candidates, "cand-backed-cleanup"), lookup_ok);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_worker_that_finishes_before_the_first_pin_is_returned_as_the_result() {
+    let root = scratch("worker-before-pin");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-worker-before-pin", analytic_design());
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    let profile = native_basic_profile();
+    let reference = profile_ref(&profile).unwrap();
+    let port = Arc::new(port_with(&store, &candidates, runner_with(pass_checks(&profile)), Limits::default(), clock));
+    let key = generate_submission_key(1_760_000_000_000);
+    let reached = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let submit = {
+        let port = Arc::clone(&port);
+        let candidate = candidate.clone();
+        let reference = reference.clone();
+        let key = key.clone();
+        let reached = Arc::clone(&reached);
+        let release = Arc::clone(&release);
+        thread::spawn(move || {
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                reached.wait();
+                release.wait();
+            });
+            set_pin_start_hook(Some(hook));
+            port.submit(&candidate, &reference, &key)
+        })
+    };
+    // The submit has published the queued run and is paused before its first pin.
+    reached.wait();
+    port.pump().unwrap();
+    release.wait();
+    let submitted = submit.join().unwrap().unwrap();
+    assert_eq!(submitted.state, ValidationState::Passed);
+    assert!(!candidate::is_pinned(&candidates, "cand-worker-before-pin"));
+    assert!(!port.store.run_pin_path("cand-worker-before-pin", &submitted.run_id).is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_stale_replay_of_a_purged_run_is_not_returned_a_pin() {
+    let root = scratch("stale-replay-purged");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-stale-replay", analytic_design());
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    let limits = Limits { retention: std::time::Duration::ZERO, ..Limits::default() };
+    let port = Arc::new(port_with(&store, &candidates, runner_with(Vec::new()), limits, clock));
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let key_a = generate_submission_key(1_760_000_000_000);
+    let run_a = port.submit(&candidate, &reference, &key_a).unwrap();
+    let run_b = port.submit(&candidate, &reference, &generate_submission_key(1_760_000_000_001)).unwrap();
+    assert!(candidate::is_pinned(&candidates, "cand-stale-replay"));
+    let reached = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let replay = {
+        let port = Arc::clone(&port);
+        let candidate = candidate.clone();
+        let reference = reference.clone();
+        let key = key_a.clone();
+        let reached = Arc::clone(&reached);
+        let release = Arc::clone(&release);
+        thread::spawn(move || {
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                reached.wait();
+                release.wait();
+            });
+            set_pin_start_hook(Some(hook));
+            port.submit(&candidate, &reference, &key)
+        })
+    };
+    // The replay read the run as queued and is paused before its pin attempt.
+    reached.wait();
+    port.cancel(&run_a.run_id).unwrap();
+    assert!(port.cleanup(1_760_000_000_000) >= 1, "the cancelled run reaches retention zero");
+    assert!(!port.store.admission_path(&run_a.run_id).is_file());
+    assert!(!port.store.state_path(&run_a.run_id).is_file());
+    release.wait();
+    let replayed = replay.join().unwrap();
+    assert_eq!(replayed.unwrap_err().code, ErrorCode::NotFound, "the purged run is gone");
+    assert!(!port.store.run_pin_path("cand-stale-replay", &run_a.run_id).is_file());
+    assert!(port.store.run_pin_path("cand-stale-replay", &run_b.run_id).is_file());
+    assert!(candidate::is_pinned(&candidates, "cand-stale-replay"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_unbacked_pin_is_refused_without_files() {
+    let root = scratch("unbacked-pin-run");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let _candidate = write_candidate(&candidates, "cand-unbacked", analytic_design());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let clock = Arc::new(ManualClock::new(now));
+    let port = port_with(&store, &candidates, runner_with(Vec::new()), Limits::default(), clock);
+    let run_id = generate_run_id(now);
+    let outcome = port.pin_run(&run_id, "cand-unbacked");
+    match outcome {
+        Err(PinError::MissingBacking(message)) => {
+            assert!(message.contains(&run_id) && message.contains("admission"), "{message}");
+        }
+        other => panic!("an unbacked run must report missing backing, got {other:?}"),
+    }
+    port.pin_recovered(&run_id, "cand-unbacked").unwrap();
+    assert!(!candidate::is_pinned(&candidates, "cand-unbacked"));
+    assert!(!port.store.run_pin_path("cand-unbacked", &run_id).is_file());
+    assert!(port.store.pinned_runs("cand-unbacked").is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_metadata_failure_is_a_storage_error_not_a_refusal() {
+    let root = scratch("metadata-storage-error");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-metadata-error", analytic_design());
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    let port = port_with(&store, &candidates, runner_with(Vec::new()), Limits::default(), clock);
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let run = port.submit(&candidate, &reference, &generate_submission_key(1_760_000_000_000)).unwrap();
+    port.unpin_run(&run.run_id, "cand-metadata-error").unwrap();
+    let inputs = candidates.join("cand-metadata-error.zip");
+    std::fs::remove_file(&inputs).unwrap();
+    std::os::unix::fs::symlink(&inputs, &inputs).unwrap();
+    let error = port.pin_run(&run.run_id, "cand-metadata-error").unwrap_err();
+    match error {
+        PinError::Storage(error) => {
+            assert_eq!(error.code, ErrorCode::InternalError, "{error}");
+            assert!(error.message.contains(&inputs.display().to_string()), "{error}");
+        }
+        other => panic!("a metadata failure is storage, got {other:?}"),
+    }
+    let replayed = port.pin_recovered(&run.run_id, "cand-metadata-error").unwrap_err();
+    assert_eq!(replayed.code, ErrorCode::InternalError, "a replay may not swallow a storage failure");
+    assert!(!candidate::is_pinned(&candidates, "cand-metadata-error"));
+    assert!(!port.store.run_pin_path("cand-metadata-error", &run.run_id).is_file());
+    let _ = std::fs::remove_file(&inputs);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_marker_write_failure_is_a_storage_error() {
+    let root = scratch("marker-storage-error");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-marker-error", analytic_design());
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    let port = port_with(&store, &candidates, runner_with(Vec::new()), Limits::default(), clock);
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let run = port.submit(&candidate, &reference, &generate_submission_key(1_760_000_000_000)).unwrap();
+    port.unpin_run(&run.run_id, "cand-marker-error").unwrap();
+    set_marker_fault(true);
+    let error = port.pin_run(&run.run_id, "cand-marker-error").unwrap_err();
+    match error {
+        PinError::Storage(error) => {
+            assert_eq!(error.code, ErrorCode::InternalError, "{error}");
+            assert!(error.message.contains(".pin"), "{error}");
+        }
+        other => panic!("a marker write failure is storage, got {other:?}"),
+    }
+    assert!(!candidate::is_pinned(&candidates, "cand-marker-error"));
+    assert!(!port.store.run_pin_path("cand-marker-error", &run.run_id).is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_terminal_replay_returns_its_state_without_pinning_again() {
+    let root = scratch("terminal-replay");
+    let candidates = root.join("candidates");
+    let store = root.join("validation");
+    let candidate = write_candidate(&candidates, "cand-terminal-replay", analytic_design());
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    let port = port_with(&store, &candidates, runner_with(Vec::new()), Limits::default(), clock);
+    let reference = profile_ref(&native_basic_profile()).unwrap();
+    let key = generate_submission_key(1_760_000_000_000);
+    let run = port.submit(&candidate, &reference, &key).unwrap();
+    port.cancel(&run.run_id).unwrap();
+    assert!(!candidate::is_pinned(&candidates, "cand-terminal-replay"));
+    let replayed = port.submit(&candidate, &reference, &key).unwrap();
+    assert_eq!(replayed.state, ValidationState::Cancelled);
+    assert!(!candidate::is_pinned(&candidates, "cand-terminal-replay"));
+    assert!(!port.store.run_pin_path("cand-terminal-replay", &run.run_id).is_file());
     let _ = std::fs::remove_dir_all(root);
 }
 
