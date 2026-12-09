@@ -556,7 +556,7 @@ fn oversized_or_non_quadratic_nets_are_refused_before_recognition() {
     assert_eq!(crate::record_torus(&edge, 2e-5).unwrap(), None, "not a torus");
     assert_eq!(super::convert::CONSTRUCTIONS.with(std::cell::Cell::get), 1, "4096 CVs pass the cap");
     // Degree 3 in u: the same counts with one more knot in each span make a cubic net.
-    let mut cubic_knots: Vec<f64> = u_knots.iter().copied().collect();
+    let mut cubic_knots: Vec<f64> = u_knots.to_vec();
     cubic_knots.insert(1, 0.0);
     let cubic = b::Surface::RationalSpline { u_knots: cubic_knots, v_knots, homogeneous: vec![homogeneous[0].clone(); n] };
     assert_eq!(crate::record_torus(&cubic, 2e-5).unwrap(), None);
