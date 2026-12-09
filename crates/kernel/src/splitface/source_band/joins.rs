@@ -8,7 +8,7 @@
 
 use solidcore_record::brep::{Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, Shell, Surface};
 
-use super::{I, generated, trim};
+use super::{I, atlas, generated, trim};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::splitface) enum JoinError {
@@ -37,11 +37,16 @@ enum Shape {
 
 fn check(record: &Brep, shape: Shape) -> Result<(), JoinError> {
     structure(record, shape)?;
+    let mut errors = vec![I::point(0.0); record.edges.len()];
     for (id, edge) in record.edges.iter().enumerate() {
-        join(record, id as u32, edge, shape)?;
+        errors[id] = join(record, id as u32, edge, shape)?;
+    }
+    let mut metrics = vec![None; record.faces.len()];
+    for (id, face) in record.faces.iter().enumerate() {
+        metrics[id] = chart_metric(record, face);
     }
     for vertex in 0..record.vertices.len() {
-        corner(record, vertex as u32)?;
+        corner(record, vertex as u32, &errors, &metrics)?;
     }
     Ok(())
 }
@@ -163,7 +168,7 @@ fn use_at<'a>(record: &'a Brep, r: &EdgeUseRef) -> Option<&'a OrientedEdge> {
     edges.get(r.position as usize)
 }
 
-fn join(record: &Brep, id: u32, edge: &Edge, shape: Shape) -> Result<(), JoinError> {
+fn join(record: &Brep, id: u32, edge: &Edge, shape: Shape) -> Result<I, JoinError> {
     use JoinError::Unsupported;
     let [a, b] = edge.uses.as_slice() else { return Err(Unsupported("two uses per edge")) };
     let mut total = I::point(0.0);
@@ -179,11 +184,11 @@ fn join(record: &Brep, id: u32, edge: &Edge, shape: Shape) -> Result<(), JoinErr
                 if !matches!(shape, Shape::Retained { section, .. } if section == r.face) {
                     return Err(Unsupported("unexpected cylindrical join"));
                 }
-                generated::lift_bound(face, use_, edge, record.tolerance).ok_or(Unsupported("shared generated join"))?
+                I::point(generated::lift_bound(face, use_, edge, record.tolerance).ok_or(Unsupported("shared generated join"))?)
             }
             _ => return Err(Unsupported("join surface")),
         };
-        total = total.add(I::point(bound)).ok_or(Unsupported("join composition"))?;
+        total = total.add(bound).ok_or(Unsupported("join composition"))?;
     }
     let budget = link_budget(record, edge).ok_or(Unsupported("join tolerance"))?;
     if !(total.hi < budget) {
@@ -199,7 +204,7 @@ fn join(record: &Brep, id: u32, edge: &Edge, shape: Shape) -> Result<(), JoinErr
             return Err(Unsupported("directed join incidence"));
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 fn link_budget(record: &Brep, edge: &Edge) -> Option<f64> {
@@ -210,51 +215,54 @@ fn link_budget(record: &Brep, edge: &Edge) -> Option<f64> {
 }
 
 /// Whole active interval separation between the planar pcurve lift and the
-/// actual 3D edge. Supports the stored affine line and rational quadratic arc
-/// forms only; anything else is inconclusive.
-fn planar_lift(face: &Face, use_: &OrientedEdge, edge: &Edge) -> Option<f64> {
+/// actual 3D edge. Supports the stored affine line and single clamped rational
+/// quadratic arc forms only; anything else is inconclusive.
+fn planar_lift(face: &Face, use_: &OrientedEdge, edge: &Edge) -> Option<I> {
     let Surface::Plane { origin, u_axis, v_axis } = *face.parameters() else { return None };
-    let lift_affine = |[u, v]: [f64; 2]| -> Option<[f64; 4]> {
-        let mut out = [0.0; 4];
+    let lift_affine = |[u, v]: [f64; 2]| -> Option<[I; 4]> {
+        let mut out = [I::point(0.0); 4];
         for d in 0..3 {
-            out[d] = I::point(origin[d]).add(I::point(u_axis[d]).mul(I::point(u))?)?.add(I::point(v_axis[d]).mul(I::point(v))?)?.hi;
+            out[d] = I::point(origin[d]).add(I::point(u_axis[d]).mul(I::point(u))?)?.add(I::point(v_axis[d]).mul(I::point(v))?)?;
         }
-        out[3] = 1.0;
+        out[3] = I::point(1.0);
         Some(out)
     };
-    let lift_rational = |[hu, hv, w]: [f64; 3]| -> Option<[f64; 4]> {
-        let mut out = [0.0; 4];
+    let lift_rational = |[hu, hv, w]: [f64; 3]| -> Option<[I; 4]> {
+        if w <= 0.0 {
+            return None;
+        }
+        let mut out = [I::point(0.0); 4];
         for d in 0..3 {
             out[d] =
-                I::point(origin[d]).mul(I::point(w))?.add(I::point(u_axis[d]).mul(I::point(hu))?)?.add(I::point(v_axis[d]).mul(I::point(hv))?)?.hi;
+                I::point(origin[d]).mul(I::point(w))?.add(I::point(u_axis[d]).mul(I::point(hu))?)?.add(I::point(v_axis[d]).mul(I::point(hv))?)?;
         }
-        out[3] = w;
+        out[3] = I::point(w);
         Some(out)
     };
+    let [lo, hi] = edge.interval;
     let (lifted, knots) = match &use_.pcurve {
         Curve2::Spline { knots, points } => {
-            let [lo, hi] = edge.interval;
             if points.len() != 2 || knots != &[lo, lo, hi, hi] {
                 return None;
             }
             let [a, b] = points.as_slice() else { return None };
-            (vec![lift_affine(*a)?, lift_affine(*b)?], knots)
+            (vec![lift_affine(*a)?, lift_affine(*b)?], knots.clone())
         }
         Curve2::RationalSpline { knots, homogeneous } => {
-            if homogeneous.len() != 3 {
+            if homogeneous.len() != 3 || knots != &[lo, lo, lo, hi, hi, hi] {
                 return None;
             }
-            (homogeneous.iter().map(|p| lift_rational([p[0], p[1], p[2]])).collect::<Option<Vec<_>>>()?, knots)
+            (homogeneous.iter().map(|p| lift_rational([p[0], p[1], p[2]])).collect::<Option<Vec<_>>>()?, knots.clone())
         }
     };
     let (physical, physical_knots) = actual_edge(edge)?;
-    if lifted.len() != physical.len() || knots != &physical_knots {
+    if lifted.len() != physical.len() || knots != physical_knots {
         return None;
     }
     span_error(&lifted, &physical)
 }
 
-fn actual_edge(edge: &Edge) -> Option<(Vec<[f64; 4]>, Vec<f64>)> {
+fn actual_edge(edge: &Edge) -> Option<(Vec<[I; 4]>, Vec<f64>)> {
     let [lo, hi] = edge.interval;
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return None;
@@ -265,33 +273,33 @@ fn actual_edge(edge: &Edge) -> Option<(Vec<[f64; 4]>, Vec<f64>)> {
             for (i, slot) in d.iter_mut().enumerate() {
                 *slot = I::point(end[i]).sub(I::point(start[i]))?;
             }
-            let at = |t: f64| -> Option<[f64; 4]> {
-                let mut p = [0.0; 4];
+            let at = |t: f64| -> Option<[I; 4]> {
+                let mut p = [I::point(0.0); 4];
                 for i in 0..3 {
-                    p[i] = I::point(start[i]).add(d[i].mul(I::point(t))?)?.hi;
+                    p[i] = I::point(start[i]).add(d[i].mul(I::point(t))?)?;
                 }
-                p[3] = 1.0;
+                p[3] = I::point(1.0);
                 Some(p)
             };
             Some((vec![at(lo)?, at(hi)?], vec![lo, lo, hi, hi]))
         }
-        Curve::RationalSpline { knots, homogeneous } if homogeneous.len() == 3 => {
-            let degree = knots.len().checked_sub(homogeneous.len() + 1)?;
-            let active = [*knots.get(degree)?, *knots.get(homogeneous.len())?];
-            (active == edge.interval && homogeneous.iter().all(|p| p[3] > 0.0)).then(|| (homogeneous.clone(), knots.clone()))
+        Curve::RationalSpline { knots, homogeneous }
+            if homogeneous.len() == 3 && knots == &[lo, lo, lo, hi, hi, hi] && homogeneous.iter().all(|p| p[3] > 0.0) =>
+        {
+            Some((homogeneous.iter().map(|p| p.map(I::point)).collect(), knots.clone()))
         }
         _ => None,
     }
 }
 
-fn span_error(a: &[[f64; 4]], b: &[[f64; 4]]) -> Option<f64> {
+fn span_error(a: &[[I; 4]], b: &[[I; 4]]) -> Option<I> {
     let degree = a.len().checked_sub(1)?;
     if degree == 0 || degree > 2 || a.len() != b.len() {
         return None;
     }
-    let wa = a.iter().map(|p| p[3]).fold(f64::INFINITY, f64::min);
-    let wb = b.iter().map(|p| p[3]).fold(f64::INFINITY, f64::min);
-    if !(wa > 0.0 && wb > 0.0 && a.iter().chain(b).all(|p| p[..3].iter().all(|x| x.is_finite()))) {
+    let floor = |p: &[[I; 4]]| p.iter().map(|q| q[3].lo).fold(f64::INFINITY, f64::min);
+    let (wa, wb) = (floor(a), floor(b));
+    if !(wa > 0.0 && wb > 0.0 && a.iter().chain(b).all(|p| (0..3).all(|d| p[d].lo.is_finite() && p[d].hi.is_finite()))) {
         return None;
     }
     let denominator = I::point(wa).mul(I::point(wb))?;
@@ -300,22 +308,58 @@ fn span_error(a: &[[f64; 4]], b: &[[f64; 4]]) -> Option<f64> {
         let mut coefficients = vec![I::point(0.0); 2 * degree + 1];
         for (i, p) in a.iter().enumerate() {
             for (j, q) in b.iter().enumerate() {
-                let term = I::point(p[d]).mul(I::point(q[3]))?.sub(I::point(q[d]).mul(I::point(p[3]))?)?;
-                let scale = binomial(degree, i) * binomial(degree, j) / binomial(2 * degree, i + j);
-                coefficients[i + j] = coefficients[i + j].add(term.mul(I::point(scale))?)?;
+                let term = p[d].mul(q[3])?.sub(q[d].mul(p[3])?)?;
+                let factor = I::point(binomial(degree, i)).mul(I::point(binomial(degree, j)))?.div_pos(I::point(binomial(2 * degree, i + j)))?;
+                coefficients[i + j] = coefficients[i + j].add(term.mul(factor)?)?;
             }
         }
         let sup = coefficients.into_iter().map(|c| c.abs_upper()).fold(0.0, f64::max);
         l1 = l1.add(I::point(sup).div_pos(denominator)?)?;
     }
-    Some(l1.hi)
+    Some(l1)
 }
 
 fn binomial(n: usize, k: usize) -> f64 {
     (1..=k).fold(1, |c, i| c * (n + 1 - i) / i) as f64
 }
 
-fn corner(record: &Brep, vertex: u32) -> Result<(), JoinError> {
+/// Millimetres per raw UV unit on each surface axis, plus a bound on that
+/// metric's own error. Planar native charts are orthonormal; a generated
+/// cylinder must have the full-turn native chart (angular span the
+/// circumference) and affine world height.
+fn chart_metric(record: &Brep, face: &Face) -> Option<([f64; 2], f64)> {
+    match &face.surface {
+        Surface::Plane { u_axis, v_axis, .. } => {
+            let len = |p: [f64; 3]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            let dot = u_axis[0] * v_axis[0] + u_axis[1] * v_axis[1] + u_axis[2] * v_axis[2];
+            let (u, v) = (len(*u_axis), len(*v_axis));
+            (u.is_finite() && v.is_finite() && u > 0.0 && v > 0.0 && dot.abs() <= 1e-9 * u * v).then_some(([u, v], 0.0))
+        }
+        Surface::Cylinder { radius, .. } => {
+            let (chart, _) = atlas::generated_chart(face, record.tolerance)?;
+            let circumference = std::f64::consts::TAU * radius;
+            let angular = chart.angular_knots[4] - chart.angular_knots[0];
+            let axial = chart.axial_knots[1] - chart.axial_knots[0];
+            if !(circumference.is_finite() && circumference > 0.0 && angular.is_finite() && axial.is_finite() && axial > 0.0) {
+                return None;
+            }
+            if (angular - circumference).abs() > record.tolerance {
+                return None;
+            }
+            let [lo0, hi0] = chart.reference_heights[0];
+            let [lo1, hi1] = chart.reference_heights[1];
+            let world = ((lo1 + hi1) - (lo0 + hi0)) * 0.5 / axial;
+            if !(world.is_finite() && world > 0.0) {
+                return None;
+            }
+            let scale = if chart.angular_axis == 0 { [circumference / angular, world] } else { [world, circumference / angular] };
+            Some((scale, chart.height_error + chart.carrier_error))
+        }
+        _ => None,
+    }
+}
+
+fn corner(record: &Brep, vertex: u32, errors: &[I], metrics: &[Option<([f64; 2], f64)>]) -> Result<(), JoinError> {
     use JoinError::Unsupported;
     let mut incident: Vec<(u32, &OrientedEdge, &Edge)> = Vec::new();
     for (id, face) in record.faces.iter().enumerate() {
@@ -340,7 +384,8 @@ fn corner(record: &Brep, vertex: u32) -> Result<(), JoinError> {
     if groups.len() != 3 || groups.iter().any(|(_, uses)| uses.len() != 2) {
         return Err(Unsupported("three faces at a corner"));
     }
-    for (_face, uses) in &groups {
+    for (face, uses) in &groups {
+        let (scale, metric_error) = metrics.get(*face as usize).copied().flatten().ok_or(Unsupported("corner chart metric"))?;
         let ends = |u: &OrientedEdge, e: &Edge| {
             let [a, b] = e.vertices;
             if u.forward { [a, b] } else { [b, a] }
@@ -350,101 +395,113 @@ fn corner(record: &Brep, vertex: u32) -> Result<(), JoinError> {
         for (use_, edge) in uses {
             let [from, to] = ends(use_, edge);
             if to == vertex {
-                if incoming.replace(use_).is_some() {
+                if incoming.replace((use_, edge)).is_some() {
                     return Err(Unsupported("three faces at a corner"));
                 }
             } else if from == vertex {
-                if outgoing.replace(use_).is_some() {
+                if outgoing.replace((use_, edge)).is_some() {
                     return Err(Unsupported("three faces at a corner"));
                 }
             } else {
                 return Err(Unsupported("three faces at a corner"));
             }
         }
-        let (Some(incoming_use), Some(outgoing_use)) = (incoming, outgoing) else {
+        let (Some((incoming_use, incoming_edge)), Some((outgoing_use, outgoing_edge))) = (incoming, outgoing) else {
             return Err(Unsupported("three faces at a corner"));
         };
-        // Loops are stored counter-clockwise about each surface's natural normal.
-        // Their local turn at the shared vertex is therefore positive in the raw
-        // (u, v) chart. Use the adjacent stored control point on each use; this
-        // never replaces the join's whole-interval 3D lift proof.
-        let corner_uv = |u: &OrientedEdge, arrive: bool| -> Option<[f64; 2]> {
-            let index = match &u.pcurve {
-                Curve2::Spline { points, .. } => {
-                    let n = points.len();
-                    if n < 2 {
-                        return None;
-                    }
-                    match (u.forward, arrive) {
-                        (true, true) => n - 1,
-                        (true, false) => 0,
-                        (false, true) => 0,
-                        (false, false) => n - 1,
-                    }
-                }
-                Curve2::RationalSpline { homogeneous, .. } => {
-                    let n = homogeneous.len();
-                    if n < 2 {
-                        return None;
-                    }
-                    match (u.forward, arrive) {
-                        (true, true) => n - 1,
-                        (true, false) => 0,
-                        (false, true) => 0,
-                        (false, false) => n - 1,
-                    }
-                }
-            };
-            match &u.pcurve {
-                Curve2::Spline { points, .. } => points.get(index).copied(),
-                Curve2::RationalSpline { homogeneous, .. } => {
-                    let p = homogeneous.get(index)?;
-                    Some([p[0] / p[2], p[1] / p[2]])
-                }
-            }
-        };
-        let adjacent_uv = |u: &OrientedEdge, arrive: bool| -> Option<[f64; 2]> {
-            let n = match &u.pcurve {
-                Curve2::Spline { points, .. } => points.len(),
-                Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
-            };
-            if n < 2 {
-                return None;
-            }
-            let index = match (u.forward, arrive) {
-                (true, true) => n - 2,
-                (true, false) => 1,
-                (false, true) => 1,
-                (false, false) => n - 2,
-            };
-            match &u.pcurve {
-                Curve2::Spline { points, .. } => points.get(index).copied(),
-                Curve2::RationalSpline { homogeneous, .. } => {
-                    let p = homogeneous.get(index)?;
-                    Some([p[0] / p[2], p[1] / p[2]])
-                }
-            }
-        };
-        let at_v = corner_uv(incoming_use, true).ok_or(Unsupported("three-face corner order"))?;
-        let before = adjacent_uv(incoming_use, true).ok_or(Unsupported("three-face corner order"))?;
-        let from_v = corner_uv(outgoing_use, false).ok_or(Unsupported("three-face corner order"))?;
-        let after = adjacent_uv(outgoing_use, false).ok_or(Unsupported("three-face corner order"))?;
-        let t_in = vector2(at_v, before).ok_or(Unsupported("three-face corner order"))?;
-        let t_out = vector2(after, from_v).ok_or(Unsupported("three-face corner order"))?;
+        let scaled = |p: [I; 2]| -> Option<[I; 2]> { Some([p[0].mul(I::point(scale[0]))?, p[1].mul(I::point(scale[1]))?]) };
+        let n_in = control_count(incoming_use).ok_or(Unsupported("corner pcurve"))?;
+        let n_out = control_count(outgoing_use).ok_or(Unsupported("corner pcurve"))?;
+        let at = |u: &OrientedEdge, pos: usize| -> Option<[I; 2]> { scaled(pcurve_point(u, traversal_pos(u, pos)?)?) };
+        let p_in = at(incoming_use, n_in - 1).ok_or(Unsupported("corner endpoint"))?;
+        let prev = at(incoming_use, n_in - 2).ok_or(Unsupported("corner tangent"))?;
+        let p_out = at(outgoing_use, 0).ok_or(Unsupported("corner endpoint"))?;
+        let next = at(outgoing_use, 1).ok_or(Unsupported("corner tangent"))?;
+        let t_in = vector2(p_in, prev).ok_or(Unsupported("corner tangent"))?;
+        let t_out = vector2(next, p_out).ok_or(Unsupported("corner tangent"))?;
         let turn = determinant2(t_in, t_out).ok_or(Unsupported("three-face corner order"))?;
         if turn.lo <= 0.0 {
             return Err(Unsupported("three-face corner order"));
+        }
+        // The near terminal span on each edge is kept strictly on the interior
+        // side of the other edge's tangent, separated by the composed join
+        // residual (both edges plus the chart metric). The curve's convex hull
+        // then cannot cross the other edge near the corner, and an in-budget
+        // wrong-side control is refused.
+        let in_index = edge_index(record, incoming_edge).ok_or(Unsupported("corner edge"))?;
+        let out_index = edge_index(record, outgoing_edge).ok_or(Unsupported("corner edge"))?;
+        let combined = I::point(errors.get(in_index).ok_or(Unsupported("corner edge"))?.hi)
+            .add(I::point(errors.get(out_index).ok_or(Unsupported("corner edge"))?.hi))
+            .ok_or(Unsupported("corner residual"))?
+            .add(I::point(metric_error))
+            .ok_or(Unsupported("corner residual"))?;
+        let margin_in = combined.mul(I::point(tangent_len(t_out))).ok_or(Unsupported("corner margin"))?;
+        let margin_out = combined.mul(I::point(tangent_len(t_in))).ok_or(Unsupported("corner margin"))?;
+        for k in 1..=near_span(n_in) {
+            let p = at(incoming_use, n_in - 1 - k).ok_or(Unsupported("corner near control"))?;
+            let inside = determinant2(t_out, vector2(p, p_out).ok_or(Unsupported("corner side"))?).ok_or(Unsupported("corner side"))?;
+            if !(inside.lo > margin_in.hi) {
+                return Err(Unsupported("corner side ordering"));
+            }
+        }
+        for k in 1..=near_span(n_out) {
+            let p = at(outgoing_use, k).ok_or(Unsupported("corner near control"))?;
+            let inside = determinant2(t_in, vector2(p, p_in).ok_or(Unsupported("corner side"))?).ok_or(Unsupported("corner side"))?;
+            if !(inside.lo > margin_out.hi) {
+                return Err(Unsupported("corner side ordering"));
+            }
         }
     }
     Ok(())
 }
 
-fn vector2(to: [f64; 2], from: [f64; 2]) -> Option<[I; 2]> {
-    let mut out = [I::point(0.0); 2];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = I::point(to[i]).sub(I::point(from[i]))?;
+fn edge_index(record: &Brep, edge: &Edge) -> Option<usize> {
+    record.edges.iter().position(|e| std::ptr::eq(e, edge))
+}
+
+fn control_count(u: &OrientedEdge) -> Option<usize> {
+    let n = match &u.pcurve {
+        Curve2::Spline { points, .. } => points.len(),
+        Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
+    };
+    (n >= 2).then_some(n)
+}
+
+fn traversal_pos(u: &OrientedEdge, pos: usize) -> Option<usize> {
+    let n = control_count(u)?;
+    if pos >= n {
+        return None;
     }
-    Some(out)
+    Some(if u.forward { pos } else { n - 1 - pos })
+}
+
+fn near_span(n: usize) -> usize {
+    n.saturating_sub(1).min(3)
+}
+
+fn pcurve_point(u: &OrientedEdge, index: usize) -> Option<[I; 2]> {
+    match &u.pcurve {
+        Curve2::Spline { points, .. } => {
+            let p = points.get(index)?;
+            Some([I::point(p[0]), I::point(p[1])])
+        }
+        Curve2::RationalSpline { homogeneous, .. } => {
+            let p = homogeneous.get(index)?;
+            if p[2] <= 0.0 {
+                return None;
+            }
+            let w = I::point(p[2]);
+            Some([I::point(p[0]).div_pos(w)?, I::point(p[1]).div_pos(w)?])
+        }
+    }
+}
+
+fn tangent_len(t: [I; 2]) -> f64 {
+    t[0].abs_upper() + t[1].abs_upper()
+}
+
+fn vector2(to: [I; 2], from: [I; 2]) -> Option<[I; 2]> {
+    Some([to[0].sub(from[0])?, to[1].sub(from[1])?])
 }
 
 fn determinant2([a, b]: [I; 2], [c, d]: [I; 2]) -> Option<I> {
