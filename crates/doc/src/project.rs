@@ -1596,7 +1596,7 @@ enum Facing {
 fn face_facing(body: &solidcraft_kernel::Body, face: u32, n: Vec3, sum: f64) -> Option<Facing> {
     use solidcraft_kernel::FaceSurface;
     let side = if sum > 0.0 { Facing::Front } else { Facing::Away };
-    match solidcraft_kernel::face_surface(body, face as usize)? {
+    match solidcraft_kernel::face_surface_label(body, face as usize)? {
         FaceSurface::Plane { normal, .. } if normal.vec().dot(n).abs() < 1e-9 => Some(Facing::Away),
         FaceSurface::Plane { .. } => Some(side),
         FaceSurface::Cylinder { axis, .. } if axis.vec().dot(n).abs() > 1.0 - 1e-12 => Some(Facing::Away),

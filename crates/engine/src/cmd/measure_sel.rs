@@ -267,6 +267,12 @@ fn profile(ss: &solidcraft_doc::SolvedSketch, index: usize) -> Option<Item> {
     Some(Item { geo, dir: planar, json, shape, slot })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Observation queries taken by the measure description on this thread.
+    pub(crate) static OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A slot this cylindrical face is one end of, from the body's other faces.
 fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3]) -> Option<Slot> {
     let faces = m.tri_face.iter().map(|f| *f as usize + 1).max().unwrap_or(0);
@@ -280,12 +286,13 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
         }
     }
     let surfaces: Vec<(solidcraft_kernel::FaceSurface, Vec<Vec3>)> =
-        verts.into_iter().enumerate().filter_map(|(i, v)| Some((solidcraft_kernel::face_surface(&b.body, i)?, v))).collect();
+        verts.into_iter().enumerate().filter_map(|(i, v)| Some((solidcraft_kernel::face_surface_label(&b.body, i)?, v))).collect();
     super::measure_shape::slot_from_faces(shape, pts, &surfaces)
 }
 
-/// `sel` in the placed model `st`.
-fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
+/// `sel` in the placed model `st`. `observe` is for measurement: it adds the observation
+/// surface's JSON (a spline face exactly recognised as a torus), but never changes `shape`.
+fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, observe: bool) -> Option<Item> {
     let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None });
     match sel {
         Sel::Plane { name } => {
@@ -358,8 +365,11 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             let planar = normals.first().copied().filter(|n0| normals.iter().all(|n| n.dot(*n0) > 1.0 - 1e-6));
             let mut json = json!({"type": "face", "area_mm2": area, "planar": planar.is_some()});
             let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
-            let surface = solidcraft_kernel::face_surface(&b.body, *index);
-            let shape = match surface {
+            // The shape (what a snap takes its centres, middle and ends from) is the stored
+            // label's, never an observation: a spline face keeps the old triangle fallback. The
+            // observation only adds the measured JSON.
+            let label = solidcraft_kernel::face_surface_label(&b.body, *index);
+            let shape = match label {
                 Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
                     super::measure_shape::cylinder(origin, axis, radius, &verts).unwrap_or(Shape::Other)
                 }
@@ -371,8 +381,12 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 _ => Shape::Other,
             };
             add_round(&mut json, &shape);
-            super::measure_shape::add_curved(&mut json, surface);
-            let slot = if matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
+            if observe {
+                #[cfg(test)]
+                OBSERVATIONS.with(|n| n.set(n.get() + 1));
+                super::measure_shape::add_curved(&mut json, solidcraft_kernel::face_surface(&b.body, *index));
+            }
+            let slot = if observe && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
             if let Some(sl) = &slot {
                 json["slot"] = sl.json();
             }
@@ -422,7 +436,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
 /// as Measure sees it: what [`crate::snap`] takes an item's centres, middle and ends from.
 pub(crate) fn shape_of(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
     let world = s.world_state().ok()?;
-    let item = describe(s, &world, sel)?;
+    let item = describe(s, &world, sel, false)?;
     Some(match item.geo {
         Geo::Points(p) => (item.shape, p, Vec::new()),
         Geo::Tris(t) => (item.shape, Vec::new(), t),
@@ -668,7 +682,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let mut described = Vec::new();
     for x in &sels {
         described.push(
-            describe(s, &world, x)
+            describe(s, &world, x, true)
                 .ok_or_else(|| bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"))?,
         );
     }

@@ -224,7 +224,7 @@ fn find_edge(b: &ModelBody, m: &Mesh, k: usize, p: Vec3, name: Option<&str>, exa
 /// the one under `at` when it faces the drill, else the one the edges border that faces it most.
 fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3, usize)]) -> Option<(usize, Vec3, Vec3)> {
     let size = b.body.size().max(1e-9);
-    let plane = |f: usize| match crate::kernel::face_surface(&b.body, f) {
+    let plane = |f: usize| match crate::kernel::face_surface_label(&b.body, f) {
         // Outward, so against the drill.
         Some(crate::kernel::FaceSurface::Plane { normal, point }) => {
             let normal: Vec3 = normal.into();

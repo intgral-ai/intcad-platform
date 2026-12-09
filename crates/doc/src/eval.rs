@@ -3686,7 +3686,7 @@ fn faces_through(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<
             }
         }
         for (f, (d, facet)) in near {
-            let (exact, off) = match kernel::face_surface(&b.body, f as usize) {
+            let (exact, off) = match kernel::face_surface_label(&b.body, f as usize) {
                 Some(kernel::FaceSurface::Plane { normal, point }) => (Some(*normal), Some((p - point).dot(normal).abs())),
                 Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) => {
                     let v = p - origin;
@@ -6483,7 +6483,7 @@ const MAX_PROBED_FACES: usize = 32;
 fn round_face_axes(body: &Body, max: usize) -> Vec<(Vec3, Vec3)> {
     let mut lines = Vec::new();
     for face in 0..body.face_count().min(max) {
-        match kernel::face_surface(body, face) {
+        match kernel::face_surface_label(body, face) {
             Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) => lines.push((origin, Vec3::from(axis))),
             Some(kernel::FaceSurface::Cone { apex, axis, .. }) => lines.push((apex, Vec3::from(axis))),
             Some(kernel::FaceSurface::Torus { center, axis, .. }) => lines.push((center, Vec3::from(axis))),

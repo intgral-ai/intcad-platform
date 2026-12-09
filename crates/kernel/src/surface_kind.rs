@@ -44,6 +44,14 @@ pub enum FaceSurface {
 
 /// The surface of face `face` (in face order), if it is one of the analytic kinds.
 pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
+    face_surface_label(b, face)
+}
+
+/// The surface label the body's record itself carries for face `face` (in face order): the
+/// analytic kinds only, exactly as [`face_surface`] reported them before exact recognition of
+/// stored splines. Model decisions (construction, naming, topology, display) use this, so a
+/// face the record stores as a spline stays one for them.
+pub fn face_surface_label(b: &Body, face: usize) -> Option<FaceSurface> {
     if b.is_mesh() {
         return None;
     }
