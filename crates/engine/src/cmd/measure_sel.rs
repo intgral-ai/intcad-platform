@@ -291,7 +291,8 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 }
 
 /// `sel` in the placed model `st`. `observe` is for measurement: it adds the observation
-/// surface's JSON (a spline face exactly recognised as a torus), but never changes `shape`.
+/// surface's JSON (a spline face whose stored net matches a regenerated torus net under
+/// `SameNurbs` at the body's tolerance), but never changes `shape`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, observe: bool) -> Option<Item> {
     let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None });
     match sel {

@@ -268,6 +268,26 @@ pub fn crash_test() -> Result<()> {
     })
 }
 
+/// The torus a stored rational spline surface matches: its centre and unit axis, and its ring
+/// (major) and tube (minor) radii.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordTorus {
+    pub center: [f64; 3],
+    pub axis: [f64; 3],
+    pub major_radius: f64,
+    pub minor_radius: f64,
+}
+
+/// The torus `surface` matches under `SameNurbs` at `tolerance` (the record's own): SMLib's torus
+/// fit finds candidate parameters, and an independently generated canonical torus net must match
+/// the surface's stored net under that rule. This is neither mathematical identity nor an
+/// absolute surface-distance bound. `None` for every other stored surface, a non-degree-2 net, an
+/// unclamped net, a net over 4096 control points, and a net that does not match (including
+/// incompatible parameterisation). Read-only: the surface is not changed.
+pub fn record_torus(surface: &solidcore_record::brep::Surface, tolerance: f64) -> Result<Option<RecordTorus>> {
+    core::record_torus(surface, tolerance)
+}
+
 /// A B-rep. Immutable: operations return new bodies.
 pub struct Brep {
     body: core::Body,

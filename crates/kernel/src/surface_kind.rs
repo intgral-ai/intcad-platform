@@ -42,15 +42,48 @@ pub enum FaceSurface {
     },
 }
 
-/// The surface of face `face` (in face order), if it is one of the analytic kinds.
+#[cfg(test)]
+thread_local! {
+    /// Observation-path fallbacks taken on this thread (the label fast path never reaches it).
+    pub(crate) static RECOGNITIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The surface of face `face` (in face order), if it is one of the analytic kinds, as an
+/// observation: the record's own label first, and for a face the record stores as a rational
+/// spline, the torus whose independently generated canonical net matches the stored net under
+/// `SameNurbs` at the record's stored tolerance. That is neither mathematical identity nor an
+/// absolute surface-distance bound. Read-only: the body, its record and its SMLib cache are not
+/// changed. Model decisions use [`face_surface_label`].
 pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
-    face_surface_label(b, face)
+    if let Some(label) = face_surface_label(b, face) {
+        return Some(label);
+    }
+    if b.is_mesh() {
+        return None;
+    }
+    observed_surface(b.record(), face)
+}
+
+/// The torus a stored rational spline face matches under `SameNurbs` at the record's own
+/// tolerance; `None` for every other stored surface and for a net that does not match.
+fn observed_surface(record: &solidcore_record::brep::Brep, face: usize) -> Option<FaceSurface> {
+    let f = record.faces.get(face)?;
+    let solidcore_record::brep::Surface::RationalSpline { .. } = &f.surface else { return None };
+    #[cfg(test)]
+    RECOGNITIONS.with(|n| n.set(n.get() + 1));
+    let torus = solidcraft_smlib::record_torus(&f.surface, record.tolerance).ok()??;
+    Some(FaceSurface::Torus {
+        center: Vec3::from(torus.center),
+        axis: UnitVec3::new(Vec3::from(torus.axis))?,
+        major: torus.major_radius,
+        minor: torus.minor_radius,
+    })
 }
 
 /// The surface label the body's record itself carries for face `face` (in face order): the
-/// analytic kinds only, exactly as [`face_surface`] reported them before exact recognition of
-/// stored splines. Model decisions (construction, naming, topology, display) use this, so a
-/// face the record stores as a spline stays one for them.
+/// analytic kinds only, exactly as [`face_surface`] reported them before observation of stored
+/// splines. Model decisions (construction, naming, topology, display) use this, so a face the
+/// record stores as a spline stays one for them.
 pub fn face_surface_label(b: &Body, face: usize) -> Option<FaceSurface> {
     if b.is_mesh() {
         return None;
@@ -212,5 +245,89 @@ mod tests {
         let cone = FaceSurface::Cone { apex: Vec3::ZERO, axis: UnitVec3::Z, half_angle: std::f64::consts::FRAC_PI_4 };
         assert!(cone.nearest(Vec3::new(2.0, 0.0, 0.0)).is_some_and(|q| q.dist(Vec3::new(1.0, 0.0, 1.0)) < 1e-12));
         assert!(plane.nearest(Vec3::new(f64::NAN, 0.0, 0.0)).is_none());
+    }
+
+    use crate::{BoolOp, boolean, box_solid, cylinder, fillet, torus};
+
+    /// The rounded boss of the engine's measurement fixture: a Ø10 cylinder joined to a
+    /// 40 × 40 × 10 plate and rounded into the plate with r = 3. Its record stores the round as
+    /// a rational spline; this returns the body and that face's index.
+    fn rounded_boss() -> (Body, usize) {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 10.0)).unwrap();
+        let boss = cylinder(Vec3::new(20.0, 20.0, 10.0), Vec3::Z, 5.0, 12.0).unwrap();
+        let joined = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let rounded = fillet(&joined, &[Vec3::new(25.0, 20.0, 10.0)], 3.0).unwrap();
+        let face = (0..rounded.record().faces.len())
+            .find(|&f| matches!(rounded.record().faces[f].surface, solidcore_record::brep::Surface::RationalSpline { .. }))
+            .expect("the round is stored as a rational spline");
+        (rounded, face)
+    }
+
+    fn same_torus(s: Option<FaceSurface>, center: Vec3, major: f64, minor: f64) -> bool {
+        matches!(s, Some(FaceSurface::Torus { center: c, axis, major: m, minor: r })
+            if c.dist(center) < 1e-6 && axis.vec().dot(Vec3::Z) > 1.0 - 1e-6 && (m - major).abs() < 1e-6 && (r - minor).abs() < 1e-6)
+    }
+
+    /// The label-only query reports exactly what the record says: the rounded boss's spline
+    /// round stays unrecognised, and a torus the record labels as a torus is that torus.
+    #[test]
+    fn the_label_only_query_reports_the_stored_label() {
+        let (boss, face) = rounded_boss();
+        assert_eq!(face_surface_label(&boss, face), None, "the record's boss round is a rational spline");
+        assert_eq!(face_surface_label(&boss, face), surface_of(boss.record(), face));
+        let labelled = torus(Vec3::new(1.0, 2.0, 3.0), 10.0, 2.0).unwrap();
+        assert!(same_torus(face_surface_label(&labelled, 0), Vec3::new(1.0, 2.0, 3.0), 10.0, 2.0));
+        assert_eq!(face_surface_label(&labelled, 0), face_surface(&labelled, 0));
+        assert_eq!(face_surface_label(&boss, usize::MAX), None);
+    }
+
+    /// The observation query recognises the boss round only when its stored net matches an
+    /// independently generated canonical torus net within the record's tolerance.
+    #[test]
+    fn the_observation_query_recognises_the_boss_round() {
+        let (boss, face) = rounded_boss();
+        assert!(same_torus(face_surface(&boss, face), Vec3::new(20.0, 20.0, 13.0), 8.0, 3.0));
+        // A face whose net is far from the torus (one control point moved 0.5 mm) keeps the
+        // spline it is stored as.
+        let mut record = boss.record().clone();
+        let solidcore_record::brep::Surface::RationalSpline { homogeneous, .. } = &mut record.faces[face].surface else {
+            panic!("the boss round is a rational spline");
+        };
+        homogeneous[0][0][0] += 0.5;
+        let perturbed = Body::from_record(record).unwrap();
+        assert_eq!(face_surface(&perturbed, face), None);
+        assert_eq!(face_surface_label(&perturbed, face), None);
+        // The boss's plate and boss walls stay labelled and are not recognised.
+        let plate =
+            (0..boss.face_count()).find(|&f| matches!(face_surface_label(&boss, f), Some(FaceSurface::Plane { .. }))).expect("a flat plate face");
+        assert_eq!(face_surface(&boss, plate), face_surface_label(&boss, plate));
+    }
+
+    /// Both queries leave the body alone: its record and its cached native export are the bytes
+    /// they were before the observation query.
+    #[test]
+    fn the_observation_query_changes_nothing() {
+        let (boss, face) = rounded_boss();
+        let record = serde_json::to_vec(boss.record()).unwrap();
+        let native = crate::encode_native_body(&boss).unwrap();
+        assert!(same_torus(face_surface(&boss, face), Vec3::new(20.0, 20.0, 13.0), 8.0, 3.0));
+        assert_eq!(serde_json::to_vec(boss.record()).unwrap(), record);
+        assert_eq!(crate::encode_native_body(&boss).unwrap(), native);
+    }
+
+    /// Recognition runs only when the label fast path has no answer: once for the spline round,
+    /// never for a labelled torus.
+    #[test]
+    fn recognition_is_bounded_to_the_spline_face_asked_for() {
+        RECOGNITIONS.with(|n| n.set(0));
+        let labelled = torus(Vec3::ZERO, 10.0, 2.0).unwrap();
+        let _ = face_surface_label(&labelled, 0);
+        let _ = face_surface(&labelled, 0);
+        assert_eq!(RECOGNITIONS.with(std::cell::Cell::get), 0, "the label fast path must not recognise");
+        let (boss, face) = rounded_boss();
+        let _ = face_surface(&boss, face);
+        assert_eq!(RECOGNITIONS.with(std::cell::Cell::get), 1);
+        let _ = face_surface(&boss, face);
+        assert_eq!(RECOGNITIONS.with(std::cell::Cell::get), 2);
     }
 }
