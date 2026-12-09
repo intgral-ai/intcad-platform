@@ -205,6 +205,46 @@ fn csv_quotes_every_field_and_json_writes_the_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A CSV cell that starts like a formula (`=`, `+`, `-`, `@`, a tab or a carriage return) is
+/// written after a `'`, so a spreadsheet shows it as text, not a formula; the header is unchanged,
+/// and the reply and the JSON file keep the text as it is.
+#[test]
+fn csv_cells_that_start_like_a_formula_are_written_as_text() {
+    let dir = scratch("formula");
+    let mut s = assembly();
+    let hostile = json!({"component": "Plate", "part_number": "=HYPERLINK(\"http://example.invalid\",\"x\")", "description": "+1 plate",
+        "revision": "-A", "finish": "@SUM(A1)", "process": "deburr = yes", "properties": {"note": "\t=1+1", "step": "\r-2", "zone": "a-b"}});
+    run(&mut s, "component.metadata.set", hostile);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(row_of(&r, "Plate")["part_number"], "=HYPERLINK(\"http://example.invalid\",\"x\")", "the reply keeps the text: {r}");
+    let csv = dir.join("bom.csv");
+    run(&mut s, "assembly.bom", json!({"path": csv}));
+    let table = csv_table(&std::fs::read_to_string(&csv).unwrap());
+    let header: Vec<&str> = table[0].iter().map(String::as_str).collect();
+    let mut want: Vec<&str> = super::CSV_COLUMNS.to_vec();
+    want.extend(["prop:finish", "prop:note", "prop:step", "prop:zone"]);
+    assert_eq!(header, want);
+    let plate = table.iter().find(|l| l[column(&table, "definition")] == "Plate").unwrap();
+    for (name, cell) in [
+        ("part_number", "'=HYPERLINK(\"http://example.invalid\",\"x\")"),
+        ("description", "'+1 plate"),
+        ("revision", "'-A"),
+        ("finish", "'@SUM(A1)"),
+        ("process", "deburr = yes"),
+        ("prop:note", "'\t=1+1"),
+        ("prop:step", "'\r-2"),
+        ("prop:zone", "a-b"),
+        ("count", "3"),
+    ] {
+        assert_eq!(plate[column(&table, name)], cell, "{name}");
+    }
+    let json_path = dir.join("bom.json");
+    run(&mut s, "assembly.bom", json!({"path": json_path}));
+    let back: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(back["rows"], r["rows"], "the JSON file keeps the text");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     let mut s = Session::default();
@@ -364,6 +404,9 @@ fn group_children_keeps_a_bolts_washer_and_nut_in_its_row() {
     assert_eq!(children, [("1.1", "ISO 4032 M6", 1, 2), ("1.2", "ISO 7089 M6", 1, 2)]);
     assert_eq!((rows[1]["count"].as_u64(), rows[1].get("children")), (Some(1), None));
     assert_eq!(r["total_occurrences"], plain["total_occurrences"], "the same parts, folded");
+    // The bolts with a kit and the bolt alone are one part number on two rows: a conflict in what
+    // they hold, not in their bill of materials types (every one of them is normal).
+    assert_eq!(conflict_of(&r, "ISO 4017 M6x30")["differs"], json!(["contents", "geometry"]), "{r}");
 
     let dir = scratch("kit");
     let path = dir.join("bom.csv");
@@ -372,6 +415,214 @@ fn group_children_keeps_a_bolts_washer_and_nut_in_its_row() {
     let items: Vec<&str> = text.lines().skip(1).map(|l| l.split(',').next().unwrap()).collect();
     assert_eq!(items, ["\"1\"", "\"1.1\"", "\"1.2\"", "\"2\""], "{text}");
     assert!(s.execute("assembly.bom", &json!({"group_children": "yes"})).is_err());
+}
+
+/// The definitions with the part number `pn`, lowest id first.
+fn numbered(s: &Session, pn: &str) -> Vec<u64> {
+    let mut ids: Vec<u64> = s.doc.components.iter().filter(|c| c.metadata.part_number() == Some(pn)).map(|c| c.id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The reply's conflict over the part number `pn`.
+fn conflict_of<'a>(r: &'a Value, pn: &str) -> &'a Value {
+    r["conflicts"].as_array().and_then(|c| c.iter().find(|c| c["part_number"] == pn)).unwrap_or_else(|| panic!("no conflict over {pn}: {r}"))
+}
+
+/// The item and the `conflict` cell of each CSV line with the part number `pn`.
+fn csv_conflicts(s: &mut Session, mut params: Value, name: &str, pn: &str) -> Vec<(String, String)> {
+    let dir = scratch(name);
+    let path = dir.join("bom.csv");
+    params["path"] = json!(path);
+    run(s, "assembly.bom", params);
+    let table = csv_table(&std::fs::read_to_string(&path).unwrap());
+    let (item, number, conflict) = (column(&table, "item"), column(&table, "part_number"), column(&table, "conflict"));
+    let out = table.iter().skip(1).filter(|l| l[number] == pn).map(|l| (l[item].clone(), l[conflict].clone())).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+/// Two different washers with one part number in a bolt's kit are a conflict with
+/// `group_children` as without it: the conflict names the kits' rows and every child with the
+/// number, the warning names the rows, and each child's CSV `conflict` cell names the others.
+#[test]
+fn a_part_number_shared_inside_a_kit_is_a_conflict() {
+    let mut s = bolts();
+    let bolt = numbered(&s, "ISO 4017 M6x30")[0];
+    run(&mut s, "component.activate", json!({"component": bolt}));
+    run(&mut s, "component.create", json!({"name": "Shim"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 14, "height": 1}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Shim", "part_number": "ISO 7089 M6", "description": "Shim 14 x 1"}));
+
+    let folded = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let kit = folded["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["children"].as_array().is_some_and(|c| c.len() == 3))
+        .unwrap_or_else(|| panic!("the bolt with its nut, washer and shim: {folded}"));
+    assert_eq!(kit["children"].as_array().unwrap().iter().filter(|c| c["part_number"] == "ISO 7089 M6").count(), 2, "{folded}");
+    // Every kit's part with the number: the shim and the washer in its bolt's kit, and the washer
+    // in the other bolt's kit.
+    let (mut rows, mut washers) = (Vec::new(), Vec::new());
+    for r in folded["rows"].as_array().unwrap() {
+        for c in r["children"].as_array().into_iter().flatten().filter(|c| c["part_number"] == "ISO 7089 M6") {
+            if !rows.contains(&r["item"].as_u64().unwrap()) {
+                rows.push(r["item"].as_u64().unwrap());
+            }
+            washers.push(c["item"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!((rows.len(), washers.len()), (2, 3), "{folded}");
+    let c = conflict_of(&folded, "ISO 7089 M6");
+    assert_eq!((&c["rows"], &c["children"]), (&json!(rows), &json!(washers)), "{folded}");
+    assert!(c["differs"].as_array().unwrap().contains(&json!("geometry")), "{folded}");
+    assert!(warnings(&folded).iter().any(|(code, r, _, _)| code == "part_number_conflict" && r == &rows), "{folded}");
+    let cells = csv_conflicts(&mut s, json!({"group_children": true}), "kit-conflict", "ISO 7089 M6");
+    let others = |w: &String| washers.iter().filter(|o| *o != w).cloned().collect::<Vec<_>>().join("; ");
+    assert_eq!(cells, washers.iter().map(|w| (w.clone(), others(w))).collect::<Vec<_>>());
+
+    // Without `group_children` the washers are rows of their own, and the conflict is the same.
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    let same = conflict_of(&flat, "ISO 7089 M6");
+    assert_eq!((same["rows"].as_array().map(Vec::len), &same["differs"]), (Some(2), &c["differs"]), "{flat}");
+    assert!(same.get("children").is_none(), "{flat}");
+}
+
+/// A kit's child and a different part beside the kits with its part number are a conflict too;
+/// one washer, loose and in a kit, is not.
+#[test]
+fn a_kits_child_and_a_different_part_with_its_number_are_a_conflict() {
+    let mut s = bolts();
+    run(&mut s, "component.create", json!({"name": "Spacer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Spacer", "part_number": "ISO 4032 M6", "description": "Spacer"}));
+    run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [90, 0, 0], "direction": [0, 0, 1]}));
+
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let kit = r["rows"].as_array().unwrap().iter().find(|r| r.get("children").is_some()).unwrap_or_else(|| panic!("{r}"));
+    let nut = kit["children"].as_array().unwrap().iter().find(|c| c["part_number"] == "ISO 4032 M6").unwrap_or_else(|| panic!("{r}"));
+    let spacer = row_of(&r, "Spacer");
+    let c = conflict_of(&r, "ISO 4032 M6");
+    assert_eq!((&c["rows"], &c["children"]), (&json!([kit["item"], spacer["item"]]), &json!([nut["item"]])), "{r}");
+    assert!(c["differs"].as_array().unwrap().contains(&json!("geometry")), "{r}");
+    assert!(r["conflicts"].as_array().unwrap().iter().all(|c| c["part_number"] != "ISO 7089 M6"), "one washer, loose and in a kit: {r}");
+    let cells = csv_conflicts(&mut s, json!({"group_children": true}), "kit-child-conflict", "ISO 4032 M6");
+    let (n, sp) = (nut["item"].as_str().unwrap().to_string(), spacer["item"].to_string());
+    assert_eq!(cells, [(n.clone(), sp.clone()), (sp, n)]);
+}
+
+/// A numbered kit and its independent copy each hold a copy of one unnumbered nut: the kits are
+/// one part, one row of 2, and no conflict. Once the copy's nut differs, the kits are two rows and
+/// a conflict that says what differs: never one that names nothing.
+#[test]
+fn a_copied_kit_holding_an_unnumbered_part_is_one_row() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Kit", "activate": false}));
+    run(&mut s, "component.create", json!({"name": "Nut", "parent": "Kit"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Kit", "part_number": "BK-1", "description": "Bolt kit"}));
+    let copy = run(&mut s, "component.paste_new", json!({"component": "Kit", "translate": [40, 0, 0]}))["component"].as_u64().unwrap();
+    let nuts: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == copy).map(|o| o.component).collect();
+    assert_eq!(nuts.len(), 1);
+    assert_ne!(nuts[0], id(&s, "Nut"), "the copy holds a nut of its own");
+
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("BK-1", 2)], "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+    assert!(warnings(&r).iter().all(|(code, ..)| code != "part_number_conflict"), "{r}");
+    let children = r["rows"][0]["children"].as_array().unwrap();
+    assert_eq!((children.len(), &children[0]["count"]), (1, &json!(2)), "{r}");
+
+    run(&mut s, "component.metadata.set", json!({"component": nuts[0], "finish": "zinc"}));
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.len(), 2, "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["contents"]), "{r}");
+}
+
+/// Two of one standard bolt, each holding a copy of one unnumbered spacer, are one row. Once the
+/// spacers are of different materials the kits are two rows and a conflict in material: one part
+/// number on two rows is never silent.
+#[test]
+fn kits_whose_unnumbered_parts_differ_in_material_are_a_conflict_in_material() {
+    let mut s = Session::default();
+    let mut spacers = Vec::new();
+    for name in ["SpacerA", "SpacerB"] {
+        let bolt = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 30, "point": [0, 0, 0], "direction": [0, 0, 1]}));
+        run(&mut s, "component.activate", json!({"component": bolt["component"]}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 12, "height": 2}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        spacers.push(bodies_of(&s, name));
+    }
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("ISO 4017 M6x30", 2)], "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+
+    for (bodies, material) in spacers.iter().zip(["Steel", "Aluminum"]) {
+        run(&mut s, "material.assign", json!({"bodies": bodies, "material": material}));
+    }
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.len(), 2, "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!((&conflicts[0]["part_number"], &conflicts[0]["differs"]), (&json!("ISO 4017 M6x30"), &json!(["material"])), "{r}");
+    assert!(warnings(&r).iter().any(|(code, rows, ..)| code == "part_number_conflict" && rows.as_slice() == [1, 2]), "{r}");
+}
+
+/// Two bolts whose kits each hold a different shim with one part number are two kits: two rows,
+/// each listing its own shim, and a conflict over the shims' number, as without `group_children`.
+#[test]
+fn kits_holding_different_parts_with_one_part_number_are_different_rows() {
+    let mut s = bolts();
+    let bolts = numbered(&s, "ISO 4017 M6x30");
+    for (bolt, (name, diameter)) in bolts.iter().zip([("ShimA", 14), ("ShimB", 20)]) {
+        run(&mut s, "component.activate", json!({"component": bolt}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.cylinder", json!({"diameter": diameter, "height": 1}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": "SH-1", "description": "Shim"}));
+    }
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    assert!(conflict_of(&flat, "SH-1")["differs"].as_array().unwrap().contains(&json!("geometry")), "{flat}");
+
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    // Each kit's shim, under its own bolt: its row's count, its item and its definition.
+    let mut shims: Vec<(u64, String, String)> = Vec::new();
+    for row in r["rows"].as_array().unwrap() {
+        for c in row["children"].as_array().into_iter().flatten().filter(|c| c["part_number"] == "SH-1") {
+            shims.push((row["count"].as_u64().unwrap(), c["item"].as_str().unwrap().to_string(), c["definition"].as_str().unwrap().to_string()));
+        }
+    }
+    assert_eq!(shims.iter().map(|(n, _, d)| (*n, d.as_str())).collect::<Vec<_>>(), [(1, "ShimA"), (1, "ShimB")], "{r}");
+    let c = conflict_of(&r, "SH-1");
+    assert_eq!(c["children"], json!(shims.iter().map(|(_, item, _)| item).collect::<Vec<_>>()), "{r}");
+    assert!(c["differs"].as_array().unwrap().contains(&json!("geometry")), "{r}");
+}
+
+/// The washer in the bolts' kits and the same washer bought loose are one part number of two bill
+/// of materials types: a conflict with `group_children` as without it.
+#[test]
+fn a_kits_part_and_the_same_part_bought_loose_are_a_conflict_in_bom_type() {
+    let mut s = bolts();
+    let loose = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [90, 0, 0], "direction": [0, 0, 1]}));
+    run(&mut s, "component.metadata.set", json!({"component": loose["component"], "bom_type": "purchased"}));
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    let differs = &conflict_of(&flat, "ISO 7089 M6")["differs"];
+    assert!(differs.as_array().unwrap().contains(&json!("bom_type")), "{flat}");
+
+    let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
+    let kit = r["rows"].as_array().unwrap().iter().find(|r| r.get("children").is_some()).unwrap_or_else(|| panic!("{r}"));
+    let washer = kit["children"].as_array().unwrap().iter().find(|c| c["part_number"] == "ISO 7089 M6").unwrap_or_else(|| panic!("{r}"));
+    let c = conflict_of(&r, "ISO 7089 M6");
+    assert_eq!((&c["children"], &c["differs"]), (&json!([washer["item"]]), differs), "{r}");
 }
 
 #[test]
@@ -637,11 +888,14 @@ fn kits_with_one_part_number_fold_together_only_when_their_contents_types_match(
     assert_eq!((same.len(), same[0].0, same[0].1.len(), same[0].1[0].1, same[0].1[0].2), (1, 2, 1, 1, 2), "{same:?}");
     set_type(&mut s, "BoltB", "purchased");
     assert_eq!(kits(&mut s), [(1, vec![("BoltA".into(), 1, 1)]), (1, vec![("BoltB".into(), 1, 1)])]);
-    // The one part number on two kit rows is a conflict, in the types of what the kits hold.
+    // The one part number on two kit rows is a conflict, in the types of what the kits hold; so is
+    // the bolt, made in one kit and bought in the other, as without `group_children`.
     let r = run(&mut s, "assembly.bom", json!({"group_children": true}));
     let (_, conflicts) = rows_and_conflicts(&r);
-    assert_eq!(conflicts.len(), 1, "{r}");
-    assert_eq!((&conflicts[0]["part_number"], &conflicts[0]["differs"]), (&json!("KIT"), &json!(["bom_type"])), "{r}");
+    let found: Vec<(&Value, &Value)> = conflicts.iter().map(|c| (&c["part_number"], &c["differs"])).collect();
+    assert_eq!(found, [(&json!("BOLT"), &json!(["bom_type"])), (&json!("KIT"), &json!(["bom_type"]))], "{r}");
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(conflict_of(&flat, "BOLT")["differs"], json!(["bom_type"]), "{flat}");
 }
 
 #[test]
@@ -923,6 +1177,44 @@ fn different_subassemblies_sharing_a_part_number_are_a_conflict_in_geometry() {
     assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), mass), "the design's mass {mass}: {r}");
 }
 
+/// `levels: top`: two subassemblies with one part number, alike but for the part properties of the
+/// screw each holds (its part number, description, revision, finish, process or a free property),
+/// are two rows and a conflict in their contents; alike in every way, they are one row.
+#[test]
+fn subassemblies_whose_parts_differ_only_in_part_properties_are_a_conflict() {
+    let mut s = Session::default();
+    for (group, screw) in [("GroupA", "ScrewA"), ("GroupB", "ScrewB")] {
+        run(&mut s, "component.create", json!({"name": group, "activate": false}));
+        run(&mut s, "component.create", json!({"name": screw, "parent": group}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 12}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": group, "part_number": "ASM-1", "description": "Screw set"}));
+        run(&mut s, "component.metadata.set", json!({"component": screw, "part_number": "SCR-ZN", "description": "Screw M4", "finish": "zinc"}));
+    }
+    let top = |s: &mut Session| rows_and_conflicts(&run(s, "assembly.bom", json!({"levels": "top"})));
+    let (rows, conflicts) = top(&mut s);
+    assert_eq!(rows, [("ASM-1".into(), "GroupA; GroupB".into(), 2)]);
+    assert!(conflicts.is_empty());
+    for change in [
+        json!({"part_number": "SCR-SS", "finish": "passivated"}),
+        json!({"part_number": "SCR-SS"}),
+        json!({"description": "Screw M4, stainless"}),
+        json!({"revision": "B"}),
+        json!({"finish": "passivated"}),
+        json!({"process": "rolled"}),
+        json!({"properties": {"coating": "wax"}}),
+    ] {
+        let mut p = change.clone();
+        p["component"] = json!("ScrewB");
+        run(&mut s, "component.metadata.set", p);
+        let (rows, conflicts) = top(&mut s);
+        assert_eq!(rows, [("ASM-1".into(), "GroupA".into(), 1), ("ASM-1".into(), "GroupB".into(), 1)], "{change}");
+        assert_eq!(conflicts.len(), 1, "{change}");
+        assert_eq!(conflicts[0]["differs"], json!(["contents"]), "{change}: {conflicts:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 /// #19: two otherwise identical parts with one part number, one bought and one made, are two rows
 /// (a bought part is not a made one) and a conflict in their bill of materials type: one part
 /// number on two rows is never silent.
@@ -1087,6 +1379,31 @@ fn finish_and_process_are_part_properties_of_the_design_and_of_each_component() 
     let design = run(&mut s, "document.metadata", json!({}));
     assert_eq!((design["properties"]["finish"].as_str(), design["properties"]["process"].as_str()), (Some("none"), Some("assembly")), "{design}");
     assert!(s.execute("component.metadata.set", &json!({"component": "Plate", "finish": 7})).is_err(), "text only");
+}
+
+/// #20: finish and process, a component's and the design's, survive save and open in both formats,
+/// and the reopened bill of materials carries them.
+#[test]
+fn finish_and_process_survive_save_and_open() {
+    let dir = scratch("finish-roundtrip");
+    let mut s = assembly();
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "finish": "anodised, clear", "process": "CNC milling"}));
+    run(&mut s, "document.metadata.set", json!({"values": {"finish": "none", "process": "assembly"}}));
+    for (file, format) in [("finish.json", "json"), ("finish.solidcraft", "container")] {
+        let path = dir.join(file);
+        run(&mut s, "file.save_as", json!({"path": path, "format": format}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        let plate = run(&mut back, "component.metadata", json!({"component": "Plate"}));
+        assert_eq!((plate["finish"].as_str(), plate["process"].as_str()), (Some("anodised, clear"), Some("CNC milling")), "{format}: {plate}");
+        let design = run(&mut back, "document.metadata", json!({}));
+        let kept = (design["properties"]["finish"].as_str(), design["properties"]["process"].as_str());
+        assert_eq!(kept, (Some("none"), Some("assembly")), "{format}: {design}");
+        let r = run(&mut back, "assembly.bom", json!({}));
+        let plate = row_of(&r, "Plate");
+        assert_eq!((plate["finish"].as_str(), plate["process"].as_str()), (Some("anodised, clear"), Some("CNC milling")), "{format}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1639,4 +1956,95 @@ fn part_numbers_sort_with_their_digits_read_as_numbers() {
         ["A-5", "A2", "A2a", "A2b", "A5", "A010", "A10", "B-1", "X99999999999999999999999", "X100000000000000000000000", "a1", ""],
         "{r}"
     );
+}
+
+/// A part number only one definition has needs no comparing: nothing of that definition, nor of
+/// the design's own bodies when the design has a number of its own, is measured to tell it apart.
+#[test]
+fn a_part_number_only_one_definition_has_is_not_measured_to_tell_it_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2}));
+    let washer = run(&mut s, "component.create", json!({"name": "Washer"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 1}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Washer", "part_number": "W-1"}));
+    run(&mut s, "document.metadata.set", json!({"values": {"part_number": "ASM-1"}}));
+    run(&mut s, "assembly.bom", json!({}));
+    let ix = super::Index::new(&s);
+    let mut parts = super::Parts::new(&s, &ix);
+    let same = parts.identify([0, washer].into_iter());
+    assert_eq!(same, [(0, 0), (washer, washer)].into_iter().collect());
+    let measured: Vec<u64> = parts.facts.keys().chain(parts.shapes.keys()).chain(parts.contents.keys()).copied().collect();
+    assert!(measured.is_empty(), "measured {measured:?}");
+}
+
+/// A window waiting for the bill of materials beside it can stop it, as it can Properties.
+#[test]
+fn a_watched_bill_of_materials_stops_when_cancelled() {
+    use std::sync::Arc;
+    let mut s = assembly();
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    let r = solidcraft_doc::progress::watch(progress.clone(), || s.execute("assembly.bom", &json!({})));
+    assert_eq!(r.unwrap()["rows"].as_array().map(Vec::len), Some(2));
+    progress.cancel();
+    let stopped = solidcraft_doc::progress::watch(progress, || s.execute("assembly.bom", &json!({})));
+    assert!(stopped.is_err_and(|e| e.to_string().contains("cancelled")));
+    assert_eq!(run(&mut s, "assembly.bom", json!({}))["rows"].as_array().map(Vec::len), Some(2), "unwatched, it runs");
+}
+
+/// A window that stops the bill of materials while it compares the rows that share a part number
+/// stops it within a few hundred comparisons or, once all are compared, before it writes its file:
+/// a file already at the path stays as it was.
+#[test]
+fn a_bill_of_materials_stopped_while_comparing_writes_nothing() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    };
+    /// Cancels when the comparing reports having compared some pairs, but not all (`end` false),
+    /// or all of them (`end` true); counts the reports after that.
+    struct CancelAt {
+        end: bool,
+        cancelled: AtomicBool,
+        after: AtomicUsize,
+    }
+    impl solidcraft_kernel::watch::Watch for CancelAt {
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(Relaxed)
+        }
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            if stage != "bom_conflicts" {
+                return;
+            }
+            let reached = if self.end { done == total && total > 0 } else { done > 0 && done < total };
+            if self.cancelled.load(Relaxed) {
+                self.after.fetch_add(1, Relaxed);
+            } else if reached {
+                self.cancelled.store(true, Relaxed);
+            }
+        }
+    }
+    // Forty different plates with one part number: 780 pairs to compare.
+    let mut s = Session::default();
+    for i in 0..40 {
+        let name = format!("Plate {i}");
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10 + i, "width": 10, "height": 2}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": "TBD"}));
+    }
+    let dir = scratch("stopped-while-comparing");
+    let path = dir.join("bom.csv");
+    for end in [false, true] {
+        std::fs::write(&path, b"previous").unwrap();
+        let watch = Arc::new(CancelAt { end, cancelled: AtomicBool::new(false), after: AtomicUsize::new(0) });
+        let r = solidcraft_kernel::watch::watching(watch.clone(), || s.execute("assembly.bom", &json!({"path": path})));
+        assert!(watch.cancelled.load(Relaxed), "the comparing said how far it was (end {end})");
+        assert!(r.is_err_and(|e| e.to_string().contains("cancelled")), "a cancel is not ignored (end {end})");
+        assert_eq!(watch.after.load(Relaxed), 0, "nothing more was compared (end {end})");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous", "nothing was written (end {end})");
+    }
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(1), "unwatched, it runs: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

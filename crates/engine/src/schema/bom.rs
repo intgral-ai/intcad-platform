@@ -33,7 +33,8 @@ pub struct BomParams {
     #[serde(default, deserialize_with = "group_children")]
     pub group_children: Option<bool>,
     /// Also write the bill of materials to this `.csv` or `.json` file (children as items 1.1,
-    /// 1.2…).
+    /// 1.2…). A CSV field that starts like a spreadsheet formula (`=`, `+`, `-`, `@`, a tab or a
+    /// carriage return) is written after a `'`.
     #[serde(default)]
     pub path: Option<String>,
     /// With `path`: `csv` or `json`, in any case (default: from the path's extension).
@@ -238,20 +239,28 @@ pub struct BomRow {
 /// materials types or kits. Definitions with one part number are one part when they are
 /// placements of one definition, are linked to one design file, are one size of one standard
 /// part, or measure the same (with everything placed below them) with the same properties;
-/// otherwise each part is a row.
+/// otherwise each part is a row. With `group_children`, the parts in each row's kit count too,
+/// against each other and against the rows.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BomConflict {
     pub part_number: String,
-    /// The items of the rows that have it.
+    /// The items of the rows that have it, themselves or (with `group_children`) in their kit.
     pub rows: Vec<usize>,
-    /// Those rows' components, by id (0: the design's own bodies).
+    /// With `group_children`, the items of the kits' parts that have it, such as `2.1`; left out
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<String>,
+    /// Those rows' and kit parts' components, by id (0: the design's own bodies).
     pub components: Vec<u64>,
-    /// What differs between the parts: `description`, `revision`, `material`, `finish`,
-    /// `process`, `mass`, `properties`, `geometry` or `bom_type`, in that order. `bom_type` is
-    /// here because one part number on two rows is never silent: a part bought on one row and made
-    /// on another, or kits whose contents differ in type, are a conflict too. For one part on rows
-    /// of its own, only what tells the rows apart is compared: `bom_type` and `geometry` (kits
-    /// whose contents differ in shape).
+    /// What differs between the parts, never nothing: `description`, `revision`, `material`,
+    /// `finish`, `process`, `mass`, `properties`, `contents` (the part number, description,
+    /// revision, finish, process or free properties of what is placed inside them), `geometry` or
+    /// `bom_type`, in that order. `bom_type` is here because one part number on two rows is never
+    /// silent: a part bought on one row and made on another, or kits whose parts differ in type,
+    /// are a conflict too (a kit and a part alone differ in `contents`, not type). For one part on
+    /// rows of its own, only what tells the rows apart is compared: `bom_type`, `material` (of the
+    /// bodies its kits hold, when they hold as many), `contents` and `geometry` (kits whose
+    /// contents differ in shape).
     pub differs: Vec<String>,
 }
 
