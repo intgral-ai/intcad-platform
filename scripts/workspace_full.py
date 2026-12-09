@@ -303,11 +303,19 @@ def log_header(raw: bytes) -> tuple[str | None, str | None]:
     return head_sha, command
 
 
-def inventory_payload(build_jsonl: bytes, metadata: dict[str, object]) -> dict[str, object]:
+def inventory_payload(
+    build_jsonl: bytes,
+    metadata: dict[str, object],
+    *,
+    target_dir: str = "",
+    host: str = "",
+    profile: str = "ci",
+) -> dict[str, object]:
     packages = {package["id"]: package for package in metadata["packages"]}
     members = set(metadata["workspace_members"])
     executables: list[dict[str, object]] = []
     seen: set[str] = set()
+    native_dirs: list[str] = []
     for line in build_jsonl.decode("utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
@@ -315,10 +323,18 @@ def inventory_payload(build_jsonl: bytes, metadata: dict[str, object]) -> dict[s
             event = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"non-JSON Cargo build line: {exc}") from exc
+        if event.get("reason") == "build-script-executed":
+            for linked in event.get("linked_paths") or []:
+                if isinstance(linked, str) and linked:
+                    native_dirs.append(linked)
+            out_dir = event.get("out_dir")
+            if isinstance(out_dir, str) and out_dir:
+                native_dirs.append(out_dir)
+            continue
         if event.get("reason") != "compiler-artifact":
             continue
-        profile = event.get("profile") or {}
-        if profile.get("test") is not True:
+        event_profile = event.get("profile") or {}
+        if event_profile.get("test") is not True:
             continue
         executable = event.get("executable")
         if not executable:
@@ -357,10 +373,25 @@ def inventory_payload(build_jsonl: bytes, metadata: dict[str, object]) -> dict[s
                 doctests.add(target["name"].replace("-", "_"))
     if not doctests:
         raise ValueError("cargo metadata listed no library doctest targets")
+    normalized_target_dir = normalize_path(target_dir, "")
+    dynamic_paths = {
+        "hostDepsDir": normalize_path(
+            f"{normalized_target_dir}/{profile}/deps", ""
+        )
+        if normalized_target_dir
+        else "",
+        "targetDepsDir": normalize_path(
+            f"{normalized_target_dir}/{host or ''}/{profile}/deps", ""
+        )
+        if normalized_target_dir and host
+        else "",
+        "nativeDirs": sorted({normalize_path(path, "") for path in native_dirs}),
+    }
     return {
         "schemaVersion": 2,
         "executables": sorted(executables, key=lambda entry: entry["path"]),
         "doctests": sorted(doctests),
+        "dynamicPaths": dynamic_paths,
     }
 
 
@@ -672,13 +703,226 @@ def parse_list_output(raw: bytes | str) -> tuple[list[str], list[str], list[str]
     return tests, benchmarks, problems
 
 
+def target_platform(target: str) -> str:
+    if "windows" in target:
+        return "windows"
+    if "apple-darwin" in target:
+        return "macos"
+    return "linux"
+
+
+def msys_to_native(value: str) -> str:
+    """Convert a common Git-Bash path form to a native Windows path form."""
+    text = value.strip()
+    if text.startswith("/cygdrive/") and len(text) > 12:
+        drive = text[10]
+        rest = text[12:]
+        return f"{drive}:/{rest}"
+    if len(text) >= 3 and text[0] == "/" and text[2] == "/" and text[1].isalpha():
+        return f"{text[1].upper()}:/{text[3:]}"
+    if text.startswith("//") and len(text) > 2:
+        return "\\\\" + text[2:].replace("/", "\\")
+    return text
+
+
+def dynamic_search_paths(
+    toolchain: dict[str, object],
+    dynamic_paths: dict[str, object],
+    target: str,
+) -> list[str]:
+    """Cargo's dylib search path for a test executable.
+
+    Cargo's ``Compilation::fill_env``/``target_process`` prepend the host and
+    target deps directories, build-script native directories and the toolchain
+    library directories to the platform dylib variable (Cargo book "Dynamic
+    library paths").
+    """
+    platform = target_platform(target)
+    paths = [
+        str(dynamic_paths.get("hostDepsDir") or ""),
+        str(dynamic_paths.get("targetDepsDir") or ""),
+    ]
+    paths.extend(str(path) for path in (dynamic_paths.get("nativeDirs") or []))
+    paths.extend(
+        [str(toolchain.get("hostLibdir") or ""), str(toolchain.get("targetLibdir") or "")]
+    )
+    if platform == "windows":
+        paths.append(str(toolchain.get("sysroot") or "") + "/bin")
+    seen: set[str] = set()
+    result: list[str] = []
+    for path in paths:
+        if not path:
+            continue
+        if platform == "windows":
+            path = msys_to_native(path)
+        if path not in seen:
+            seen.add(path)
+            result.append(path)
+    return result
+
+
+def environment_record(
+    toolchain: dict[str, object],
+    dynamic_paths: dict[str, object],
+    target: str,
+    package_dir: str,
+    package_name: str,
+    package_version: str,
+) -> dict[str, object]:
+    platform = target_platform(target)
+    variable = {
+        "linux": "LD_LIBRARY_PATH",
+        "macos": "DYLD_FALLBACK_LIBRARY_PATH",
+        "windows": "PATH",
+    }[platform]
+    separator = ";" if platform == "windows" else ":"
+    cargo = str(toolchain.get("cargoPath") or "")
+    if platform == "windows":
+        cargo = msys_to_native(cargo)
+    return {
+        "platform": platform,
+        "libraryVariable": variable,
+        "separator": separator,
+        "prepend": dynamic_search_paths(toolchain, dynamic_paths, target),
+        "set": {
+            "CARGO": cargo,
+            "CARGO_MANIFEST_DIR": package_dir,
+            "CARGO_PKG_NAME": package_name,
+            "CARGO_PKG_VERSION": package_version,
+        },
+    }
+
+
+def apply_environment(
+    record: dict[str, object], base: dict[str, str]
+) -> dict[str, str]:
+    environment = dict(base)
+    variable = str(record["libraryVariable"])
+    separator = str(record["separator"])
+    additions = [str(path) for path in (record.get("prepend") or [])]
+    current = environment.get(variable, "")
+    if str(record.get("platform")) == "macos" and not current:
+        home = environment.get("HOME") or os.path.expanduser("~")
+        current = f"{home}/lib:/usr/local/lib:/usr/lib"
+    if str(record.get("platform")) == "windows":
+        current = ";".join(
+            msys_to_native(part) for part in current.split(";") if part
+        )
+    value = separator.join(additions + ([current] if current else []))
+    if value:
+        environment[variable] = value
+    for key, item in (record.get("set") or {}).items():
+        environment[str(key)] = str(item)
+    return environment
+
+
+def toolchain_payload(
+    *,
+    head_sha: str,
+    target: str,
+    host: str,
+    profile: str,
+    cargo_target_dir: str,
+    sysroot: str,
+    host_libdir: str,
+    target_libdir: str,
+    cargo_path: str,
+    rustc_path: str,
+    rustc_version: str,
+    cargo_version: str,
+) -> dict[str, object]:
+    return {
+        "schemaVersion": 1,
+        "headSha": head_sha,
+        "target": target,
+        "host": host,
+        "profile": profile,
+        "cargoTargetDir": cargo_target_dir,
+        "sysroot": sysroot,
+        "hostLibdir": host_libdir,
+        "targetLibdir": target_libdir,
+        "cargoPath": cargo_path,
+        "rustcPath": rustc_path,
+        "rustcVersion": rustc_version,
+        "cargoVersion": cargo_version,
+    }
+
+
+def toolchain_problems(
+    toolchain: dict[str, object],
+    inventory: dict[str, object],
+    target: str,
+    expected_head: str,
+    context_text: bytes,
+) -> list[str]:
+    problems: list[str] = []
+    if toolchain.get("schemaVersion") != 1:
+        problems.append("toolchain schema differs")
+    if toolchain.get("target") != target:
+        problems.append("toolchain target differs")
+    if expected_head and toolchain.get("headSha") != expected_head:
+        problems.append("toolchain head SHA differs")
+    host = str(toolchain.get("host") or "")
+    sysroot = str(toolchain.get("sysroot") or "")
+    host_libdir = str(toolchain.get("hostLibdir") or "")
+    target_libdir = str(toolchain.get("targetLibdir") or "")
+    cargo_path = str(toolchain.get("cargoPath") or "")
+    rustc_path = str(toolchain.get("rustcPath") or "")
+    rustc_version = str(toolchain.get("rustcVersion") or "")
+    if not host or not sysroot or not host_libdir or not target_libdir:
+        problems.append("toolchain paths are incomplete")
+    if not cargo_path or not rustc_path:
+        problems.append("toolchain executable paths are incomplete")
+    if target not in target_libdir:
+        problems.append("toolchain target libdir does not name the target")
+    if host and host not in host_libdir:
+        problems.append("toolchain host libdir does not name the host")
+    version_match = re.search(r"(\d+\.\d+\.\d+)", rustc_version)
+    if version_match is None:
+        problems.append("toolchain rustc version is malformed")
+    elif version_match.group(1) not in sysroot:
+        problems.append("toolchain sysroot does not contain the rustc version")
+    context_match = re.search(
+        r"rustc (\d+\.\d+\.\d+)", context_text.decode("utf-8", errors="replace")
+    )
+    if context_match is None:
+        problems.append("build context has no rustc version")
+    elif version_match is not None and version_match.group(1) != context_match.group(1):
+        problems.append("toolchain rustc version differs from the build context")
+    dynamic_paths = inventory.get("dynamicPaths") or {}
+    if not isinstance(dynamic_paths, dict):
+        problems.append("inventory has no dynamic paths")
+    else:
+        expected_host = normalize_path(
+            f"{toolchain.get('cargoTargetDir')}/{toolchain.get('profile')}/deps", ""
+        )
+        expected_target = normalize_path(
+            f"{toolchain.get('cargoTargetDir')}/{target}/{toolchain.get('profile')}/deps",
+            "",
+        )
+        if dynamic_paths.get("hostDepsDir") != expected_host:
+            problems.append("inventory host deps dir differs from the toolchain record")
+        if dynamic_paths.get("targetDepsDir") != expected_target:
+            problems.append("inventory target deps dir differs from the toolchain record")
+        if not isinstance(dynamic_paths.get("nativeDirs"), list):
+            problems.append("inventory native dirs are missing")
+    return problems
+
+
 def tests_list_payload(
     inventory: dict[str, object],
     executions: dict[str, dict[str, object]],
     target: str,
     head_sha: str,
+    toolchain: dict[str, object] | None = None,
+    metadata: dict[str, object] | None = None,
 ) -> tuple[dict[str, object], list[str]]:
     problems: list[str] = []
+    packages = package_metadata(metadata)
+    dynamic_paths = inventory.get("dynamicPaths") or {}
+    if not isinstance(dynamic_paths, dict):
+        problems.append("inventory has no dynamic paths")
+        dynamic_paths = {}
     if inventory.get("target") != target:
         problems.append("inventory target differs from the tested target")
     if head_sha and inventory.get("headSha") != head_sha:
@@ -708,6 +952,21 @@ def tests_list_payload(
         digest = str(execution.get("sha256") or "")
         if DIGEST_RE.match(digest) is None:
             problems.append(f"{entry.get('description')}: no executable sha256 was recorded")
+        environment = execution.get("environment")
+        if toolchain is not None:
+            package = packages.get(str(entry.get("package"))) or {}
+            expected = environment_record(
+                toolchain,
+                dynamic_paths,
+                target,
+                str(package.get("manifestDir") or ""),
+                str(entry.get("package") or ""),
+                str(package.get("version") or ""),
+            )
+            if environment != expected:
+                problems.append(
+                    f"{entry.get('description')}: recorded environment differs from the derived environment"
+                )
         listed.append(
             {
                 "package": entry.get("package"),
@@ -716,6 +975,7 @@ def tests_list_payload(
                 "path": path,
                 "listingExit": returncode,
                 "sha256": digest,
+                "environment": environment,
                 "tests": tests,
                 "benchmarks": benchmarks,
             }
@@ -730,44 +990,53 @@ def tests_list_payload(
     return payload, problems
 
 
-def executable_environment(path: str) -> dict[str, str]:
-    """The job environment with the executable's directory first on PATH.
-
-    Cargo puts the test executable's directory on PATH for Windows DLL
-    resolution; doing the same keeps direct --list and failure runs equivalent.
-    """
-    environment = dict(os.environ)
-    directory = str(Path(path).parent)
-    environment["PATH"] = directory + os.pathsep + environment.get("PATH", "")
-    return environment
-
-
 def run_listing(
     inventory: dict[str, object],
     packages: dict[str, Path],
     target: str,
     head_sha: str,
+    toolchain: dict[str, object] | None = None,
+    metadata: dict[str, object] | None = None,
 ) -> tuple[dict[str, object], list[str], list[str]]:
     executions: dict[str, dict[str, object]] = {}
     log_lines: list[str] = []
+    package_info = package_metadata(metadata)
+    dynamic_paths = inventory.get("dynamicPaths") or {}
+    if not isinstance(dynamic_paths, dict):
+        dynamic_paths = {}
     for entry in inventory.get("executables") or []:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             continue
         path = entry["path"]
         package_dir = packages.get(str(entry.get("package")))
+        info = package_info.get(str(entry.get("package"))) or {}
+        record = environment_record(
+            toolchain or {},
+            dynamic_paths,
+            target,
+            str(info.get("manifestDir") or ""),
+            str(entry.get("package") or ""),
+            str(info.get("version") or ""),
+        )
         command = [path, "--list", "--format", "terse"]
         try:
             completed = run_process(
                 command,
                 cwd=str(package_dir) if package_dir is not None else None,
-                env=executable_environment(path),
+                env=apply_environment(record, dict(os.environ)),
                 capture_output=True,
                 text=True,
                 timeout=LIST_TIMEOUT_SECONDS,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            executions[path] = {"returncode": None, "stdout": "", "stderr": "", "error": str(exc)}
+            executions[path] = {
+                "returncode": None,
+                "stdout": "",
+                "stderr": "",
+                "error": str(exc),
+                "environment": record,
+            }
             log_lines.append(f"command={' '.join(command)} error={exc}")
             continue
         executions[path] = {
@@ -775,6 +1044,7 @@ def run_listing(
             "stdout": completed.stdout or "",
             "stderr": completed.stderr or "",
             "error": "",
+            "environment": record,
         }
         try:
             digest = sha256_file(path)
@@ -792,7 +1062,9 @@ def run_listing(
             log_lines.append(problems_note)
         if completed.stderr:
             log_lines.append(completed.stderr.rstrip("\n"))
-    payload, problems = tests_list_payload(inventory, executions, target, head_sha)
+    payload, problems = tests_list_payload(
+        inventory, executions, target, head_sha, toolchain, metadata
+    )
     return payload, problems, log_lines
 
 
@@ -802,10 +1074,16 @@ def ledger_requirements(
     tests_list: dict[str, object],
     target: str,
     expected_head: str = "",
+    toolchain: dict[str, object] | None = None,
+    metadata: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Map ledger entries to their package lib executable and prove uniqueness."""
     problems: list[str] = []
     counts = ledger_counts(entries)
+    packages = package_metadata(metadata)
+    dynamic_paths = inventory.get("dynamicPaths") or {}
+    if not isinstance(dynamic_paths, dict):
+        dynamic_paths = {}
     if tests_list.get("schemaVersion") != 1:
         problems.append("tests-list schema differs")
     if tests_list.get("target") != target:
@@ -852,6 +1130,20 @@ def ledger_requirements(
             entry["sha256"]
         ) is None:
             problems.append(f"tests-list sha256 for {entry.get('path')} is malformed")
+        if toolchain is not None:
+            info = packages.get(str(entry.get("package"))) or {}
+            expected = environment_record(
+                toolchain,
+                dynamic_paths,
+                target,
+                str(info.get("manifestDir") or ""),
+                str(entry.get("package") or ""),
+                str(info.get("version") or ""),
+            )
+            if entry.get("environment") != expected:
+                problems.append(
+                    f"tests-list environment for {entry.get('path')} differs from the derived environment"
+                )
         for field in ("tests", "benchmarks"):
             names = entry.get(field)
             if not isinstance(names, list) or any(
@@ -927,6 +1219,7 @@ def ledger_requirements(
         "counts": counts,
         "population": population,
         "hashes": hashes,
+        "dynamicPaths": dynamic_paths,
         "problems": problems,
     }
 
@@ -1495,6 +1788,23 @@ def manifest_directory(value: str) -> str:
     return normalized.rsplit("/", 1)[0] if "/" in normalized else normalized
 
 
+def package_metadata(metadata: dict[str, object] | None) -> dict[str, dict[str, str]]:
+    packages: dict[str, dict[str, str]] = {}
+    if not isinstance(metadata, dict):
+        return packages
+    for package in metadata.get("packages") or []:
+        if (
+            isinstance(package, dict)
+            and isinstance(package.get("name"), str)
+            and isinstance(package.get("manifest_path"), str)
+        ):
+            packages[package["name"]] = {
+                "version": str(package.get("version") or ""),
+                "manifestDir": manifest_directory(package["manifest_path"]),
+            }
+    return packages
+
+
 def package_directories(metadata: dict[str, object] | None) -> dict[str, str]:
     packages: dict[str, str] = {}
     if not isinstance(metadata, dict):
@@ -1514,6 +1824,7 @@ def failure_records(
     directory: Path,
     target: str,
     metadata: dict[str, object] | None,
+    toolchain: dict[str, object] | None = None,
 ) -> tuple[list[dict[str, object]], list[str]]:
     """Verify one structured direct-run record per ledger entry."""
     records: list[dict[str, object]] = []
@@ -1527,6 +1838,10 @@ def failure_records(
         for path, digest in (requirements.get("hashes") or {}).items()
     }
     directories = package_directories(metadata)
+    package_info = package_metadata(metadata)
+    dynamic_paths = requirements.get("dynamicPaths") or {}
+    if not isinstance(dynamic_paths, dict):
+        dynamic_paths = {}
     expected_entries = [
         entry
         for entry in (requirements.get("entries") or [])
@@ -1577,6 +1892,20 @@ def failure_records(
             str(data.get("cwd")), target
         ) != normalize_path(expected_cwd, target):
             record_problems.append("cwd differs from the package directory")
+        if toolchain is not None:
+            info = package_info.get(package) or {}
+            expected_environment = environment_record(
+                toolchain,
+                dynamic_paths,
+                target,
+                str(info.get("manifestDir") or ""),
+                package,
+                str(info.get("version") or ""),
+            )
+            if data.get("environment") != expected_environment:
+                record_problems.append(
+                    "environment differs from the derived environment"
+                )
         exit_value = data.get("exit")
         if not isinstance(exit_value, int):
             record_problems.append("exit is not an integer")
@@ -1828,6 +2157,8 @@ def evaluate_target_dir(
         "tests-list.json",
         "ledger.sha256",
         "metadata.json",
+        "toolchain.json",
+        "context.log",
         "binaries-before-k.json",
         "binaries-before-f.json",
         "binaries-after-f.json",
@@ -1845,8 +2176,21 @@ def evaluate_target_dir(
     except (OSError, ValueError):
         problems.append("metadata.json is missing or malformed")
         metadata = {}
+    try:
+        toolchain = json.loads((directory / "toolchain.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        problems.append("toolchain.json is missing or malformed")
+        toolchain = {}
+    try:
+        context_text = (directory / "context.log").read_bytes()
+    except OSError:
+        problems.append("context.log is missing")
+        context_text = b""
+    problems.extend(
+        toolchain_problems(toolchain, inventory, target, expected_head, context_text)
+    )
     requirements = ledger_requirements(
-        entries, inventory, tests_list, target, expected_head
+        entries, inventory, tests_list, target, expected_head, toolchain, metadata
     )
     problems.extend(requirements["problems"])
     problems.extend(ledger_digest_problems(directory, ledger_raw))
@@ -1904,7 +2248,7 @@ def evaluate_target_dir(
         if unfiltered_docs != complement_docs:
             problems.append("the U and K doctest group totals differ")
     records, failure_problems = failure_records(
-        requirements, directory / "failures", target, metadata
+        requirements, directory / "failures", target, metadata, toolchain
     )
     result["failureExits"] = records
     problems.extend(failure_problems)
@@ -1913,11 +2257,17 @@ def evaluate_target_dir(
 
 
 def list_tests(
-    *, inventory_path: Path, metadata_path: Path, output: Path, log: Path
+    *,
+    inventory_path: Path,
+    metadata_path: Path,
+    toolchain_path: Path,
+    output: Path,
+    log: Path,
 ) -> int:
     try:
         inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        toolchain = json.loads(toolchain_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"listing blocked: {exc}", file=sys.stderr)
         return 1
@@ -1928,7 +2278,7 @@ def list_tests(
     target = str(inventory.get("target"))
     head_sha = str(inventory.get("headSha") or "")
     payload, problems, log_lines = run_listing(
-        inventory, packages, target, head_sha
+        inventory, packages, target, head_sha, toolchain, metadata
     )
     payload["problems"] = problems
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1948,6 +2298,7 @@ def run_failures(
     inventory_path: Path,
     tests_list_path: Path,
     metadata_path: Path,
+    toolchain_path: Path,
     ledger_path: Path,
     output_dir: Path,
     summary: Path,
@@ -1958,25 +2309,36 @@ def run_failures(
         inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
         tests_list = json.loads(tests_list_path.read_text(encoding="utf-8"))
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        toolchain = json.loads(toolchain_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"failure runs blocked: {exc}", file=sys.stderr)
         return 1
     target = str(inventory.get("target"))
     requirements = ledger_requirements(
-        entries, inventory, tests_list, target, str(inventory.get("headSha") or "")
+        entries,
+        inventory,
+        tests_list,
+        target,
+        str(inventory.get("headSha") or ""),
+        toolchain,
+        metadata,
     )
     problems.extend(requirements["problems"])
     packages: dict[str, Path] = {}
     for package in metadata.get("packages") or []:
         if isinstance(package, dict) and package.get("name") and package.get("manifest_path"):
             packages[package["name"]] = Path(package["manifest_path"]).parent
+    package_info = package_metadata(metadata)
+    dynamic_paths = requirements.get("dynamicPaths") or {}
+    if not isinstance(dynamic_paths, dict):
+        dynamic_paths = {}
     output_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, object]] = []
     if not problems:
         # The ledger tests read only compile-time env! values. The only runtime
         # CARGO_* readers in the workspace are #[ignore]d manual benchmarks, so
         # running the lib executable directly from the inventory matches cargo's
-        # package-root cwd and the job environment; no cargo test fallback is
+        # package-root cwd and dylib environment; no cargo test fallback is
         # needed.
         for entry in requirements["entries"]:
             package = str(entry["package"])
@@ -1984,10 +2346,18 @@ def run_failures(
             slug = str(entry["slug"])
             path = str(entry["path"])
             package_dir = packages.get(package)
-            environment = executable_environment(path)
-            if package_dir is not None:
-                environment["CARGO_MANIFEST_DIR"] = str(package_dir)
-            environment["CARGO_PKG_NAME"] = package
+            info = package_info.get(package) or {}
+            environment_record_value = environment_record(
+                toolchain,
+                dynamic_paths,
+                target,
+                str(info.get("manifestDir") or ""),
+                package,
+                str(info.get("version") or ""),
+            )
+            environment = apply_environment(
+                environment_record_value, dict(os.environ)
+            )
             try:
                 executable_sha = sha256_file(path)
             except OSError as exc:
@@ -2034,6 +2404,7 @@ def run_failures(
                 "seconds": round(seconds, 3),
                 "outputFile": f"{slug}.log",
                 "outputSha256": output_sha,
+                "environment": environment_record_value,
             }
             (output_dir / f"{slug}.json").write_text(
                 json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -2583,6 +2954,44 @@ def bind_ledger(
     return 0 if conclusion == "success" else 1
 
 
+def record_toolchain(
+    *,
+    head_sha: str,
+    target: str,
+    host: str,
+    profile: str,
+    target_dir: str,
+    sysroot: str,
+    host_libdir: str,
+    target_libdir: str,
+    cargo_path: str,
+    rustc_path: str,
+    rustc_version: str,
+    cargo_version: str,
+    output: Path,
+) -> int:
+    payload = toolchain_payload(
+        head_sha=head_sha,
+        target=target,
+        host=host,
+        profile=profile,
+        cargo_target_dir=target_dir,
+        sysroot=sysroot,
+        host_libdir=host_libdir,
+        target_libdir=target_libdir,
+        cargo_path=cargo_path,
+        rustc_path=rustc_path,
+        rustc_version=rustc_version,
+        cargo_version=cargo_version,
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(json.dumps({"target": target, "host": host}))
+    return 0
+
+
 def build_inventory(
     *,
     build_jsonl: Path,
@@ -2590,11 +2999,20 @@ def build_inventory(
     head_sha: str,
     target: str,
     output: Path,
+    target_dir: str = "",
+    host: str = "",
+    profile: str = "ci",
 ) -> int:
     try:
         build = build_jsonl.read_bytes()
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        inventory = inventory_payload(build, metadata)
+        inventory = inventory_payload(
+            build,
+            metadata,
+            target_dir=target_dir,
+            host=host,
+            profile=profile,
+        )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"inventory blocked: {exc}", file=sys.stderr)
         return 1
@@ -2645,10 +3063,29 @@ def main(argv: list[str] | None = None) -> int:
     invent.add_argument("--head-sha", required=True)
     invent.add_argument("--target", required=True)
     invent.add_argument("--output", type=Path, required=True)
+    invent.add_argument("--target-dir", default="")
+    invent.add_argument("--host", default="")
+    invent.add_argument("--profile", default="ci")
+
+    tool = commands.add_parser("toolchain")
+    tool.add_argument("--head-sha", required=True)
+    tool.add_argument("--target", required=True)
+    tool.add_argument("--host", required=True)
+    tool.add_argument("--profile", default="ci")
+    tool.add_argument("--target-dir", required=True)
+    tool.add_argument("--sysroot", required=True)
+    tool.add_argument("--host-libdir", required=True)
+    tool.add_argument("--target-libdir", required=True)
+    tool.add_argument("--cargo-path", required=True)
+    tool.add_argument("--rustc-path", required=True)
+    tool.add_argument("--rustc-version", required=True)
+    tool.add_argument("--cargo-version", required=True)
+    tool.add_argument("--output", type=Path, required=True)
 
     listing = commands.add_parser("list-tests")
     listing.add_argument("--inventory", type=Path, required=True)
     listing.add_argument("--metadata", type=Path, required=True)
+    listing.add_argument("--toolchain", type=Path, required=True)
     listing.add_argument("--output", type=Path, required=True)
     listing.add_argument("--log", type=Path, required=True)
 
@@ -2656,6 +3093,7 @@ def main(argv: list[str] | None = None) -> int:
     failures.add_argument("--inventory", type=Path, required=True)
     failures.add_argument("--tests-list", type=Path, required=True)
     failures.add_argument("--metadata", type=Path, required=True)
+    failures.add_argument("--toolchain", type=Path, required=True)
     failures.add_argument("--ledger", type=Path, required=True)
     failures.add_argument("--output-dir", type=Path, required=True)
     failures.add_argument("--summary", type=Path, required=True)
@@ -2702,11 +3140,31 @@ def main(argv: list[str] | None = None) -> int:
             head_sha=args.head_sha,
             target=args.target,
             output=args.output,
+            target_dir=args.target_dir,
+            host=args.host,
+            profile=args.profile,
+        )
+    if args.command == "toolchain":
+        return record_toolchain(
+            head_sha=args.head_sha,
+            target=args.target,
+            host=args.host,
+            profile=args.profile,
+            target_dir=args.target_dir,
+            sysroot=args.sysroot,
+            host_libdir=args.host_libdir,
+            target_libdir=args.target_libdir,
+            cargo_path=args.cargo_path,
+            rustc_path=args.rustc_path,
+            rustc_version=args.rustc_version,
+            cargo_version=args.cargo_version,
+            output=args.output,
         )
     if args.command == "list-tests":
         return list_tests(
             inventory_path=args.inventory,
             metadata_path=args.metadata,
+            toolchain_path=args.toolchain,
             output=args.output,
             log=args.log,
         )
@@ -2715,6 +3173,7 @@ def main(argv: list[str] | None = None) -> int:
             inventory_path=args.inventory,
             tests_list_path=args.tests_list,
             metadata_path=args.metadata,
+            toolchain_path=args.toolchain,
             ledger_path=args.ledger,
             output_dir=args.output_dir,
             summary=args.summary,

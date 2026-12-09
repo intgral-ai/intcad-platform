@@ -651,11 +651,48 @@ def ledger_entries():
     return entries
 
 
+def test_cargo_target(target):
+    return "C:/ci-target" if "windows" in target else "/target"
+
+
+def test_dynamic_paths(target):
+    target_dir = test_cargo_target(target)
+    return {
+        "hostDepsDir": f"{target_dir}/ci/deps",
+        "targetDepsDir": f"{target_dir}/{target}/ci/deps",
+        "nativeDirs": [],
+    }
+
+
+def test_toolchain(target):
+    rust = "C:/rust" if "windows" in target else "/rust"
+    return {
+        "schemaVersion": 1,
+        "headSha": HEAD,
+        "target": target,
+        "host": target,
+        "profile": "ci",
+        "cargoTargetDir": test_cargo_target(target),
+        "sysroot": f"{rust}/sysroot-1.99.1",
+        "hostLibdir": f"{rust}/sysroot-1.99.1/lib/rustlib/{target}/lib",
+        "targetLibdir": f"{rust}/sysroot-1.99.1/lib/rustlib/{target}/lib",
+        "cargoPath": f"{rust}/bin/cargo",
+        "rustcPath": f"{rust}/bin/rustc",
+        "rustcVersion": "rustc 1.99.1 (test 2026-01-01)",
+        "cargoVersion": "cargo 1.99.1",
+    }
+
+
+def test_package_versions():
+    return {"solidcraft-engine": "0.1.0", "solidcraft-kernel": "0.1.0"}
+
+
 def ledger_inventory(target):
     return {
         "schemaVersion": 2,
         "headSha": HEAD,
         "target": target,
+        "dynamicPaths": test_dynamic_paths(target),
         "executables": [
             {
                 "package": "solidcraft-engine",
@@ -684,6 +721,9 @@ def ledger_inventory(target):
 
 
 def ledger_tests_list(target):
+    versions = test_package_versions()
+    package_dirs = {"solidcraft-engine": "/ws/crates/engine", "solidcraft-kernel": "/ws/crates/kernel"}
+
     def entry(package, kind, description, path, tests):
         return {
             "package": package,
@@ -692,6 +732,14 @@ def ledger_tests_list(target):
             "path": path,
             "listingExit": 0,
             "sha256": hashlib.sha256(path.encode()).hexdigest(),
+            "environment": workspace_full.environment_record(
+                test_toolchain(target),
+                test_dynamic_paths(target),
+                target,
+                package_dirs[package],
+                package,
+                versions[package],
+            ),
             "tests": tests,
             "benchmarks": [],
         }
@@ -930,15 +978,19 @@ def ledger_files(
             workspace_full.complement_argv(target, entries)
         ).encode(),
         "ledger.sha256": f"{ledger_sha}\n",
+        "toolchain.json": json.dumps(test_toolchain(target)).encode(),
+        "context.log": b"rustc 1.99.1 (test 2026-01-01)\ncargo 1.99.1\n",
         "metadata.json": json.dumps(
             {
                 "packages": [
                     {
                         "name": "solidcraft-engine",
+                        "version": "0.1.0",
                         "manifest_path": "/ws/crates/engine/Cargo.toml",
                     },
                     {
                         "name": "solidcraft-kernel",
+                        "version": "0.1.0",
                         "manifest_path": "/ws/crates/kernel/Cargo.toml",
                     },
                 ]
@@ -1006,6 +1058,14 @@ def ledger_files(
             "seconds": 1.5,
             "outputFile": f"{slug}.log",
             "outputSha256": workspace_full.sha256_bytes(output),
+            "environment": workspace_full.environment_record(
+                test_toolchain(target),
+                test_dynamic_paths(target),
+                target,
+                package_dirs[package],
+                package,
+                test_package_versions()[package],
+            ),
         }
         failure_files[f"failures/{slug}.json"] = (
             json.dumps(record, indent=2, sort_keys=True) + "\n"
@@ -1147,11 +1207,14 @@ class ListingTests(unittest.TestCase):
             (root / "tests-list.json").write_text(json.dumps(ledger_tests_list(LINUX)), encoding="utf-8")
             metadata = {
                 "packages": [
-                    {"name": "solidcraft-engine", "manifest_path": str(root / "crates/engine/Cargo.toml")},
-                    {"name": "solidcraft-kernel", "manifest_path": str(root / "crates/kernel/Cargo.toml")},
+                    {"name": "solidcraft-engine", "version": "0.1.0", "manifest_path": "/ws/crates/engine/Cargo.toml"},
+                    {"name": "solidcraft-kernel", "version": "0.1.0", "manifest_path": "/ws/crates/kernel/Cargo.toml"},
                 ]
             }
             (root / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+            (root / "toolchain.json").write_text(
+                json.dumps(test_toolchain(LINUX)), encoding="utf-8"
+            )
             calls = []
 
             def runner(command, **kwargs):
@@ -1171,6 +1234,7 @@ class ListingTests(unittest.TestCase):
                     inventory_path=root / "inventory.json",
                     tests_list_path=root / "tests-list.json",
                     metadata_path=root / "metadata.json",
+                    toolchain_path=root / "toolchain.json",
                     ledger_path=LEDGER_FILE,
                     output_dir=root / "failures",
                     summary=root / "summary.json",
@@ -1186,7 +1250,7 @@ class ListingTests(unittest.TestCase):
                 self.assertEqual(kwargs["env"]["CARGO_MANIFEST_DIR"], kwargs["cwd"])
                 self.assertIn(
                     kwargs["cwd"],
-                    [str(root / "crates/engine"), str(root / "crates/kernel")],
+                    ["/ws/crates/engine", "/ws/crates/kernel"],
                 )
             engine_slug = workspace_full.failure_slug(entries[0])
             record = json.loads(
@@ -1646,6 +1710,21 @@ def ledger_requirements_for(target=LINUX, tests_list=None, inventory=None):
         ledger_tests_list(target) if tests_list is None else tests_list,
         target,
         HEAD,
+        test_toolchain(target),
+        {
+            "packages": [
+                {
+                    "name": "solidcraft-engine",
+                    "version": "0.1.0",
+                    "manifest_path": "/ws/crates/engine/Cargo.toml",
+                },
+                {
+                    "name": "solidcraft-kernel",
+                    "version": "0.1.0",
+                    "manifest_path": "/ws/crates/kernel/Cargo.toml",
+                },
+            ]
+        },
     )
 
 
@@ -2289,7 +2368,175 @@ class HostedCalibrationTests(unittest.TestCase):
             self.assertTrue(any(name not in ledger_names for name in names), target)
 
 
-class ContentIndependenceTests(unittest.TestCase):
+class DynamicEnvironmentTests(unittest.TestCase):
+    def test_linux_prepends_cargo_search_paths_to_ld_library_path(self):
+        toolchain = test_toolchain(LINUX)
+        dynamic = test_dynamic_paths(LINUX)
+        dynamic["nativeDirs"] = ["/target/ci/build/out"]
+        record = workspace_full.environment_record(
+            toolchain, dynamic, LINUX, "/ws/crates/engine",
+            "solidcraft-engine", "0.1.0",
+        )
+        self.assertEqual(record["libraryVariable"], "LD_LIBRARY_PATH")
+        self.assertEqual(record["prepend"][0:3], [
+            "/target/ci/deps",
+            f"/target/{LINUX}/ci/deps",
+            "/target/ci/build/out",
+        ])
+        self.assertIn(toolchain["hostLibdir"], record["prepend"])
+        self.assertIn(toolchain["targetLibdir"], record["prepend"])
+        environment = workspace_full.apply_environment(
+            record, {"LD_LIBRARY_PATH": "/opt/lib"}
+        )
+        parts = environment["LD_LIBRARY_PATH"].split(":")
+        self.assertEqual(parts[0], "/target/ci/deps")
+        self.assertEqual(parts[-1], "/opt/lib")
+        self.assertEqual(environment["CARGO_PKG_NAME"], "solidcraft-engine")
+        self.assertEqual(environment["CARGO_PKG_VERSION"], "0.1.0")
+        self.assertEqual(environment["CARGO_MANIFEST_DIR"], "/ws/crates/engine")
+        self.assertEqual(environment["CARGO"], toolchain["cargoPath"])
+
+    def test_macos_fallback_var_is_used_when_unset_and_kept_when_set(self):
+        toolchain = test_toolchain(MAC)
+        record = workspace_full.environment_record(
+            toolchain, test_dynamic_paths(MAC), MAC, "/ws/crates/engine",
+            "solidcraft-engine", "0.1.0",
+        )
+        self.assertEqual(record["libraryVariable"], "DYLD_FALLBACK_LIBRARY_PATH")
+        unset = workspace_full.apply_environment(
+            record, {"HOME": "/Users/runner"}
+        )
+        self.assertTrue(
+            unset["DYLD_FALLBACK_LIBRARY_PATH"].endswith(
+                ":/Users/runner/lib:/usr/local/lib:/usr/lib"
+            )
+        )
+        set_value = workspace_full.apply_environment(
+            record, {"DYLD_FALLBACK_LIBRARY_PATH": "/custom/lib", "HOME": "/Users/r"}
+        )
+        self.assertTrue(
+            set_value["DYLD_FALLBACK_LIBRARY_PATH"].endswith(":/custom/lib")
+        )
+
+    def test_windows_path_uses_semicolons_drive_letters_and_msys_conversion(self):
+        toolchain = test_toolchain(WINDOWS)
+        dynamic = test_dynamic_paths(WINDOWS)
+        record = workspace_full.environment_record(
+            toolchain, dynamic, WINDOWS, "C:/ws/crates/engine",
+            "solidcraft-engine", "0.1.0",
+        )
+        self.assertEqual(record["libraryVariable"], "PATH")
+        self.assertEqual(record["separator"], ";")
+        self.assertTrue(all(path.startswith("C:/") for path in record["prepend"] if "rust" in path or "target" in path))
+        self.assertIn("C:/rust/sysroot-1.99.1/bin", record["prepend"])
+        environment = workspace_full.apply_environment(
+            record, {"PATH": "C:\\Windows\\System32;/c/tools"}
+        )
+        entries = environment["PATH"].split(";")
+        self.assertEqual(entries[0], "C:/ci-target/ci/deps")
+        self.assertIn("C:\\Windows\\System32", entries)
+        self.assertIn("C:/tools", entries)
+        self.assertNotIn("/c/tools", entries)
+        self.assertEqual(workspace_full.msys_to_native("/c/Users/x"), "C:/Users/x")
+        self.assertEqual(workspace_full.msys_to_native("/cygdrive/d/x"), "d:/x")
+        self.assertEqual(workspace_full.msys_to_native("C:\\x"), "C:\\x")
+
+    def test_toolchain_consistency_and_environment_binding(self):
+        toolchain = test_toolchain(LINUX)
+        inventory = ledger_inventory(LINUX)
+        context = b"rustc 1.99.1 (test 2026-01-01)\ncargo 1.99.1\n"
+        self.assertEqual(
+            workspace_full.toolchain_problems(toolchain, inventory, LINUX, HEAD, context),
+            [],
+        )
+        broken = dict(toolchain)
+        broken["sysroot"] = "/rust/sysroot"
+        problems = workspace_full.toolchain_problems(
+            broken, inventory, LINUX, HEAD, context
+        )
+        self.assertTrue(any("sysroot does not contain" in problem for problem in problems))
+        data = ledger_tests_list(LINUX)
+        data["executables"][0]["environment"]["set"]["CARGO_PKG_NAME"] = "wrong"
+        problems = workspace_full.ledger_requirements(
+            ledger_entries(), inventory, data, LINUX, HEAD, toolchain,
+            {
+                "packages": [
+                    {"name": "solidcraft-engine", "version": "0.1.0",
+                     "manifest_path": "/ws/crates/engine/Cargo.toml"},
+                    {"name": "solidcraft-kernel", "version": "0.1.0",
+                     "manifest_path": "/ws/crates/kernel/Cargo.toml"},
+                ]
+            },
+        )["problems"]
+        self.assertTrue(any("environment" in problem for problem in problems))
+
+    def test_inventory_records_native_build_script_dirs_and_dynamic_paths(self):
+        events = [
+            {"reason": "build-script-executed", "linked_paths": ["/target/ci/build/out"],
+             "out_dir": "/target/ci/build/some-out"},
+            {"reason": "compiler-artifact", "package_id": "pkg",
+             "target": {"name": "solidcraft-engine", "kind": ["lib"], "src_path": "/ws/crates/engine/src/lib.rs"},
+             "profile": {"test": True}, "executable": "/target/ci/deps/solidcraft_engine-0123"},
+        ]
+        metadata = {
+            "workspace_members": ["pkg"],
+            "packages": [{"id": "pkg", "name": "solidcraft-engine",
+                          "manifest_path": "/ws/crates/engine/Cargo.toml",
+                          "targets": [{"name": "solidcraft-engine", "kind": ["lib"]}]}],
+        }
+        build = b"\n".join(json.dumps(event).encode() for event in events)
+        inventory = workspace_full.inventory_payload(
+            build, metadata, target_dir="/target", host=LINUX, profile="ci"
+        )
+        self.assertEqual(inventory["dynamicPaths"]["hostDepsDir"], "/target/ci/deps")
+        self.assertEqual(inventory["dynamicPaths"]["targetDepsDir"], f"/target/{LINUX}/ci/deps")
+        self.assertEqual(sorted(inventory["dynamicPaths"]["nativeDirs"]),
+                         sorted(["/target/ci/build/out", "/target/ci/build/some-out"]))
+
+    def test_records_carry_environment_and_evaluate_rejects_missing_or_bad_toolchain(self):
+        entries = ledger_entries()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_ledger_target(root, LINUX, entries)
+            listing = json.loads(
+                (root / LINUX / "tests-list.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                set(listing["executables"][0]["environment"]["set"]),
+                {"CARGO", "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "CARGO_PKG_VERSION"},
+            )
+            slug = workspace_full.failure_slug(entries[0])
+            record = json.loads(
+                (root / LINUX / "failures" / f"{slug}.json").read_text(encoding="utf-8")
+            )
+            self.assertIn("environment", record)
+            self.assertEqual(record["environment"]["libraryVariable"], "LD_LIBRARY_PATH")
+
+            record["environment"]["prepend"].append("/wrong")
+            (root / LINUX / "failures" / f"{slug}.json").write_text(
+                json.dumps(record), encoding="utf-8"
+            )
+            _, problems = evaluate_ledger_target(root / LINUX, LINUX)
+            self.assertTrue(any("environment differs" in problem for problem in problems))
+
+            write_ledger_target(root, LINUX, entries)
+            (root / LINUX / "toolchain.json").unlink()
+            _, problems = evaluate_ledger_target(root / LINUX, LINUX)
+            self.assertTrue(any("toolchain.json is missing" in problem for problem in problems))
+
+            toolchain = test_toolchain(LINUX)
+            toolchain["sysroot"] = "/rust/no-version"
+            toolchain["hostLibdir"] = "/rust/no-version/lib"
+            toolchain["targetLibdir"] = "/rust/no-version/lib"
+            (root / LINUX / "toolchain.json").write_text(
+                json.dumps(toolchain), encoding="utf-8"
+            )
+            _, problems = evaluate_ledger_target(root / LINUX, LINUX)
+            self.assertTrue(any("sysroot does not contain" in problem for problem in problems))
+
+
+
+
     def test_a_four_entry_ledger_passes(self):
         entries = ledger_entries()
         selected = [entries[0], entries[1], entries[2], entries[3]]

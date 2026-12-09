@@ -146,11 +146,36 @@ jobs:
           metadata_rc=$?
           python_bin=python3
           command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          sysroot=$(rustc --print sysroot)
+          host_libdir=$(rustc --print target-libdir)
+          target_libdir=$(rustc --target "$NATIVE_TARGET" --print target-libdir)
+          cargo_path=$(command -v cargo)
+          rustc_path=$(command -v rustc)
+          rustc_version=$(rustc -Vv | sed -n '1p')
+          cargo_version=$(cargo -V)
+          "$python_bin" -B scripts/workspace_full.py toolchain \
+            --head-sha "$HEAD_SHA" \
+            --target "$NATIVE_TARGET" \
+            --host "$host" \
+            --profile ci \
+            --target-dir "$CARGO_TARGET_DIR" \
+            --sysroot "$sysroot" \
+            --host-libdir "$host_libdir" \
+            --target-libdir "$target_libdir" \
+            --cargo-path "$cargo_path" \
+            --rustc-path "$rustc_path" \
+            --rustc-version "$rustc_version" \
+            --cargo-version "$cargo_version" \
+            --output "$WORK_DIR/toolchain.json" > "$WORK_DIR/toolchain.log" 2>&1
+          toolchain_rc=$?
           "$python_bin" -B scripts/workspace_full.py inventory \
             --build-jsonl "$WORK_DIR/build.jsonl" \
             --metadata "$WORK_DIR/metadata.json" \
             --head-sha "$HEAD_SHA" \
             --target "$NATIVE_TARGET" \
+            --target-dir "$CARGO_TARGET_DIR" \
+            --host "$host" \
+            --profile ci \
             --output "$WORK_DIR/inventory.json" > "$WORK_DIR/inventory.log" 2>&1
           inventory_rc=$?
           set -e
@@ -160,7 +185,7 @@ jobs:
             du -sh "$CARGO_TARGET_DIR" || true
           } >> "$WORK_DIR/disk.log" 2>&1
           build_status=0
-          if (( build_rc != 0 || metadata_rc != 0 || inventory_rc != 0 )); then
+          if (( build_rc != 0 || metadata_rc != 0 || toolchain_rc != 0 || inventory_rc != 0 )); then
             build_status=1
           fi
           build_end=$(date -u +%s)
@@ -181,6 +206,7 @@ jobs:
             "$python_bin" -B scripts/workspace_full.py list-tests \
             --inventory "$WORK_DIR/inventory.json" \
             --metadata "$WORK_DIR/metadata.json" \
+            --toolchain "$WORK_DIR/toolchain.json" \
             --output "$WORK_DIR/tests-list.json" \
             --log "$WORK_DIR/tests-list.log"
       - name: Run the unfiltered suite (known-failing tests are enforced)
@@ -232,6 +258,7 @@ jobs:
             --inventory "$WORK_DIR/inventory.json" \
             --tests-list "$WORK_DIR/tests-list.json" \
             --metadata "$WORK_DIR/metadata.json" \
+            --toolchain "$WORK_DIR/toolchain.json" \
             --ledger tests/KNOWN_FAILING_TESTS \
             --output-dir "$WORK_DIR/failures" \
             --summary "$WORK_DIR/ledger-failures.json"
@@ -311,6 +338,8 @@ jobs:
             ${{ runner.temp }}/workspace-full/summary.json
             ${{ runner.temp }}/workspace-full/inventory.json
             ${{ runner.temp }}/workspace-full/metadata.json
+            ${{ runner.temp }}/workspace-full/toolchain.json
+            ${{ runner.temp }}/workspace-full/toolchain.log
             ${{ runner.temp }}/workspace-full/inventory.log
             ${{ runner.temp }}/workspace-full/context.log
             ${{ runner.temp }}/workspace-full/build-context.log
