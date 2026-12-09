@@ -114,11 +114,13 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; 
 
 
 def engine_path(target):
-    return f"/runner-target/{target}/ci/deps/solidcraft_engine-0123456789abcdef"
+    root = "C:/ci-target" if "windows" in target else "/runner-target"
+    return f"{root}/{target}/ci/deps/solidcraft_engine-0123456789abcdef"
 
 
 def small_path(target):
-    return f"/runner-target/{target}/ci/deps/atomic_commands-fedcba9876543210"
+    root = "C:/ci-target" if "windows" in target else "/runner-target"
+    return f"{root}/{target}/ci/deps/atomic_commands-fedcba9876543210"
 
 
 def inventory(target, executables=(("unittests src/lib.rs", engine_path),), doctests=("solidcraft_geom",)):
@@ -642,7 +644,8 @@ LEDGER_SHA256 = "8f2a5e189520a903aa5d43027e95dc03a65fe25561b68eac893cb86589e0671
 
 
 def kernel_path(target):
-    return f"/runner-target/{target}/ci/deps/solidcraft_kernel-1111111111111111"
+    root = "C:/ci-target" if "windows" in target else "/runner-target"
+    return f"{root}/{target}/ci/deps/solidcraft_kernel-1111111111111111"
 
 
 def ledger_entries():
@@ -652,7 +655,7 @@ def ledger_entries():
 
 
 def test_cargo_target(target):
-    return "C:/ci-target" if "windows" in target else "/target"
+    return "C:/ci-target" if "windows" in target else "/runner-target"
 
 
 def test_dynamic_paths(target):
@@ -680,8 +683,8 @@ def test_toolchain(target):
         "targetLibdir": f"{rust}/sysroot-1.99.1/lib/rustlib/{target}/lib",
         "cargoPath": f"{rust}/sysroot-1.99.1/bin/cargo",
         "rustcPath": f"{rust}/sysroot-1.99.1/bin/rustc",
-        "rustcVersion": "rustc 1.99.1 (test 2026-01-01)",
-        "cargoVersion": "cargo 1.99.1",
+        "rustcVersion": "rustc 1.99.1 (58cf8f9c3 2026-01-01)",
+        "cargoVersion": "cargo 1.99.1 (5f94df478 2026-08-27)",
     }
 
 
@@ -987,7 +990,7 @@ def ledger_files(
         "ledger.sha256": f"{ledger_sha}\n",
         "toolchain.json": json.dumps(test_toolchain(target)).encode(),
         "native-evidence.json": b"[]\n",
-        "context.log": b"rustc 1.99.1 (test 2026-01-01)\ncargo 1.99.1\n",
+        "context.log": b"rustc 1.99.1 (58cf8f9c3 2026-01-01)\ncargo 1.99.1 (5f94df478 2026-08-27)\n",
         "metadata.json": json.dumps(
             {
                 "packages": [
@@ -2277,12 +2280,28 @@ def hosted_requirements(log, target, inventory):
         "headSha": inventory.get("headSha"),
         "executables": [],
     }
+    if not isinstance(inventory.get("dynamicPaths"), dict):
+        target_dir = ""
+        for built in inventory.get("executables") or []:
+            normalized = workspace_full.normalize_path(built.get("path", ""), target)
+            marker = f"/{target.lower()}/ci/deps"
+            if marker in normalized.lower():
+                target_dir = normalized[: normalized.lower().index(marker)]
+                break
+        if target_dir:
+            inventory["dynamicPaths"] = {
+                "hostRootDir": f"{target_dir}/ci",
+                "hostDepsDir": f"{target_dir}/ci/deps",
+                "targetRootDir": f"{target_dir}/{target}/ci",
+                "targetDepsDir": f"{target_dir}/{target}/ci/deps",
+                "nativeDirsRaw": [],
+            }
+    host_root = str((inventory.get("dynamicPaths") or {}).get("hostRootDir") or "")
+    target_root = str((inventory.get("dynamicPaths") or {}).get("targetRootDir") or "")
     index = 0
     for built in inventory.get("executables") or []:
-        normalized_path = workspace_full.normalize_path(built["path"], target)
-        built.setdefault(
-            "compileKind",
-            "target" if f"/{target.lower()}/" in normalized_path.lower() else "host",
+        built["compileKind"] = workspace_full.derive_compile_kind(
+            built["path"], host_root, target_root, target
         )
         identity = workspace_full.path_identity(built["path"], target)
         total = counts.get(identity, 0)
@@ -2388,11 +2407,11 @@ class DynamicEnvironmentTests(unittest.TestCase):
         toolchain = test_toolchain(LINUX)
         dynamic = test_dynamic_paths(LINUX)
         dynamic["nativeDirsRaw"] = [
-            "native=/target/ci/build/out",
-            "framework=/target/ci/build/fw",
+            "native=/runner-target/ci/build/out",
+            "framework=/runner-target/ci/build/fw",
             "native=/outside",
-            f"crate=/target/{LINUX}/ci/build/crate",
-            f"dependency=/target/{LINUX}/ci/build/dep",
+            f"crate=/runner-target/{LINUX}/ci/build/crate",
+            f"dependency=/runner-target/{LINUX}/ci/build/dep",
         ]
         host = workspace_full.environment_record(
             toolchain, dynamic, LINUX, "/ws/crates/engine",
@@ -2403,28 +2422,28 @@ class DynamicEnvironmentTests(unittest.TestCase):
             "solidcraft-engine", "0.1.0", "target",
         )
         self.assertEqual(host["prepend"][:4], [
-            "/target/ci/build/out",
-            "/target/ci/build/fw",
-            "/target/ci",
-            "/target/ci/deps",
+            "/runner-target/ci/build/out",
+            "/runner-target/ci/build/fw",
+            "/runner-target/ci",
+            "/runner-target/ci/deps",
         ])
         self.assertEqual(host["prepend"][4], toolchain["hostLibdir"])
         self.assertEqual(target["prepend"][:4], [
-            f"/target/{LINUX}/ci/build/crate",
-            f"/target/{LINUX}/ci/build/dep",
-            f"/target/{LINUX}/ci",
-            f"/target/{LINUX}/ci/deps",
+            f"/runner-target/{LINUX}/ci/build/crate",
+            f"/runner-target/{LINUX}/ci/build/dep",
+            f"/runner-target/{LINUX}/ci",
+            f"/runner-target/{LINUX}/ci/deps",
         ])
         self.assertEqual(target["prepend"][4], toolchain["targetLibdir"])
         for record in (host, target):
-            self.assertNotIn("native=/target", record["prepend"])
+            self.assertNotIn("native=/runner-target", record["prepend"])
             self.assertNotIn("/outside", record["prepend"])
-            self.assertNotIn("/target/ci/build/out", target["prepend"])
+            self.assertNotIn("/runner-target/ci/build/out", target["prepend"])
         environment = workspace_full.apply_environment(
             host, {"LD_LIBRARY_PATH": "/opt/lib"}
         )
         parts = environment["LD_LIBRARY_PATH"].split(":")
-        self.assertEqual(parts[0], "/target/ci/build/out")
+        self.assertEqual(parts[0], "/runner-target/ci/build/out")
         self.assertEqual(parts[-1], "/opt/lib")
         self.assertEqual(environment["CARGO_PKG_NAME"], "solidcraft-engine")
         self.assertEqual(environment["CARGO"], toolchain["cargoPath"])
@@ -2480,7 +2499,7 @@ class DynamicEnvironmentTests(unittest.TestCase):
     def test_toolchain_consistency_and_negative_evidence(self):
         toolchain = test_toolchain(LINUX)
         inventory = ledger_inventory(LINUX)
-        context = b"rustc 1.99.1 (test 2026-01-01)\ncargo 1.99.1\n"
+        context = b"rustc 1.99.1 (58cf8f9c3 2026-01-01)\ncargo 1.99.1 (5f94df478 2026-08-27)\n"
         self.assertEqual(
             workspace_full.toolchain_problems(toolchain, inventory, LINUX, HEAD, context),
             [],
@@ -2496,13 +2515,13 @@ class DynamicEnvironmentTests(unittest.TestCase):
         )
         self.assertTrue(any("sysroot does not contain" in problem for problem in problems))
         wrong_version = dict(toolchain)
-        wrong_version["rustcVersion"] = "rustc 1.98.0 (test 2026-01-01)"
+        wrong_version["rustcVersion"] = "rustc 1.98.0 (aaaaaaaaa 2026-01-01)"
         problems = workspace_full.toolchain_problems(
             wrong_version, inventory, LINUX, HEAD, context
         )
         self.assertTrue(any("is not 1.99.1" in problem for problem in problems))
         wrong_cargo = dict(toolchain)
-        wrong_cargo["cargoVersion"] = "cargo 1.98.0"
+        wrong_cargo["cargoVersion"] = "cargo 1.98.0 (aaaaaaaaa 2026-01-01)"
         problems = workspace_full.toolchain_problems(
             wrong_cargo, inventory, LINUX, HEAD, context
         )
@@ -2512,13 +2531,119 @@ class DynamicEnvironmentTests(unittest.TestCase):
         problems = workspace_full.toolchain_problems(
             outside, inventory, LINUX, HEAD, context
         )
-        self.assertTrue(any("host libdir is outside" in problem for problem in problems))
+        self.assertTrue(any("host libdir is not a strict descendant" in problem for problem in problems))
+        equal = dict(toolchain)
+        equal["hostLibdir"] = toolchain["sysroot"]
+        problems = workspace_full.toolchain_problems(
+            equal, inventory, LINUX, HEAD, context
+        )
+        self.assertTrue(any("not a strict descendant" in problem for problem in problems))
+        traversal = dict(toolchain)
+        traversal["hostLibdir"] = toolchain["sysroot"] + "/../outside"
+        problems = workspace_full.toolchain_problems(
+            traversal, inventory, LINUX, HEAD, context
+        )
+        self.assertTrue(any("not a strict descendant" in problem for problem in problems))
+        relative = dict(toolchain)
+        relative["hostLibdir"] = "lib/rustlib/lib"
+        problems = workspace_full.toolchain_problems(
+            relative, inventory, LINUX, HEAD, context
+        )
+        self.assertTrue(any("not a strict descendant" in problem for problem in problems))
         shim = dict(toolchain)
         shim["cargoPath"] = "/home/runner/.cargo/bin/cargo"
         problems = workspace_full.toolchain_problems(
             shim, inventory, LINUX, HEAD, context
         )
-        self.assertTrue(any("cargo path is outside" in problem for problem in problems))
+        self.assertTrue(any("cargo path is not a strict descendant" in problem for problem in problems))
+        garbage = dict(toolchain)
+        garbage["cargoVersion"] = "cargo garbage"
+        problems = workspace_full.toolchain_problems(
+            garbage, inventory, LINUX, HEAD, context
+        )
+        self.assertTrue(any("cargo version is malformed" in problem for problem in problems))
+        garbage_context = b"rustc 1.99.1 (58cf8f9c3 2026-01-01)\ncargo garbage\n"
+        problems = workspace_full.toolchain_problems(
+            toolchain, inventory, LINUX, HEAD, garbage_context
+        )
+        self.assertTrue(any("build context cargo version is malformed" in problem for problem in problems))
+        windows_toolchain = test_toolchain(WINDOWS)
+        windows_toolchain["hostLibdir"] = windows_toolchain["hostLibdir"].replace(
+            "C:/rust", "c:/RUST"
+        )
+        windows_toolchain["targetLibdir"] = windows_toolchain["targetLibdir"].replace(
+            "C:/rust", "c:/RUST"
+        )
+        windows_toolchain["cargoPath"] = windows_toolchain["cargoPath"].replace(
+            "C:/rust", "c:/RUST"
+        )
+        windows_toolchain["rustcPath"] = windows_toolchain["rustcPath"].replace(
+            "C:/rust", "c:/RUST"
+        )
+        self.assertEqual(
+            workspace_full.toolchain_problems(
+                windows_toolchain,
+                ledger_inventory(WINDOWS),
+                WINDOWS,
+                HEAD,
+                b"rustc 1.99.1 (58cf8f9c3 2026-01-01)\ncargo 1.99.1 (5f94df478 2026-08-27)\n",
+            ),
+            [],
+        )
+        self.assertTrue(
+            workspace_full.path_within(
+                "c:/RUST/sysroot/lib", "C:/rust/sysroot", WINDOWS, strict=True
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                "C:/rust/sysroot", "C:/rust/sysroot", WINDOWS, strict=True
+            )
+        )
+        self.assertTrue(
+            workspace_full.path_within(
+                "\\\\SERVER\\Share\\rust\\lib",
+                "\\\\server\\share\\rust",
+                WINDOWS,
+                strict=True,
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                "/target/ci/../outside", "/target/ci", LINUX, strict=True
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                "lib/rustlib/lib", "/rust/sysroot", LINUX, strict=True
+            )
+        )
+        self.assertEqual(
+            workspace_full.filter_native_dirs(
+                ["native=/target/ci/../outside"],
+                "/target/ci",
+                LINUX,
+            ),
+            [],
+        )
+        combined_inventory = ledger_inventory(LINUX)
+        combined_list = ledger_tests_list(LINUX)
+        combined_inventory["executables"][0]["compileKind"] = "host"
+        combined_list["executables"][0]["compileKind"] = "host"
+        problems = workspace_full.ledger_requirements(
+            ledger_entries(), combined_inventory, combined_list, LINUX, HEAD,
+            toolchain,
+            {
+                "packages": [
+                    {"name": "solidcraft-engine", "version": "0.1.0",
+                     "manifest_path": "/ws/crates/engine/Cargo.toml"},
+                    {"name": "solidcraft-kernel", "version": "0.1.0",
+                     "manifest_path": "/ws/crates/kernel/Cargo.toml"},
+                ]
+            },
+        )["problems"]
+        self.assertTrue(any("inventory compile kind" in problem for problem in problems))
+        self.assertTrue(any("tests-list compile kind" in problem for problem in problems))
         bogus = json.loads(json.dumps(inventory))
         bogus["dynamicPaths"]["nativeDirsRaw"] = ["native=/outside"]
         problems = workspace_full.native_evidence_problems(bogus, [])
@@ -2618,7 +2743,7 @@ class DynamicEnvironmentTests(unittest.TestCase):
                     for event in (
                         {"reason": "build-script-executed", "package_id": "p",
                          "linked_paths": ["native=/target/ci/build/out"],
-                         "out_dir": "/target/ci/build/out"},
+                         "out_dir": "/runner-target/ci/build/out"},
                         {"reason": "compiler-artifact", "package_id": "p"},
                     )
                 )

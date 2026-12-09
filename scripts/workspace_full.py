@@ -385,13 +385,9 @@ def inventory_payload(
         "nativeDirsRaw": sorted(native_dirs),
     }
     for entry in executables:
-        path = str(entry.get("path") or "")
-        if target_root and path_within(path, target_root, host):
-            entry["compileKind"] = "target"
-        elif host_root and path_within(path, host_root, host):
-            entry["compileKind"] = "host"
-        else:
-            entry["compileKind"] = ""
+        entry["compileKind"] = derive_compile_kind(
+            str(entry.get("path") or ""), host_root, target_root, host
+        )
     return {
         "schemaVersion": 2,
         "executables": sorted(executables, key=lambda entry: entry["path"]),
@@ -731,24 +727,67 @@ def msys_to_native(value: str) -> str:
 
 
 RUST_VERSION_PIN = "1.99.1"
+RUSTC_VERSION_RE = re.compile(
+    r"^rustc (\d+\.\d+\.\d+) \(([0-9a-f]+) (\d{4}-\d{2}-\d{2})\)$"
+)
+CARGO_VERSION_RE = re.compile(
+    r"^cargo (\d+\.\d+\.\d+) \(([0-9a-f]+) (\d{4}-\d{2}-\d{2})\)$"
+)
 NATIVE_PREFIX_RE = re.compile(
     r"^(?:native|framework|dependency|crate|all)="
 )
 
 
-def path_parts(value: str, target: str) -> tuple[str, ...]:
-    normalized = normalize_path(value, target).rstrip("/")
-    return tuple(part for part in normalized.split("/") if part and part != ".")
+def lexical_components(value: str, triple: str) -> tuple[str, ...] | None:
+    """Pure lexical absolute-path components for the target OS.
+
+    No filesystem access. Relative paths and any ``..`` component are rejected.
+    Windows rules are chosen from the recorded triple, not the bind host:
+    drive letters are case-insensitive, mixed separators accepted, UNC roots
+    preserved.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    platform = target_platform(triple)
+    text = value.strip()
+    if platform == "windows":
+        text = text.replace("\\", "/")
+        if text.startswith("//"):
+            parts = [part for part in text[2:].split("/") if part not in ("", ".")]
+            if len(parts) < 2 or any(part == ".." for part in parts):
+                return None
+            return ("unc", parts[0].lower(), parts[1].lower(), *[part.lower() for part in parts[2:]])
+        match = re.match(r"^([A-Za-z]):/", text)
+        if match is None:
+            return None
+        parts = [part for part in text[3:].split("/") if part not in ("", ".")]
+        if any(part == ".." for part in parts):
+            return None
+        return ("drive", match.group(1).lower(), *[part.lower() for part in parts])
+    if not text.startswith("/"):
+        return None
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        return None
+    return ("root", *parts)
 
 
-def path_within(child: str, parent: str, target: str) -> bool:
-    child_parts = path_parts(child, target)
-    parent_parts = path_parts(parent, target)
-    return len(child_parts) >= len(parent_parts) and child_parts[: len(parent_parts)] == parent_parts
+def path_within(
+    child: str, parent: str, triple: str, *, strict: bool = False
+) -> bool:
+    child_parts = lexical_components(child, triple)
+    parent_parts = lexical_components(parent, triple)
+    if child_parts is None or parent_parts is None:
+        return False
+    if len(child_parts) < len(parent_parts):
+        return False
+    if strict and len(child_parts) == len(parent_parts):
+        return False
+    return child_parts[: len(parent_parts)] == parent_parts
 
 
 def filter_native_dirs(
-    native_dirs: object, root_output: str, target: str
+    native_dirs: object, root_output: str, triple: str
 ) -> list[str]:
     """Cargo's filter_dynamic_search_path for one compile kind."""
     eligible: list[str] = []
@@ -758,9 +797,19 @@ def filter_native_dirs(
         if not isinstance(entry, str):
             continue
         path = NATIVE_PREFIX_RE.sub("", entry.strip())
-        if path and path_within(path, root_output, target):
+        if path and path_within(path, root_output, triple):
             eligible.append(path)
     return eligible
+
+
+def derive_compile_kind(
+    executable: str, host_root: str, target_root: str, triple: str
+) -> str:
+    if path_within(executable, target_root, triple):
+        return "target"
+    if path_within(executable, host_root, triple):
+        return "host"
+    return ""
 
 
 def kind_search_paths(
@@ -921,15 +970,34 @@ def toolchain_problems(
         problems.append("toolchain profile is not ci")
     if not cargo_path or not rustc_path:
         problems.append("toolchain executable paths are incomplete")
-    if not path_within(host_libdir, sysroot, target):
-        problems.append("toolchain host libdir is outside the sysroot")
-    if not path_within(target_libdir, sysroot, target):
-        problems.append("toolchain target libdir is outside the sysroot")
-    if not path_within(cargo_path, sysroot, target):
-        problems.append("toolchain cargo path is outside the sysroot")
-    if not path_within(rustc_path, sysroot, target):
-        problems.append("toolchain rustc path is outside the sysroot")
-    version_match = re.search(r"(\d+\.\d+\.\d+)", rustc_version)
+    if lexical_components(sysroot, target) is None:
+        problems.append("toolchain sysroot is not an absolute normalized path")
+    if lexical_components(str(toolchain.get("cargoTargetDir") or ""), target) is None:
+        problems.append("toolchain target dir is not an absolute normalized path")
+    if not path_within(host_libdir, sysroot, target, strict=True):
+        problems.append("toolchain host libdir is not a strict descendant of the sysroot")
+    if not path_within(target_libdir, sysroot, target, strict=True):
+        problems.append("toolchain target libdir is not a strict descendant of the sysroot")
+    if not path_within(cargo_path, sysroot, target, strict=True):
+        problems.append("toolchain cargo path is not a strict descendant of the sysroot")
+    if not path_within(rustc_path, sysroot, target, strict=True):
+        problems.append("toolchain rustc path is not a strict descendant of the sysroot")
+    rustc_match = RUSTC_VERSION_RE.match(rustc_version)
+    cargo_match = CARGO_VERSION_RE.match(cargo_version)
+    if rustc_match is None:
+        problems.append("toolchain rustc version is malformed")
+    elif rustc_match.group(1) != RUST_VERSION_PIN:
+        problems.append(
+            f"toolchain rustc version {rustc_match.group(1)} is not {RUST_VERSION_PIN}"
+        )
+    if cargo_match is None:
+        problems.append("toolchain cargo version is malformed")
+    elif cargo_match.group(1) != RUST_VERSION_PIN:
+        problems.append(
+            f"toolchain cargo version {cargo_match.group(1)} is not {RUST_VERSION_PIN}"
+        )
+    if RUST_VERSION_PIN not in sysroot:
+        problems.append("toolchain sysroot does not contain the pinned rust version")
     context = context_text.decode("utf-8", errors="replace")
     context_rustc = next(
         (line.strip() for line in context.splitlines() if line.startswith("rustc ")),
@@ -939,14 +1007,10 @@ def toolchain_problems(
         (line.strip() for line in context.splitlines() if line.startswith("cargo ")),
         "",
     )
-    if version_match is None:
-        problems.append("toolchain rustc version is malformed")
-    elif version_match.group(1) != RUST_VERSION_PIN:
-        problems.append(
-            f"toolchain rustc version {version_match.group(1)} is not {RUST_VERSION_PIN}"
-        )
-    if RUST_VERSION_PIN not in sysroot:
-        problems.append("toolchain sysroot does not contain the pinned rust version")
+    if RUSTC_VERSION_RE.match(context_rustc) is None:
+        problems.append("build context rustc version is malformed")
+    if CARGO_VERSION_RE.match(context_cargo) is None:
+        problems.append("build context cargo version is malformed")
     if context_rustc != rustc_version:
         problems.append("toolchain rustc version differs from the build context")
     if not context_cargo or context_cargo != cargo_version:
@@ -971,6 +1035,16 @@ def toolchain_problems(
             problems.append("inventory target deps dir differs from the toolchain record")
         if not isinstance(dynamic_paths.get("nativeDirsRaw"), list):
             problems.append("inventory native dirs are missing")
+        else:
+            for raw in dynamic_paths.get("nativeDirsRaw") or []:
+                if not isinstance(raw, str):
+                    problems.append("inventory native dir entry is not a string")
+                    continue
+                path = NATIVE_PREFIX_RE.sub("", raw.strip())
+                if lexical_components(path, target) is None:
+                    problems.append(
+                        "inventory native path is relative or contains traversal"
+                    )
     return problems
 
 
@@ -1197,6 +1271,18 @@ def ledger_requirements(
         for entry in executables
         if isinstance(entry, dict) and isinstance(entry.get("path"), str)
     }
+    host_root = str(dynamic_paths.get("hostRootDir") or "")
+    target_root = str(dynamic_paths.get("targetRootDir") or "")
+    for identity, built in inventory_by_path.items():
+        derived = derive_compile_kind(
+            str(built.get("path") or ""), host_root, target_root, target
+        )
+        if not derived:
+            problems.append(f"inventory executable {built.get('path')} is under neither output root")
+        elif built.get("compileKind") != derived:
+            problems.append(
+                f"inventory compile kind for {built.get('path')} differs from its path"
+            )
     listed_by_path: dict[str, dict[str, object]] = {}
     listed_entries = tests_list.get("executables")
     if not isinstance(listed_entries, list):
@@ -1221,8 +1307,11 @@ def ledger_requirements(
             problems.append(f"tests-list package differs for {entry.get('path')}")
         if entry.get("kind") != built.get("kind"):
             problems.append(f"tests-list target kind differs for {entry.get('path')}")
-        if entry.get("compileKind") != built.get("compileKind"):
-            problems.append(f"tests-list compile kind differs for {entry.get('path')}")
+        derived_kind = derive_compile_kind(
+            str(entry.get("path") or ""), host_root, target_root, target
+        )
+        if entry.get("compileKind") != derived_kind:
+            problems.append(f"tests-list compile kind differs from its path for {entry.get('path')}")
         if entry.get("compileKind") not in ("host", "target"):
             problems.append(f"tests-list compile kind is invalid for {entry.get('path')}")
         if entry.get("listingExit") != 0:
@@ -1243,7 +1332,9 @@ def ledger_requirements(
                 str(info.get("manifestDir") or ""),
                 str(entry.get("package") or ""),
                 str(info.get("version") or ""),
-                str(entry.get("compileKind") or ""),
+                derive_compile_kind(
+                    str(entry.get("path") or ""), host_root, target_root, target
+                ),
             )
             if entry.get("environment") != expected:
                 problems.append(
