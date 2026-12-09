@@ -327,9 +327,6 @@ def inventory_payload(
             for linked in event.get("linked_paths") or []:
                 if isinstance(linked, str) and linked:
                     native_dirs.append(linked)
-            out_dir = event.get("out_dir")
-            if isinstance(out_dir, str) and out_dir:
-                native_dirs.append(out_dir)
             continue
         if event.get("reason") != "compiler-artifact":
             continue
@@ -374,19 +371,27 @@ def inventory_payload(
     if not doctests:
         raise ValueError("cargo metadata listed no library doctest targets")
     normalized_target_dir = normalize_path(target_dir, "")
-    dynamic_paths = {
-        "hostDepsDir": normalize_path(
-            f"{normalized_target_dir}/{profile}/deps", ""
-        )
-        if normalized_target_dir
-        else "",
-        "targetDepsDir": normalize_path(
-            f"{normalized_target_dir}/{host or ''}/{profile}/deps", ""
-        )
+    host_root = normalize_path(f"{normalized_target_dir}/{profile}", "") if normalized_target_dir else ""
+    target_root = (
+        normalize_path(f"{normalized_target_dir}/{host or ''}/{profile}", "")
         if normalized_target_dir and host
-        else "",
-        "nativeDirs": sorted({normalize_path(path, "") for path in native_dirs}),
+        else ""
+    )
+    dynamic_paths = {
+        "hostRootDir": host_root,
+        "hostDepsDir": normalize_path(f"{host_root}/deps", "") if host_root else "",
+        "targetRootDir": target_root,
+        "targetDepsDir": normalize_path(f"{target_root}/deps", "") if target_root else "",
+        "nativeDirsRaw": sorted(native_dirs),
     }
+    for entry in executables:
+        path = str(entry.get("path") or "")
+        if target_root and path_within(path, target_root, host):
+            entry["compileKind"] = "target"
+        elif host_root and path_within(path, host_root, host):
+            entry["compileKind"] = "host"
+        else:
+            entry["compileKind"] = ""
     return {
         "schemaVersion": 2,
         "executables": sorted(executables, key=lambda entry: entry["path"]),
@@ -725,29 +730,64 @@ def msys_to_native(value: str) -> str:
     return text
 
 
-def dynamic_search_paths(
+RUST_VERSION_PIN = "1.99.1"
+NATIVE_PREFIX_RE = re.compile(
+    r"^(?:native|framework|dependency|crate|all)="
+)
+
+
+def path_parts(value: str, target: str) -> tuple[str, ...]:
+    normalized = normalize_path(value, target).rstrip("/")
+    return tuple(part for part in normalized.split("/") if part and part != ".")
+
+
+def path_within(child: str, parent: str, target: str) -> bool:
+    child_parts = path_parts(child, target)
+    parent_parts = path_parts(parent, target)
+    return len(child_parts) >= len(parent_parts) and child_parts[: len(parent_parts)] == parent_parts
+
+
+def filter_native_dirs(
+    native_dirs: object, root_output: str, target: str
+) -> list[str]:
+    """Cargo's filter_dynamic_search_path for one compile kind."""
+    eligible: list[str] = []
+    if not isinstance(native_dirs, list):
+        return eligible
+    for entry in native_dirs:
+        if not isinstance(entry, str):
+            continue
+        path = NATIVE_PREFIX_RE.sub("", entry.strip())
+        if path and path_within(path, root_output, target):
+            eligible.append(path)
+    return eligible
+
+
+def kind_search_paths(
     toolchain: dict[str, object],
     dynamic_paths: dict[str, object],
     target: str,
+    compile_kind: str,
 ) -> list[str]:
-    """Cargo's dylib search path for a test executable.
+    """Cargo 0.96.0 fill_env order for one executable's compile kind.
 
-    Cargo's ``Compilation::fill_env``/``target_process`` prepend the host and
-    target deps directories, build-script native directories and the toolchain
-    library directories to the platform dylib variable (Cargo book "Dynamic
-    library paths").
+    native eligible dirs, profile root, deps, sysroot target-libdir.
     """
-    platform = target_platform(target)
-    paths = [
-        str(dynamic_paths.get("hostDepsDir") or ""),
-        str(dynamic_paths.get("targetDepsDir") or ""),
-    ]
-    paths.extend(str(path) for path in (dynamic_paths.get("nativeDirs") or []))
-    paths.extend(
-        [str(toolchain.get("hostLibdir") or ""), str(toolchain.get("targetLibdir") or "")]
+    if compile_kind == "host":
+        root = str(dynamic_paths.get("hostRootDir") or "")
+        deps = str(dynamic_paths.get("hostDepsDir") or "")
+        libdir = str(toolchain.get("hostLibdir") or "")
+    elif compile_kind == "target":
+        root = str(dynamic_paths.get("targetRootDir") or "")
+        deps = str(dynamic_paths.get("targetDepsDir") or "")
+        libdir = str(toolchain.get("targetLibdir") or "")
+    else:
+        return []
+    paths = filter_native_dirs(
+        dynamic_paths.get("nativeDirsRaw"), root, target
     )
-    if platform == "windows":
-        paths.append(str(toolchain.get("sysroot") or "") + "/bin")
+    paths.extend([root, deps, libdir])
+    platform = target_platform(target)
     seen: set[str] = set()
     result: list[str] = []
     for path in paths:
@@ -768,6 +808,7 @@ def environment_record(
     package_dir: str,
     package_name: str,
     package_version: str,
+    compile_kind: str,
 ) -> dict[str, object]:
     platform = target_platform(target)
     variable = {
@@ -781,9 +822,10 @@ def environment_record(
         cargo = msys_to_native(cargo)
     return {
         "platform": platform,
+        "compileKind": compile_kind,
         "libraryVariable": variable,
         "separator": separator,
-        "prepend": dynamic_search_paths(toolchain, dynamic_paths, target),
+        "prepend": kind_search_paths(toolchain, dynamic_paths, target, compile_kind),
         "set": {
             "CARGO": cargo,
             "CARGO_MANIFEST_DIR": package_dir,
@@ -863,50 +905,102 @@ def toolchain_problems(
     if expected_head and toolchain.get("headSha") != expected_head:
         problems.append("toolchain head SHA differs")
     host = str(toolchain.get("host") or "")
+    profile = str(toolchain.get("profile") or "")
     sysroot = str(toolchain.get("sysroot") or "")
     host_libdir = str(toolchain.get("hostLibdir") or "")
     target_libdir = str(toolchain.get("targetLibdir") or "")
     cargo_path = str(toolchain.get("cargoPath") or "")
     rustc_path = str(toolchain.get("rustcPath") or "")
-    rustc_version = str(toolchain.get("rustcVersion") or "")
+    rustc_version = str(toolchain.get("rustcVersion") or "").strip()
+    cargo_version = str(toolchain.get("cargoVersion") or "").strip()
     if not host or not sysroot or not host_libdir or not target_libdir:
         problems.append("toolchain paths are incomplete")
+    if host != target:
+        problems.append("toolchain host does not equal the native target")
+    if profile != "ci":
+        problems.append("toolchain profile is not ci")
     if not cargo_path or not rustc_path:
         problems.append("toolchain executable paths are incomplete")
-    if target not in target_libdir:
-        problems.append("toolchain target libdir does not name the target")
-    if host and host not in host_libdir:
-        problems.append("toolchain host libdir does not name the host")
+    if not path_within(host_libdir, sysroot, target):
+        problems.append("toolchain host libdir is outside the sysroot")
+    if not path_within(target_libdir, sysroot, target):
+        problems.append("toolchain target libdir is outside the sysroot")
+    if not path_within(cargo_path, sysroot, target):
+        problems.append("toolchain cargo path is outside the sysroot")
+    if not path_within(rustc_path, sysroot, target):
+        problems.append("toolchain rustc path is outside the sysroot")
     version_match = re.search(r"(\d+\.\d+\.\d+)", rustc_version)
+    context = context_text.decode("utf-8", errors="replace")
+    context_rustc = next(
+        (line.strip() for line in context.splitlines() if line.startswith("rustc ")),
+        "",
+    )
+    context_cargo = next(
+        (line.strip() for line in context.splitlines() if line.startswith("cargo ")),
+        "",
+    )
     if version_match is None:
         problems.append("toolchain rustc version is malformed")
-    elif version_match.group(1) not in sysroot:
-        problems.append("toolchain sysroot does not contain the rustc version")
-    context_match = re.search(
-        r"rustc (\d+\.\d+\.\d+)", context_text.decode("utf-8", errors="replace")
-    )
-    if context_match is None:
-        problems.append("build context has no rustc version")
-    elif version_match is not None and version_match.group(1) != context_match.group(1):
+    elif version_match.group(1) != RUST_VERSION_PIN:
+        problems.append(
+            f"toolchain rustc version {version_match.group(1)} is not {RUST_VERSION_PIN}"
+        )
+    if RUST_VERSION_PIN not in sysroot:
+        problems.append("toolchain sysroot does not contain the pinned rust version")
+    if context_rustc != rustc_version:
         problems.append("toolchain rustc version differs from the build context")
+    if not context_cargo or context_cargo != cargo_version:
+        problems.append("toolchain cargo version differs from the build context")
     dynamic_paths = inventory.get("dynamicPaths") or {}
     if not isinstance(dynamic_paths, dict):
         problems.append("inventory has no dynamic paths")
     else:
-        expected_host = normalize_path(
-            f"{toolchain.get('cargoTargetDir')}/{toolchain.get('profile')}/deps", ""
+        expected_host_root = normalize_path(
+            f"{toolchain.get('cargoTargetDir')}/{profile}", ""
         )
-        expected_target = normalize_path(
-            f"{toolchain.get('cargoTargetDir')}/{target}/{toolchain.get('profile')}/deps",
-            "",
+        expected_target_root = normalize_path(
+            f"{toolchain.get('cargoTargetDir')}/{target}/{profile}", ""
         )
-        if dynamic_paths.get("hostDepsDir") != expected_host:
+        if dynamic_paths.get("hostRootDir") != expected_host_root:
+            problems.append("inventory host root differs from the toolchain record")
+        if dynamic_paths.get("targetRootDir") != expected_target_root:
+            problems.append("inventory target root differs from the toolchain record")
+        if dynamic_paths.get("hostDepsDir") != expected_host_root + "/deps":
             problems.append("inventory host deps dir differs from the toolchain record")
-        if dynamic_paths.get("targetDepsDir") != expected_target:
+        if dynamic_paths.get("targetDepsDir") != expected_target_root + "/deps":
             problems.append("inventory target deps dir differs from the toolchain record")
-        if not isinstance(dynamic_paths.get("nativeDirs"), list):
+        if not isinstance(dynamic_paths.get("nativeDirsRaw"), list):
             problems.append("inventory native dirs are missing")
     return problems
+
+
+def native_evidence_problems(
+    inventory: dict[str, object],
+    evidence: object,
+) -> list[str]:
+    problems: list[str] = []
+    dynamic_paths = inventory.get("dynamicPaths") or {}
+    recorded = (
+        dynamic_paths.get("nativeDirsRaw")
+        if isinstance(dynamic_paths, dict)
+        else None
+    )
+    if not isinstance(evidence, list):
+        return ["native evidence is not a list of build-script events"]
+    raw: list[str] = []
+    for event in evidence:
+        if not isinstance(event, dict) or event.get("reason") != "build-script-executed":
+            problems.append("native evidence contains a non-build-script event")
+            continue
+        for linked in event.get("linked_paths") or []:
+            if isinstance(linked, str) and linked:
+                raw.append(linked)
+    if not isinstance(recorded, list):
+        return problems + ["inventory has no raw native dirs"]
+    if sorted(set(raw)) != sorted(set(str(item) for item in recorded)):
+        problems.append("inventory native dirs differ from the build script evidence")
+    return problems
+
 
 
 def tests_list_payload(
@@ -953,6 +1047,9 @@ def tests_list_payload(
         if DIGEST_RE.match(digest) is None:
             problems.append(f"{entry.get('description')}: no executable sha256 was recorded")
         environment = execution.get("environment")
+        compile_kind = str(entry.get("compileKind") or "")
+        if compile_kind not in ("host", "target"):
+            problems.append(f"{entry.get('description')}: compile kind is not host or target")
         if toolchain is not None:
             package = packages.get(str(entry.get("package"))) or {}
             expected = environment_record(
@@ -962,6 +1059,7 @@ def tests_list_payload(
                 str(package.get("manifestDir") or ""),
                 str(entry.get("package") or ""),
                 str(package.get("version") or ""),
+                compile_kind,
             )
             if environment != expected:
                 problems.append(
@@ -971,6 +1069,7 @@ def tests_list_payload(
             {
                 "package": entry.get("package"),
                 "kind": entry.get("kind"),
+                "compileKind": compile_kind,
                 "description": entry.get("description"),
                 "path": path,
                 "listingExit": returncode,
@@ -1017,6 +1116,7 @@ def run_listing(
             str(info.get("manifestDir") or ""),
             str(entry.get("package") or ""),
             str(info.get("version") or ""),
+            str(entry.get("compileKind") or ""),
         )
         command = [path, "--list", "--format", "terse"]
         try:
@@ -1121,6 +1221,10 @@ def ledger_requirements(
             problems.append(f"tests-list package differs for {entry.get('path')}")
         if entry.get("kind") != built.get("kind"):
             problems.append(f"tests-list target kind differs for {entry.get('path')}")
+        if entry.get("compileKind") != built.get("compileKind"):
+            problems.append(f"tests-list compile kind differs for {entry.get('path')}")
+        if entry.get("compileKind") not in ("host", "target"):
+            problems.append(f"tests-list compile kind is invalid for {entry.get('path')}")
         if entry.get("listingExit") != 0:
             problems.append(
                 f"tests-list listing exit for {entry.get('path')} is "
@@ -1139,6 +1243,7 @@ def ledger_requirements(
                 str(info.get("manifestDir") or ""),
                 str(entry.get("package") or ""),
                 str(info.get("version") or ""),
+                str(entry.get("compileKind") or ""),
             )
             if entry.get("environment") != expected:
                 problems.append(
@@ -1197,12 +1302,16 @@ def ledger_requirements(
             problems.append(
                 f"test path {test} appears in {len(found)} inventoried executables, not 1"
             )
+        built_kind = ""
+        if len(libs) == 1:
+            built_kind = str(libs[0][1].get("compileKind") or "")
         resolved.append(
             {
                 "package": package,
                 "test": test,
                 "path": path,
                 "description": description,
+                "compileKind": built_kind,
                 "slug": failure_slug(entry),
             }
         )
@@ -1901,6 +2010,7 @@ def failure_records(
                 str(info.get("manifestDir") or ""),
                 package,
                 str(info.get("version") or ""),
+                str(entry.get("compileKind") or ""),
             )
             if data.get("environment") != expected_environment:
                 record_problems.append(
@@ -2159,6 +2269,7 @@ def evaluate_target_dir(
         "metadata.json",
         "toolchain.json",
         "context.log",
+        "native-evidence.json",
         "binaries-before-k.json",
         "binaries-before-f.json",
         "binaries-after-f.json",
@@ -2189,6 +2300,14 @@ def evaluate_target_dir(
     problems.extend(
         toolchain_problems(toolchain, inventory, target, expected_head, context_text)
     )
+    try:
+        native_evidence = json.loads(
+            (directory / "native-evidence.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        problems.append("native-evidence.json is missing or malformed")
+        native_evidence = []
+    problems.extend(native_evidence_problems(inventory, native_evidence))
     requirements = ledger_requirements(
         entries, inventory, tests_list, target, expected_head, toolchain, metadata
     )
@@ -2354,6 +2473,7 @@ def run_failures(
                 str(info.get("manifestDir") or ""),
                 package,
                 str(info.get("version") or ""),
+                str(entry.get("compileKind") or ""),
             )
             environment = apply_environment(
                 environment_record_value, dict(os.environ)
@@ -2992,6 +3112,38 @@ def record_toolchain(
     return 0
 
 
+def record_native_evidence(*, build_jsonl: Path, output: Path) -> int:
+    try:
+        raw = build_jsonl.read_bytes()
+    except OSError as exc:
+        print(f"native evidence blocked: {exc}", file=sys.stderr)
+        return 1
+    events: list[dict[str, object]] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            print(f"native evidence blocked: {exc}", file=sys.stderr)
+            return 1
+        if event.get("reason") == "build-script-executed":
+            events.append(
+                {
+                    "reason": "build-script-executed",
+                    "package_id": event.get("package_id"),
+                    "linked_paths": event.get("linked_paths") or [],
+                    "out_dir": event.get("out_dir"),
+                }
+            )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(events, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    print(json.dumps({"build_script_events": len(events)}))
+    return 0
+
+
 def build_inventory(
     *,
     build_jsonl: Path,
@@ -3066,6 +3218,10 @@ def main(argv: list[str] | None = None) -> int:
     invent.add_argument("--target-dir", default="")
     invent.add_argument("--host", default="")
     invent.add_argument("--profile", default="ci")
+
+    evidence = commands.add_parser("native-evidence")
+    evidence.add_argument("--build-jsonl", type=Path, required=True)
+    evidence.add_argument("--output", type=Path, required=True)
 
     tool = commands.add_parser("toolchain")
     tool.add_argument("--head-sha", required=True)
@@ -3143,6 +3299,11 @@ def main(argv: list[str] | None = None) -> int:
             target_dir=args.target_dir,
             host=args.host,
             profile=args.profile,
+        )
+    if args.command == "native-evidence":
+        return record_native_evidence(
+            build_jsonl=args.build_jsonl,
+            output=args.output,
         )
     if args.command == "toolchain":
         return record_toolchain(
