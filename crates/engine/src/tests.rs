@@ -5949,3 +5949,113 @@ fn model_state_keeps_sheet_bodies_alongside_occurrences() {
     let world = s.world_state().expect("the world state places the occurrence");
     assert!(world.sheets.is_empty(), "world_state omits sheets once occurrences exist; the handoff must not use it");
 }
+
+/// Golden regressions for explicit corner setbacks: the success rows keep the base's exact
+/// geometry (the fill is asked only on a discarded classification copy, so the built route is
+/// the base's), and a request below the fill search's certified least refuses naming it, with
+/// that value rebuilding a valid body.
+#[test]
+fn explicit_setbacks_keep_the_base_geometry_and_refuse_below_the_certificate() {
+    const SINGLE_8: &[&str] = &[
+        "F1:+x",
+        "F1:+y",
+        "F1:+z",
+        "F1:-x",
+        "F1:-y",
+        "F1:-z",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F1:+y,F1:-z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F2:blend:F1:+x|F1:+z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+y,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F1:+z,F1:-y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+z,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F1:+z,F1:-x]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+y|F1:+z#[F1:+z,F2:blend:F1:+x|F1:+z]",
+    ];
+    const MULTI_8_8: &[&str] = &[
+        "F1:+x",
+        "F1:+y",
+        "F1:+z",
+        "F1:-x",
+        "F1:-y",
+        "F1:-z",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F1:+y,F1:-z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F2:blend:F1:+x|F1:+z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+y,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F1:+z,F1:-y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+z,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F1:+z,F1:-x]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+y|F1:+z#[F1:+z,F2:blend:F1:+x|F1:+z]",
+        "F2:blend:F1:-x|F1:-y#[F1:+z,F1:-x,F1:-y]",
+        "F2:blend:F1:-x|F1:-y#[F1:-x,F2:blend:F1:-x|F1:-z]",
+        "F2:blend:F1:-x|F1:-y#[F1:-y,F2:blend:F1:-y|F1:-z]",
+        "F2:blend:F1:-x|F1:-z#[F1:+y,F1:-x,F1:-z]",
+        "F2:blend:F1:-x|F1:-z#[F1:-x,F2:blend:F1:-x|F1:-y]",
+        "F2:blend:F1:-x|F1:-z#[F1:-z,F2:blend:F1:-y|F1:-z]",
+        "F2:blend:F1:-y|F1:-z#[F1:+x,F1:-y,F1:-z]",
+        "F2:blend:F1:-y|F1:-z#[F1:-y,F2:blend:F1:-x|F1:-y]",
+        "F2:blend:F1:-y|F1:-z#[F1:-z,F2:blend:F1:-x|F1:-z]",
+    ];
+
+    let single = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
+    let second = [[30.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 10.0]];
+    let a = [60.0, 40.0, 20.0];
+    let b = [0.0, 0.0, 0.0];
+    let measure = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}))["total"].clone();
+        let names: Vec<String> = run(s, "model.faces", json!({"body": "Base"}))["faces"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        (m, names)
+    };
+    let rows: [(&str, Vec<[f64; 3]>, &[&str], (usize, usize, usize), f64); 2] = [
+        ("single-8", single.to_vec(), SINGLE_8, (15, 36, 23), 47325.53167672539),
+        ("multi-8-8", single.iter().chain(second.iter()).copied().collect(), MULTI_8_8, (24, 60, 38), 46651.0633538086),
+    ];
+    for (label, edges, names, counts, volume) in rows {
+        let corners: Vec<[f64; 3]> = if label == "multi-8-8" { vec![a, b] } else { vec![a] };
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+        let corners: Vec<Value> = corners.iter().map(|&[x, y, z]| json!({"vertex": [x, y, z], "distance": "8"})).collect();
+        s.execute("solid.fillet", &json!({"edges": edges, "radius": 5, "setbacks": corners, "name": "Setback"}))
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (m, actual_names) = measure(&mut s);
+        let actual_counts = (m["faces"].as_u64().unwrap() as usize, m["edges"].as_u64().unwrap() as usize, m["vertices"].as_u64().unwrap() as usize);
+        assert_eq!(actual_counts, counts, "{label}");
+        assert!((m["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6, "{label}: {}", m["volume_mm3"]);
+        let mut sorted = actual_names.clone();
+        sorted.sort();
+        let mut expected = names.to_vec();
+        expected.sort_unstable();
+        assert_eq!(sorted, expected, "{label} face names");
+        assert!(s.model.state().bodies[0].body.validity().is_empty(), "{label}");
+    }
+
+    // A request below the fill search's certified least refuses naming it; the named value
+    // (single corner, 5.5 asked) is in (5.5, 2 * 5.5] and rebuilds a valid 15-face patch.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+    let error = s
+        .execute("solid.fillet", &json!({"edges": single, "radius": 5, "setbacks": [{"vertex": a, "distance": "5.5"}], "name": "Setback"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(crate::kernel::SETBACK_AT_LEAST), "{error}");
+    let least: f64 = error
+        .split_once(crate::kernel::SETBACK_AT_LEAST)
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no least named: {error}"));
+    assert!(least > 5.5 && least <= 11.0, "{least}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+    let corners = vec![json!({"vertex": a, "distance": format!("{least}")})];
+    let out = s.execute("solid.fillet", &json!({"edges": single, "radius": 5, "setbacks": corners, "name": "Setback"}));
+    assert!(out.is_ok(), "{out:?}");
+    let (m, _) = measure(&mut s);
+    assert_eq!((m["faces"].as_u64().unwrap(), m["edges"].as_u64().unwrap(), m["vertices"].as_u64().unwrap()), (15, 36, 23));
+    assert!(s.model.state().bodies[0].body.validity().is_empty());
+}

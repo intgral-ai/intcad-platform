@@ -1041,3 +1041,90 @@ mod history {
         check(Blend::Chamfer, 2.0);
     }
 }
+
+/// The set-back refusal's classification is structural, not the refusal's prose: only a
+/// `NoRoom` status with a finite positive `fit_setback` is a too-short fill; a zero/absent fit
+/// and any other status are left as they were. (The certified-convex branch is the only
+/// positive writer; see `too_short_setback`'s note.)
+#[test]
+fn a_positive_fit_setback_with_no_room_is_a_too_short_setback() {
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+
+    use super::blend::too_short_setback;
+
+    assert_eq!(too_short_setback(FilletErrorType::NoRoom as i32, 5.75), Some(5.75));
+    assert_eq!(too_short_setback(FilletErrorType::NoRoom as i32, 0.0), None);
+    assert_eq!(too_short_setback(FilletErrorType::NoRoom as i32, -1.0), None);
+    assert_eq!(too_short_setback(FilletErrorType::NoRoom as i32, f64::NAN), None);
+    assert_eq!(too_short_setback(FilletErrorType::CornerUnsupported as i32, 5.75), None);
+    // SM_ERR_INVALID_INPUT (1007), the status of an edge with no blend.
+    assert_eq!(too_short_setback(1007, 5.75), None);
+}
+
+/// A refusal names the picked corner through the request's own dedup mapping: `[A, A, B]` with
+/// A's setback fitting and B's too short names B's point, not A's and never corner zero.
+#[test]
+fn a_duplicate_corner_pick_refused_names_that_corner() {
+    let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let edges = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0], [30.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 10.0]];
+    let a = [60.0, 40.0, 20.0];
+    let bp = [0.0, 0.0, 0.0];
+    let err = match blend(&b, Blend::Round, &edges, &[5.0; 6], TOL, &[a, a, bp], &[8.0, 8.0, 5.5], Corners::Filled) {
+        Err(e) => e,
+        Ok(_) => panic!("[A, A, B] built instead of refusing"),
+    };
+    match err {
+        Error::SetbackTooShort { least, at } => {
+            assert!(least > 5.5 && least <= 11.0, "{least}");
+            assert_eq!(at, Some(bp), "the refusal must name B, not A or a default");
+        }
+        other => panic!("expected a too-short setback, got {other:?}"),
+    }
+}
+
+/// An unresolved refusal is reported without a point: no location, a vertex outside the pick
+/// tolerance, two picked vertices in reach, or no caller mapping all answer `None`.
+#[test]
+fn an_unresolved_refused_corner_has_no_point() {
+    use super::blend::refused_corner_point;
+
+    let picked = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
+    let corners = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
+    assert_eq!(refused_corner_point(None, &picked, &[0, 1], &corners, TOL), None);
+    assert_eq!(refused_corner_point(Some([10.0, 0.0, 0.0]), &picked, &[0, 1], &corners, TOL), None);
+    assert_eq!(refused_corner_point(Some([20.0, 0.0, 0.0]), &picked, &[0], &corners, TOL), None);
+    let near = [[0.0, 0.0, 0.0], [0.005, 0.0, 0.0]];
+    assert_eq!(refused_corner_point(Some([0.002, 0.0, 0.0]), &near, &[0, 1], &near, TOL), None);
+    assert_eq!(refused_corner_point(Some([0.0, 0.0, 0.0]), &picked, &[0, 1], &corners, TOL), Some([0.0, 0.0, 0.0]));
+}
+
+/// A request that a base validation refuses independently of the fill must keep that base
+/// diagnosis: a too-short corner plus an out-of-room corner is `NoRoom`, never the too-short
+/// fill refusal, because the shared pick/room validation runs before the certificate.
+#[test]
+fn a_mixed_too_short_and_out_of_room_request_refuses_no_room_first() {
+    let b = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let edges = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0], [30.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 10.0]];
+    let a = [60.0, 40.0, 20.0];
+    let bp = [0.0, 0.0, 0.0];
+    // A = 5.5, below its certified fill least; B = 20, longer than B's shortest edge (10).
+    match blend(&b, Blend::Round, &edges, &[5.0; 6], TOL, &[a, bp], &[5.5, 20.0], Corners::Filled) {
+        Err(Error::NoRoom) => {}
+        other => panic!("expected NoRoom before the certificate, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// A stop that arrives while the certificate runs is a cancelled error, never a geometric
+/// refusal: the probe's candidate is published only when the work was not stopped.
+#[test]
+fn a_cancelled_probe_does_not_publish_its_candidate() {
+    use super::blend::publish_candidate;
+
+    let candidate = Some((5.75, Some([1.0, 2.0, 3.0])));
+    match publish_candidate(true, candidate) {
+        Err(Error::Solidcore(why)) => assert!(why.contains("cancelled"), "{why}"),
+        other => panic!("expected a cancelled error, got {:?}", other.map(|_| ())),
+    }
+    assert!(publish_candidate(false, candidate).is_ok());
+    assert!(publish_candidate(false, None).is_ok());
+}

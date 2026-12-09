@@ -1700,3 +1700,77 @@ fn ask_here_is_refused_headlessly_without_changing_the_document() {
     let spec = crate::find_command("ui.ask_here").unwrap();
     assert_eq!((spec.shortcut, spec.tab, spec.undoable), (Some("Ctrl+K"), "", false));
 }
+/// A design with an explicit 5.5 mm setback fillet, saved as the base would have saved it,
+/// reopened on this adapter: the feature is an ordinary feature error naming the refusal, the
+/// document opens, the other body is intact, and undo/redo/save still work.
+#[test]
+fn cold_reopen_of_a_setback_fillet_that_now_refuses() {
+    use solidcraft_doc::{Document, Expr, FeatureKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[30, 40, 20], [60, 20, 20], [60, 40, 10]], "radius": 5, "setbacks": [{"vertex": [60, 40, 20], "distance": "8"}], "name": "Setback"}),
+    );
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Other"}));
+    let id = s.doc.find_feature("Setback").unwrap().id;
+    if let FeatureKind::Fillet { setbacks, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind {
+        setbacks[0].distance = Expr::new("5.5");
+    }
+    let saved = s.doc.to_json();
+    let mut cold = Session::new(Document::from_json(&saved).unwrap());
+    let error = cold.model.result(id).and_then(|r| r.error.clone()).unwrap_or_else(|| panic!("the 5.5 setback did not fail"));
+    eprintln!("cold reopen setback error: {error}");
+    assert!(error.contains("too short for its corner's fill"), "{error}");
+    assert!(error.contains(crate::kernel::SETBACK_AT_LEAST), "{error}");
+    assert_eq!(cold.model.state().bodies.len(), 2, "Base and Other survive a refused feature");
+    for body in &cold.model.state().bodies {
+        assert!(body.body.validity().is_empty(), "{}: {:?}", body.name, body.body.validity());
+    }
+    // Undo/redo and save still work after a refused rebuild.
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut cold);
+    run(&mut cold, "timeline.edit", json!({"feature": "Base", "set": {"length": "50"}}));
+    let edited = volume(&mut cold);
+    assert!(edited < before, "{edited} vs {before}");
+    run(&mut cold, "edit.undo", json!({}));
+    assert!((volume(&mut cold) - before).abs() < 1e-6);
+    run(&mut cold, "edit.redo", json!({}));
+    assert!((volume(&mut cold) - edited).abs() < 1e-6);
+    let resaved = cold.doc.to_json();
+    let reopened = Session::new(Document::from_json(&resaved).unwrap());
+    assert_eq!(reopened.model.state().bodies.len(), 2);
+    assert!(reopened.model.result(id).is_some_and(|r| r.error.is_some()));
+}
+
+/// A warm edit from a building 8 mm setback to a refusing 5.5 mm one: the command refuses,
+/// the document (bytes and undo) is unchanged, and editing back to 8 rebuilds identically.
+#[test]
+fn a_warm_setback_edit_to_a_refusing_value_leaves_the_document_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[30, 40, 20], [60, 20, 20], [60, 40, 10]], "radius": 5, "setbacks": [{"vertex": [60, 40, 20], "distance": "8"}], "name": "Setback"}),
+    );
+    let id = s.doc.find_feature("Setback").unwrap().id;
+    let before = (s.doc.clone(), s.doc.to_json(), s.undo.len());
+    let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"].clone();
+    let faces = |s: &mut Session| run(s, "model.faces", json!({"body": "Base"}));
+    let (m0, f0) = (measure(&mut s), faces(&mut s));
+    let params = |distance: &str| json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[30, 40, 20], [60, 20, 20], [60, 40, 10]], "radius": 5, "setbacks": [{"vertex": [60, 40, 20], "distance": distance}], "name": "Setback"}});
+    let err = s.execute("timeline.redefine", &params("5.5")).unwrap_err();
+    eprintln!("warm 5.5 edit: {err}");
+    assert!(err.to_string().contains("too short for its corner's fill"), "{err}");
+    assert_eq!((s.doc.clone(), s.doc.to_json(), s.undo.len()), before);
+    assert_eq!((measure(&mut s), faces(&mut s)), (m0.clone(), f0.clone()));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[30, 40, 20], [60, 20, 20], [60, 40, 10]], "radius": 5, "setbacks": [{"vertex": [60, 40, 20], "distance": "8"}], "name": "Setback"}}),
+    );
+    assert_eq!((measure(&mut s), faces(&mut s)), (m0, f0));
+}
