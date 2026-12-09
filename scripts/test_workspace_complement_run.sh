@@ -90,7 +90,7 @@ for path in paths:
     expected.extend(["--skip", path])
 if actual != expected:
     raise SystemExit(f"FAIL generated argv: {actual!r} != {expected!r}")
-if len(paths) != 5:
+if len(paths) != 4:
     raise SystemExit(f"FAIL generated paths: {len(paths)}")
 PY
 echo "PASS generated (ledger-paths and full JSON argv are LF-only)"

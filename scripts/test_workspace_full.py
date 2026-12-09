@@ -637,10 +637,9 @@ LEDGER_KERNEL = (
     "blend::corner_tests::a_round_ending_in_an_earlier_round_matches_both_together",
     "corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box",
     "corner_g2::tests::the_box_corner_g2_patch_is_a_closed_solid_curvature_continuous_to_its_neighbours",
-    "corner_g2::tests::curvature_rounds_meet_at_a_g2_corner",
 )
 LEDGER_FILE = Path(__file__).resolve().parent.parent / "tests" / "KNOWN_FAILING_TESTS"
-LEDGER_SHA256 = "8f2a5e189520a903aa5d43027e95dc03a65fe25561b68eac893cb86589e06714"
+LEDGER_SHA256 = "3ecb48cfb78e02690555679c9682b0dc5a14c9c46328f0638978e8ce35e99885"
 
 
 def kernel_path(target):
@@ -905,7 +904,7 @@ def make_k_log(
     engine_passed=("linear::tests::shape_holds",),
     kernel_passed=("blend::corner_tests::unrelated_shape_holds",),
     engine_filtered=1,
-    kernel_filtered=4,
+    kernel_filtered=3,
     small_filtered=0,
     doc_filtered=0,
     engine_ignored=0,
@@ -970,7 +969,7 @@ def ledger_files(
     k_log=None,
     tests_list=None,
     ledger_sha=LEDGER_SHA256,
-    failure_exits=(101,) * 5,
+    failure_exits=(101,) * 4,
 ):
     tests_list = ledger_tests_list(target) if tests_list is None else tests_list
     u_log = u_log if u_log is not None else make_u_log(target)
@@ -1109,15 +1108,15 @@ def evaluate_ledger_target(directory, target, ledger_raw=None):
 
 
 class PinnedLedgerTests(unittest.TestCase):
-    def test_the_committed_ledger_is_exactly_the_five_pinned_tests(self):
+    def test_the_committed_ledger_is_exactly_the_four_pinned_tests(self):
         raw = LEDGER_FILE.read_bytes()
         self.assertEqual(workspace_full.sha256_bytes(raw), LEDGER_SHA256)
         entries, problems = workspace_full.parse_ledger(raw)
         self.assertEqual(problems, [])
-        self.assertEqual(len(entries), 5)
+        self.assertEqual(len(entries), 4)
         self.assertEqual([entry["test"] for entry in entries if entry["package"] == "solidcraft-engine"], [LEDGER_ENGINE])
         self.assertEqual([entry["test"] for entry in entries if entry["package"] == "solidcraft-kernel"], list(LEDGER_KERNEL))
-        self.assertEqual(workspace_full.ledger_counts(entries), {"solidcraft-engine": 1, "solidcraft-kernel": 4})
+        self.assertEqual(workspace_full.ledger_counts(entries), {"solidcraft-engine": 1, "solidcraft-kernel": 3})
 
     def test_ledger_parser_rejects_ambiguous_input(self):
         good = LEDGER_FILE.read_bytes()
@@ -1253,8 +1252,8 @@ class ListingTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(summary["runs"]), 5)
-            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(summary["runs"]), 4)
+            self.assertEqual(len(calls), 4)
             for command, kwargs in calls:
                 self.assertEqual(len(command), 3)
                 self.assertEqual(command[1], "--exact")
@@ -1284,9 +1283,9 @@ class LedgerEvaluationTests(unittest.TestCase):
             self.assertTrue(result["passed"])
             self.assertEqual(result["unfilteredExit"], 101)
             self.assertEqual(result["complementExit"], 0)
-            self.assertEqual([row["exit"] for row in result["failureExits"]], [101] * 5)
-            self.assertEqual(result["unfilteredTotals"]["failed"], 5)
-            self.assertEqual(result["complementTotals"]["filteredOut"], 5)
+            self.assertEqual([row["exit"] for row in result["failureExits"]], [101] * 4)
+            self.assertEqual(result["unfilteredTotals"]["failed"], 4)
+            self.assertEqual(result["complementTotals"]["filteredOut"], 4)
 
     def test_unfiltered_exit_must_be_101_only_for_a_non_empty_ledger(self):
         entries = ledger_entries()
@@ -1375,13 +1374,13 @@ class LedgerEvaluationTests(unittest.TestCase):
         )
         self.assertEqual(problems, [])
         self.assertEqual(parsed["totals"]["ignored"], 3)
-        self.assertEqual(parsed["totals"]["filteredOut"], 5)
+        self.assertEqual(parsed["totals"]["filteredOut"], 4)
 
     def test_each_listed_test_must_exit_101_when_run_alone(self):
         entries = ledger_entries()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            exits = [101, 0, 101, 1, -11]
+            exits = [101, 0, 1, -11]
             write_ledger_target(root, LINUX, entries, failure_exits=tuple(exits))
             _, problems = evaluate_ledger_target(root / LINUX, LINUX)
             self.assertTrue(any("listed test passes: remove it from the ledger" in problem for problem in problems))
@@ -1404,16 +1403,16 @@ class LedgerEvaluationTests(unittest.TestCase):
             )
             _, problems = evaluate_ledger_target(root / LINUX, LINUX)
             self.assertTrue(any("failed count" in problem and "differs from ledger count" in problem for problem in problems))
-            self.assertTrue(any("failed 6 tests, expected 5" in problem for problem in problems))
+            self.assertTrue(any("failed 5 tests, expected 4" in problem for problem in problems))
 
             write_ledger_target(
                 root,
                 LINUX,
                 entries,
-                u_log=make_u_log(LINUX, kernel_failed=LEDGER_KERNEL[:3]),
+                u_log=make_u_log(LINUX, kernel_failed=LEDGER_KERNEL[:2]),
             )
             _, problems = evaluate_ledger_target(root / LINUX, LINUX)
-            self.assertTrue(any("failed 4 tests, expected 5" in problem for problem in problems))
+            self.assertTrue(any("failed 3 tests, expected 4" in problem for problem in problems))
 
     def test_a_second_whole_line_result_in_a_ledger_section_fails_closed(self):
         entries = ledger_entries()
@@ -1488,9 +1487,9 @@ class LedgerBindTests(unittest.TestCase):
             for row in record["targets"]:
                 self.assertEqual(row["unfilteredExit"], 101)
                 self.assertEqual(row["complementExit"], 0)
-                self.assertEqual([entry["exit"] for entry in row["failureExits"]], [101] * 5)
-                self.assertEqual(row["unfilteredTotals"]["failed"], 5)
-                self.assertEqual(row["complementTotals"]["filteredOut"], 5)
+                self.assertEqual([entry["exit"] for entry in row["failureExits"]], [101] * 4)
+                self.assertEqual(row["unfilteredTotals"]["failed"], 4)
+                self.assertEqual(row["complementTotals"]["filteredOut"], 4)
 
     def test_bind_rejects_a_listed_test_that_passes_on_one_target(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1669,7 +1668,7 @@ class ReferenceLedgerFixtureTests(unittest.TestCase):
             101,
             reference_requirements(entries),
         )
-        self.assertTrue(any("failed 20 tests, expected 5" in problem for problem in problems))
+        self.assertTrue(any("failed 20 tests, expected 4" in problem for problem in problems))
         self.assertTrue(any("failed 6 executables" in problem or "failed 4 executables" in problem for problem in problems))
         self.assertTrue(any("FAILED is not an allowed known-failing result" in problem for problem in problems))
         self.assertTrue(any("section failed count 6 differs from ledger count 1" in problem for problem in problems))
@@ -1711,7 +1710,7 @@ class ReferenceLedgerFixtureTests(unittest.TestCase):
         problems = workspace_full.ledger_unfiltered_problems(
             parsed, raw, inventory, entries, LINUX, 101, requirements
         )
-        self.assertTrue(any("expected 5" in problem for problem in problems))
+        self.assertTrue(any("expected 4" in problem for problem in problems))
         self.assertTrue(any("FAILED is not an allowed known-failing result" in problem for problem in problems))
 
 
@@ -2074,7 +2073,7 @@ class TimingTests(unittest.TestCase):
         entries = ledger_entries()
         data = workspace_full.ledger_paths_bytes(entries)
         self.assertNotIn(b"\r", data)
-        self.assertEqual(data.count(b"\n"), 5)
+        self.assertEqual(data.count(b"\n"), len(entries))
         for entry in entries:
             self.assertIn(entry["test"].encode() + b"\n", data)
 
@@ -2821,20 +2820,26 @@ class DynamicEnvironmentTests(unittest.TestCase):
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["linked_paths"], ["native=/target/ci/build/out"])
 
-    def test_a_four_entry_ledger_passes(self):
+    def test_a_three_entry_ledger_passes(self):
         entries = ledger_entries()
-        selected = [entries[0], entries[1], entries[2], entries[3]]
+        selected = [entries[0], entries[1], entries[2]]
         raw = ledger_bytes(selected)
         u_log = make_u_log(
             LINUX,
-            kernel_failed=LEDGER_KERNEL[:3],
-            kernel_passed=("blend::corner_tests::unrelated_shape_holds", LEDGER_KERNEL[3]),
+            kernel_failed=LEDGER_KERNEL[:2],
+            kernel_passed=(
+                "blend::corner_tests::unrelated_shape_holds",
+                LEDGER_KERNEL[2],
+            ),
         )
         k_log = make_k_log(
             LINUX,
             selected,
-            kernel_filtered=3,
-            kernel_passed=("blend::corner_tests::unrelated_shape_holds", LEDGER_KERNEL[3]),
+            kernel_filtered=2,
+            kernel_passed=(
+                "blend::corner_tests::unrelated_shape_holds",
+                LEDGER_KERNEL[2],
+            ),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2845,7 +2850,7 @@ class DynamicEnvironmentTests(unittest.TestCase):
                 u_log=u_log,
                 k_log=k_log,
                 ledger_sha=workspace_full.sha256_bytes(raw),
-                failure_exits=(101,) * 4,
+                failure_exits=(101,) * 3,
             )
             result, problems = evaluate_ledger_target(root / LINUX, LINUX, raw)
             self.assertEqual(problems, [])
@@ -2863,7 +2868,6 @@ class DynamicEnvironmentTests(unittest.TestCase):
             kernel_passed=(
                 "blend::corner_tests::unrelated_shape_holds",
                 LEDGER_KERNEL[2],
-                LEDGER_KERNEL[3],
             ),
         )
         k_log = make_k_log(
@@ -2875,7 +2879,6 @@ class DynamicEnvironmentTests(unittest.TestCase):
             kernel_passed=(
                 "blend::corner_tests::unrelated_shape_holds",
                 LEDGER_KERNEL[2],
-                LEDGER_KERNEL[3],
             ),
         )
         with tempfile.TemporaryDirectory() as directory:
