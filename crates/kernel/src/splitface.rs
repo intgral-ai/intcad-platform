@@ -1571,6 +1571,55 @@ mod tests {
         assert!(section::clearance(source, side, &record, id).is_none(), "noncollinear interior crossing");
     }
 
+    #[test]
+    fn section_clearance_refuses_a_one_ulp_interior_terminal_crossing() {
+        use super::source_band::{atlas, section};
+        let (source, side, mut parts) = section_fixture();
+        let part = parts.pop().unwrap();
+        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
+        let mut record = part.record().clone();
+        let (source, side) = (source.record(), side as u32);
+        let angular = atlas::pair(source, side, &record, id).unwrap().generated.angular_axis;
+        let axial = 1 - angular;
+        let uses = trim_uses(&mut record, id);
+        let generator = uses
+            .iter()
+            .filter_map(|u| match &u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.len() == 2 => Some([points[0][angular], points[0][axial].min(points[1][axial])]),
+                _ => None,
+            })
+            .min_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap();
+        let corner = uses
+            .iter()
+            .enumerate()
+            .filter_map(|(i, u)| match &u.pcurve {
+                brep::Curve2::Spline { points, .. } if points.len() == 13 => Some((i, points[0][axial])),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0;
+        let brep::Curve2::Spline { points, .. } = &mut uses[corner].pcurve else { unreachable!() };
+        let first = points[0][angular] < points[12][angular];
+        let index = |i| if first { i } else { 12 - i };
+        points[index(0)][angular] = generator[0] - 1e-7;
+        for i in 0..4 {
+            points[index(i)][axial] = generator[1];
+        }
+        assert!(section::clearance(source, side, &record, id).is_some(), "collinear tail and return connector cancel");
+
+        let brep::Curve2::Spline { points, .. } = &mut trim_uses(&mut record, id)[corner].pcurve else { unreachable!() };
+        // One interior control moves by a single stored ULP. At the unique interior
+        // crossing of the generator angle its Bernstein weight is positive, so the
+        // arc crosses inside the generator, above the joined bottom endpoint.
+        let old = points[index(1)][axial];
+        points[index(1)][axial] = old.next_up();
+        assert_eq!(points[index(0)][axial], generator[1]);
+        assert_eq!(points[index(3)][axial], generator[1]);
+        assert!(section::clearance(source, side, &record, id).is_none(), "one-ULP noncollinear interior crossing");
+    }
+
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
     }
