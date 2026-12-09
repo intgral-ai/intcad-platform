@@ -528,7 +528,8 @@ fn user_defined_material_is_edited_renamed_and_deleted() {
     let created = run(&mut s, "material.create", json!({"name": "Rubber", "density_g_cm3": 1.5, "color": "#1c1c1c"}));
     assert_eq!(created["appearance"]["color"], "#1c1c1c", "{created}");
     let list = run(&mut s, "material.list", json!({}));
-    let materials = list["materials"].as_array().unwrap();
+    // The grade library's stock grades follow; they are not the design's.
+    let materials: Vec<&Value> = list["materials"].as_array().unwrap().iter().filter(|m| m["kind"] != "library_grade").collect();
     assert_eq!(materials.len(), solidcraft_doc::MATERIALS.len() + 1);
     let rubber = materials.last().unwrap();
     assert_eq!((rubber["name"].as_str(), rubber["user"].as_bool()), (Some("Rubber"), Some(true)));
@@ -678,6 +679,333 @@ fn configurations_switch_to_a_user_defined_material() {
     assert_eq!(s.doc.materials.get("Slat").map(String::as_str), Some("Black Walnut"));
     run(&mut s, "material.delete", json!({"material": "Black Walnut", "replace": "Default"}));
     assert!(!s.doc.materials.contains_key("Slat"));
+}
+
+/// The grade library's stock grades, by short grade, with each one's density in g/cm³: the
+/// metals and plastics shops commonly stock, from reviewed reference cards, then seven common
+/// stock grades read from supplier datasheets.
+const LIBRARY_GRADES: [(&str, f64); 26] = [
+    ("304", 7.9),
+    ("6061-T6", 2.7),
+    ("Ti-6Al-4V", 4.43),
+    ("C11000", 8.91292931669),
+    ("C36000", 8.49773074603),
+    ("C93200", 8.91292931669),
+    ("Nickel 200", 8.9),
+    ("C45", 7.8),
+    ("ABS", 1.04),
+    ("POM-C", 1.41),
+    ("PEEK", 1.31),
+    ("PC", 1.19),
+    ("PA6", 1.14),
+    ("PTFE", 2.15),
+    ("PP", 0.91),
+    ("PE-HD", 0.96),
+    ("PMMA", 1.19),
+    ("PVC", 1.4),
+    ("PA12", 0.93),
+    ("5052-H32", 2.68),
+    ("316/316L", 8.03),
+    ("S235JR", 7.85),
+    ("ASTM A36", 7.85),
+    ("DC01", 7.85),
+    ("PA66", 1.15),
+    ("PA66-GF30", 1.36),
+];
+
+/// The entries of `material.list` named `name` (in any case).
+fn listed(s: &mut Session, name: &str) -> Vec<Value> {
+    let list = run(s, "material.list", json!({}));
+    list["materials"].as_array().unwrap().iter().filter(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))).cloned().collect()
+}
+
+/// `material.list` offers the grade library's stock grades after the built-in materials and the
+/// design's own, as `library_grade` entries named by their short grade, each with its density,
+/// designation and sources; a laser-sintering powder says it is for that process only. Reference
+/// cards that are not stock (lunar soil simulants, fibres) and cards without a density are not
+/// offered. The built-in entries are unchanged.
+#[test]
+fn material_list_offers_the_grade_librarys_stock_grades_after_the_built_in_and_design_materials() {
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "Walnut", "density_g_cm3": 0.65}));
+    let list = run(&mut s, "material.list", json!({}));
+    let materials = list["materials"].as_array().unwrap();
+    let built_in = solidcraft_doc::MATERIALS.len();
+    assert_eq!(materials.len(), built_in + 1 + LIBRARY_GRADES.len(), "{list}");
+    for (row, (name, density)) in materials.iter().zip(solidcraft_doc::MATERIALS) {
+        assert_eq!(*row, json!({"name": name, "density_g_cm3": density}));
+    }
+    let walnut = &materials[built_in];
+    assert_eq!((walnut["name"].as_str(), walnut["user"].as_bool(), walnut.get("kind")), (Some("Walnut"), Some(true), None), "{walnut}");
+    let grades = &materials[built_in + 1..];
+    let named: Vec<(&str, f64)> = grades.iter().map(|g| (g["name"].as_str().unwrap(), g["density_g_cm3"].as_f64().unwrap())).collect();
+    assert_eq!(named, LIBRARY_GRADES, "{list}");
+    for g in grades {
+        assert_eq!(g["kind"], "library_grade", "{g}");
+        assert!(g["designation"].as_str().is_some_and(|d| !d.trim().is_empty()), "{g}");
+        assert!(matches!(g["family"].as_str(), Some("metal" | "polymer")), "{g}");
+        let sources = g["sources"].as_array().unwrap_or_else(|| panic!("sources: {g}"));
+        assert!(!sources.is_empty(), "{g}");
+        for source in sources {
+            assert!(source["id"].as_str().is_some_and(|t| !t.is_empty()) && source["title"].as_str().is_some_and(|t| !t.is_empty()), "{g}");
+            assert!(source["reference"].as_str().is_some_and(|r| r.starts_with("https://")), "{g}");
+        }
+        let processes: Vec<&str> = g["processes"].as_array().unwrap_or_else(|| panic!("processes: {g}")).iter().filter_map(Value::as_str).collect();
+        if g["name"] == "PA12" {
+            assert_eq!(processes, ["SLS", "selective laser sintering", "激光烧结"], "a laser-sintering powder: {g}");
+        } else {
+            assert!(processes.is_empty(), "{g}");
+        }
+    }
+    // Cards that are not stock, and the cards without a density, are not offered.
+    let designations: Vec<String> = grades.iter().map(|g| g["designation"].as_str().unwrap_or_default().to_lowercase()).collect();
+    for absent in [
+        "simulant",
+        "fibre constituent",
+        "kevlar",
+        "polylite abs",
+        "tpu95",
+        "fr-4",
+        "as4/8552",
+        "p45 cork",
+        "polyester powder",
+        "az-93",
+        "mdf",
+        "sikafloor",
+        "uv22",
+        "enamel",
+        "clearcoat",
+    ] {
+        assert!(!designations.iter().any(|d| d.contains(absent)), "`{absent}` is not a stock grade: {designations:?}");
+    }
+    // Read-only: listing changes nothing.
+    assert_eq!(s.doc.user_materials.len(), 1);
+}
+
+/// A stock grade from the grade library is used in one step: the first time a design uses it,
+/// `material.assign` with `acknowledge_reference: true` adds a design material named by the
+/// short grade (its grade, density, card and sources) and assigns it, in one undo step. Without
+/// the acknowledgement it is refused and nothing changes; once the design has it, it is assigned
+/// like any other design material.
+#[test]
+fn a_library_grade_is_added_and_assigned_in_one_step_once_its_reference_data_is_acknowledged() {
+    let mut s = Session::default();
+    for (body, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+    }
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let refused = s.execute("material.assign", &json!({"bodies": ["A"], "material": "6061-T6"})).unwrap_err().to_string();
+    assert!(refused.contains("acknowledge_reference"), "says how to go on: {refused}");
+    for ack in [json!(false), json!("yes"), json!(1)] {
+        let p = json!({"bodies": ["A"], "material": "6061-T6", "acknowledge_reference": ack});
+        assert!(s.execute("material.assign", &p).is_err(), "{p}");
+    }
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "a refusal changes nothing");
+
+    let assigned = run(&mut s, "material.assign", json!({"bodies": ["A", "B"], "material": "6061-t6", "acknowledge_reference": true}));
+    assert_eq!(assigned["material"], "6061-T6", "named by its short grade: {assigned}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    let made = run(&mut s, "material.inspect", json!({"material": "6061-T6"}));
+    assert_eq!(
+        (made["user"].as_bool(), made["grade"].as_str(), made["grade_source"].as_str(), made["library"].as_str()),
+        (Some(true), Some("6061-T6"), Some("library"), Some("6061-T6")),
+        "{made}"
+    );
+    close(&made["density_g_cm3"], 2.70);
+    assert!(made["physical_card"]["sources"][0]["reference"].as_str().is_some_and(|r| r.starts_with("https://")), "the card's source: {made}");
+    assert!(made["library_entry"]["sources"][0]["reference"].as_str().is_some_and(|r| r.starts_with("https://")), "{made}");
+    close(&mass(&mut s), 2.0 * 2.70);
+
+    // In the design now: no acknowledgement, and no second material.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "C"}));
+    run(&mut s, "material.assign", json!({"bodies": ["C"], "material": "6061-T6"}));
+    close(&mass(&mut s), 3.0 * 2.70);
+    assert_eq!(listed(&mut s, "6061-T6").iter().filter(|m| m["user"] == true).count(), 1);
+
+    // 304 weighs 7.9 g/cm³; a grade without a card still has its sources.
+    run(&mut s, "material.assign", json!({"bodies": ["C"], "material": "304", "acknowledge_reference": true}));
+    close(&mass(&mut s), 2.0 * 2.70 + 7.9);
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "5052-H32", "acknowledge_reference": true}));
+    close(&mass(&mut s), 2.70 + 2.68 + 7.9);
+    let sheet = run(&mut s, "material.inspect", json!({"material": "5052-H32"}));
+    assert!(sheet["physical_card"].is_null(), "{sheet}");
+    assert_eq!(sheet["library_entry"]["sources"].as_array().map(Vec::len), Some(2), "{sheet}");
+
+    // Undone, the material goes with its assignment.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.materials.get("B").map(String::as_str), Some("6061-T6"));
+    assert!(listed(&mut s, "5052-H32").iter().all(|m| m["kind"] == "library_grade"), "no longer the design's");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.materials.get("C").map(String::as_str), Some("6061-T6"));
+}
+
+/// A design material with a library grade's name is the design's: without acknowledging the
+/// reference data the name means it. Asked for the library grade, a design material of that name
+/// with another density is refused with a request to rename it (nothing is guessed), and one with
+/// the same density and no grade of its own takes the library grade the person confirmed (its
+/// grade, from the library, and its processes), so a part made of it has a reviewed grade.
+#[test]
+fn a_design_material_named_like_a_library_grade_is_used_only_when_their_densities_agree() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "material.create", json!({"name": "6061-T6", "density_g_cm3": 2.71}));
+    let doc = s.doc.clone();
+    let refused =
+        s.execute("material.assign", &json!({"bodies": ["A"], "material": "6061-T6", "acknowledge_reference": true})).unwrap_err().to_string();
+    assert!(refused.contains("rename"), "{refused}");
+    assert_eq!(*s.doc, *doc);
+    run(&mut s, "material.assign", json!({"bodies": ["A"], "material": "6061-T6"}));
+    close(&mass(&mut s), 2.71);
+
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    run(&mut s, "material.create", json!({"name": "304", "density_g_cm3": 7.9}));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "304"}));
+    let own = run(&mut s, "material.inspect", json!({"material": "304"}));
+    assert!(own.get("grade").is_none_or(Value::is_null), "not acknowledged, it stays the design's: {own}");
+    let undo = s.undo.len();
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "304", "acknowledge_reference": true}));
+    close(&mass(&mut s), 2.71 + 7.9);
+    assert_eq!(s.doc.user_materials.len(), 2, "nothing new is made");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    let own = run(&mut s, "material.inspect", json!({"material": "304"}));
+    assert_eq!(
+        (own["grade"].as_str(), own["grade_source"].as_str(), own["library"].as_str()),
+        (Some("304"), Some("library"), Some("304")),
+        "the confirmed library grade is the design material's: {own}"
+    );
+
+    let mut t = Session::default();
+    run(&mut t, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    run(&mut t, "material.create", json!({"name": "304", "density_g_cm3": 7.9}));
+    run(&mut t, "component.material.set", json!({"component": 0, "material": "304", "acknowledge_reference": true}));
+    let r = run(&mut t, "assembly.bom", json!({}));
+    let row = &r["rows"][0];
+    assert_eq!(
+        (row["material"].as_str(), row["grade_source"].as_str(), row["material_status"].as_str()),
+        (Some("304"), Some("library"), Some("grade")),
+        "{r}"
+    );
+}
+
+/// `material.create` and `material.edit` take a grade typed by a person or an agent: it is the
+/// user's (`grade_source: user`), not the reviewed library's. Editing the density or the grade of a
+/// material made from the library makes its grade the user's; a new name or the same density does
+/// not. `grade: null` removes a grade, and an unusable grade is refused before anything changes.
+#[test]
+fn a_typed_grade_is_the_users_and_editing_a_library_materials_density_or_grade_makes_it_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    let created = run(&mut s, "material.create", json!({"name": "Plate alloy", "density_g_cm3": 2.70, "grade": " 6082-T6 "}));
+    assert_eq!((created["grade"].as_str(), created["grade_source"].as_str()), (Some("6082-T6"), Some("user")), "{created}");
+    let entry = &listed(&mut s, "Plate alloy")[0];
+    assert_eq!((entry["grade"].as_str(), entry["grade_source"].as_str()), (Some("6082-T6"), Some("user")), "{entry}");
+
+    run(&mut s, "material.assign", json!({"bodies": ["A"], "material": "6061-T6", "acknowledge_reference": true}));
+    let source = |s: &mut Session, name: &str| {
+        let m = run(s, "material.inspect", json!({"material": name}));
+        (m["grade"].as_str().map(str::to_string), m["grade_source"].as_str().map(str::to_string), m["library"].as_str().map(str::to_string))
+    };
+    let library = (Some("6061-T6".to_string()), Some("library".to_string()), Some("6061-T6".to_string()));
+    run(&mut s, "material.edit", json!({"material": "6061-T6", "name": "Frame alloy"}));
+    assert_eq!(source(&mut s, "Frame alloy"), library, "a new name keeps the reviewed grade");
+    run(&mut s, "material.edit", json!({"material": "Frame alloy", "density_g_cm3": 2.7}));
+    assert_eq!(source(&mut s, "Frame alloy"), library, "so does the same density");
+    let edited = run(&mut s, "material.edit", json!({"material": "Frame alloy", "density_g_cm3": 2.71}));
+    assert_eq!(edited["grade_source"], "user", "{edited}");
+    assert_eq!(source(&mut s, "Frame alloy"), (Some("6061-T6".into()), Some("user".into()), Some("6061-T6".into())), "made from the library still");
+
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "304", "acknowledge_reference": true}));
+    run(&mut s, "material.edit", json!({"material": "304", "grade": "304L"}));
+    assert_eq!(source(&mut s, "304"), (Some("304L".into()), Some("user".into()), Some("304".into())));
+    run(&mut s, "material.edit", json!({"material": "Plate alloy", "grade": null}));
+    assert_eq!(source(&mut s, "Plate alloy"), (None, None, None));
+
+    let doc = s.doc.clone();
+    let bad = [json!(""), json!("  "), json!(5), json!("x".repeat(129)), json!("6082\nT6")];
+    for grade in &bad {
+        let p = json!({"name": "Other alloy", "density_g_cm3": 2.7, "grade": grade});
+        assert!(s.execute("material.create", &p).is_err(), "{p}");
+        let p = json!({"material": "Plate alloy", "grade": grade});
+        assert!(s.execute("material.edit", &p).is_err(), "{p}");
+    }
+    assert_eq!(*s.doc, *doc);
+}
+
+/// A design's grades are saved with it: after reopening, a library grade keeps its grade, source
+/// and processes, a typed grade stays the user's, and the masses are the same. A design without
+/// grades saves none of their keys.
+#[test]
+fn grades_survive_save_and_reopen_and_a_design_without_them_saves_none() {
+    let (dir, path) = temp_design("graded");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "B"}));
+    run(&mut s, "material.assign", json!({"bodies": ["A"], "material": "PA12", "acknowledge_reference": true}));
+    run(&mut s, "material.create", json!({"name": "Plate alloy", "density_g_cm3": 2.70, "grade": "6082-T6"}));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "Plate alloy"}));
+    let (before, pa12, plate) = (
+        mass(&mut s),
+        run(&mut s, "material.inspect", json!({"material": "PA12"})),
+        run(&mut s, "material.inspect", json!({"material": "Plate alloy"})),
+    );
+    run(&mut s, "file.save", json!({"path": path}));
+
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(mass(&mut s), before);
+    let reopened = run(&mut s, "material.inspect", json!({"material": "PA12"}));
+    assert_eq!(reopened, pa12);
+    assert_eq!(
+        (reopened["grade"].as_str(), reopened["grade_source"].as_str(), reopened["processes"].as_array().map(Vec::len)),
+        (Some("PA12"), Some("library"), Some(3)),
+        "{reopened}"
+    );
+    assert_eq!(run(&mut s, "material.inspect", json!({"material": "Plate alloy"})), plate);
+    assert_eq!(plate["grade_source"], "user", "{plate}");
+
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Slat"}));
+    run(&mut s, "material.create", json!({"name": "Walnut", "density_g_cm3": 0.65}));
+    run(&mut s, "material.assign", json!({"bodies": ["Slat"], "material": "Walnut"}));
+    let saved = s.doc.to_json();
+    for key in ["\"grade\"", "\"grade_source\"", "\"library\"", "\"processes\""] {
+        assert!(!saved.contains(key), "{key} in {saved}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design material saved as the grade library's grade that this build's grade library does not
+/// confirm (its density was edited in the file, or the library has corrected the grade since)
+/// opens as the user's grade, without an error: the bill of materials warns that the grade is not
+/// reviewed, its saved density still weighs, and opening is no change. A design that links the
+/// file takes the material as the user's too.
+#[test]
+fn a_library_grade_the_grade_library_does_not_confirm_opens_as_the_users() {
+    let (dir, path) = temp_design("unconfirmed-grade");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "material.assign", json!({"bodies": ["A"], "material": "6061-T6", "acknowledge_reference": true}));
+    if let Some(m) = s.doc_mut().user_materials.iter_mut().find(|m| m.name == "6061-T6") {
+        m.density = 1.0;
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let m = run(&mut opened, "material.inspect", json!({"material": "6061-T6"}));
+    assert_eq!((m["grade"].as_str(), m["grade_source"].as_str()), (Some("6061-T6"), Some("user")), "{m}");
+    close(&mass(&mut opened), 1.0);
+    let r = run(&mut opened, "assembly.bom", json!({}));
+    let unreviewed = r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w["code"] == "material_grade_unreviewed"));
+    assert!(unreviewed, "{r}");
+    assert!(!opened.is_dirty(), "opening is no change");
+
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": path}));
+    let linked = assembly.doc.user_materials.iter().find(|m| m.grade.as_deref() == Some("6061-T6")).cloned();
+    assert_eq!(linked.map(|m| m.grade_source), Some(Some(solidcraft_doc::GradeSource::User)), "{:?}", assembly.doc.user_materials);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #8706: Properties of a large assembly took minutes because every placed copy of a body was
@@ -861,4 +1189,262 @@ fn the_old_behaviour_weighs_a_body_without_a_material_at_the_default_density_and
         assert_eq!(UnassignedMaterialMass::parse(setting.name()), Some(setting));
     }
     assert_eq!(UnassignedMaterialMass::parse("Default_Density"), None);
+}
+
+/// The part material of a component whose two bodies have no material of their own, taken from
+/// the grade library: 6061-T6 (2.70 g/cm³), then 304 (7.9 g/cm³). Both bodies follow it at once,
+/// so the mass changes by 7.9 / 2.70; `component.metadata` reads it back with its grade and where
+/// that came from, and `material.inspect` names the grade's sources. A library grade's first use
+/// needs `acknowledge_reference`; each change is one undo step, which takes the material made for
+/// it along.
+#[test]
+fn a_parts_material_is_followed_by_its_bodies_and_changing_it_changes_their_mass() {
+    let mut s = Session::default();
+    let id = run(&mut s, "component.create", json!({"name": "Bracket"}))["component"].as_u64().unwrap();
+    for (body, x) in [("BracketA", 0), ("BracketB", 20)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let refused = s.execute("component.material.set", &json!({"component": "Bracket", "material": "6061-T6"})).unwrap_err().to_string();
+    assert!(refused.contains("acknowledge_reference"), "says how to go on: {refused}");
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "a refusal changes nothing");
+
+    let set = run(&mut s, "component.material.set", json!({"component": "Bracket", "material": "6061-t6", "acknowledge_reference": true}));
+    assert_eq!(
+        (set["component"].as_u64(), set["name"].as_str(), set["material"].as_str(), set["grade"].as_str(), set["grade_source"].as_str()),
+        (Some(id), Some("Bracket"), Some("6061-T6"), Some("6061-T6"), Some("library")),
+        "{set}"
+    );
+    close(&set["density_g_cm3"], 2.70);
+    assert_eq!((&set["following"], &set["own_material"]), (&json!(["BracketA", "BracketB"]), &json!([])), "{set}");
+    assert_eq!(set["created"]["name"], "6061-T6", "the material added to the design: {set}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert!(s.doc.materials.is_empty(), "no body gets a material of its own");
+
+    let part = |s: &mut Session| run(s, "component.properties", json!({"component": id}));
+    let weighed = |r: &Value, material: &str, density: f64| {
+        for body in r["bodies"].as_array().unwrap() {
+            assert_eq!((body["material"].as_str(), body["mass_status"].as_str()), (Some(material), Some("measured")), "{r}");
+            close(&body["density_g_cm3"], density);
+        }
+        r["total"]["mass_g"].as_f64().unwrap()
+    };
+    let aluminium = weighed(&part(&mut s), "6061-T6", 2.70);
+    close(&json!(aluminium), 2.0 * 2.70);
+    let read = run(&mut s, "component.metadata", json!({"component": "Bracket"}));
+    let record = &read["part_material"];
+    assert_eq!(
+        (record["material"].as_str(), record["grade"].as_str(), record["grade_source"].as_str()),
+        (Some("6061-T6"), Some("6061-T6"), Some("library")),
+        "{read}"
+    );
+    close(&record["density_g_cm3"], 2.70);
+
+    run(&mut s, "component.material.set", json!({"component": id, "material": "304", "acknowledge_reference": true}));
+    let stainless = weighed(&part(&mut s), "304", 7.9);
+    assert!((stainless / aluminium - 7.9 / 2.70).abs() < 1e-12, "{stainless} / {aluminium}");
+    let inspected = run(&mut s, "material.inspect", json!({"material": "304"}));
+    assert_eq!(inspected["grade_source"], "library", "{inspected}");
+    assert!(inspected["library_entry"]["sources"][0]["reference"].as_str().is_some_and(|r| r.starts_with("https://")), "{inspected}");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "component.metadata", json!({"component": id}))["part_material"]["material"], "6061-T6");
+    assert!(listed(&mut s, "304").iter().all(|m| m["kind"] == "library_grade"), "304 is no longer the design's");
+    weighed(&part(&mut s), "6061-T6", 2.70);
+    run(&mut s, "edit.undo", json!({}));
+    let read = run(&mut s, "component.metadata", json!({"component": id}));
+    assert!(read.as_object().is_some_and(|r| r.contains_key("part_material")) && read["part_material"].is_null(), "{read}");
+    assert_eq!(part(&mut s)["total"]["mass_status"], "unknown");
+}
+
+/// A body's own material (`material.assign`) overrides its part's: it keeps it when the part's
+/// material changes, and assigning it `Default` makes it follow the part again. The design's own
+/// bodies take the design root's part material (`component` 0 or "root"); `material: null`
+/// clears a part material, and its bodies have none again.
+#[test]
+fn a_bodys_own_material_overrides_its_parts_and_the_design_root_has_one_too() {
+    let mut s = Session::default();
+    for (body, x) in [("Base", 0), ("Cover", 20)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Cover"], "material": "Aluminum"}));
+    let set = run(&mut s, "component.material.set", json!({"component": 0, "material": "steel"}));
+    assert_eq!((set["component"].as_u64(), set["material"].as_str()), (Some(0), Some("Steel")), "{set}");
+    assert!(set["grade"].is_null() && set["grade_source"].is_null() && set["created"].is_null(), "a built-in material: {set}");
+    close(&set["density_g_cm3"], 7.85);
+    assert_eq!(set["following"], json!(["Base"]), "{set}");
+    assert_eq!(set["own_material"], json!([{"body": "Cover", "material": "Aluminum"}]), "{set}");
+    close(&mass(&mut s), 7.85 + 2.70);
+
+    run(&mut s, "component.material.set", json!({"component": "root", "material": "Brass"}));
+    close(&mass(&mut s), 8.50 + 2.70);
+    assert_eq!(run(&mut s, "component.metadata", json!({"component": "root"}))["part_material"]["material"], "Brass");
+    run(&mut s, "material.assign", json!({"bodies": ["Cover"], "material": "Default"}));
+    close(&mass(&mut s), 2.0 * 8.50);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    for body in measured["bodies"].as_array().unwrap() {
+        assert_eq!((body["material"].as_str(), body["mass_status"].as_str()), (Some("Brass"), Some("measured")), "{measured}");
+    }
+
+    let cleared = run(&mut s, "component.material.set", json!({"component": 0, "material": null}));
+    assert!(cleared["material"].is_null() && cleared["density_g_cm3"].is_null(), "{cleared}");
+    assert_eq!(cleared["following"], json!(["Base", "Cover"]), "{cleared}");
+    assert!(mass(&mut s).is_null());
+    assert!(run(&mut s, "component.metadata", json!({"component": 0}))["part_material"].is_null());
+}
+
+/// `component.material.set` refuses a material it does not know, without guessing one, and
+/// parameters it cannot read; nothing changes. Setting the part material it already has is no
+/// change and no undo step.
+#[test]
+fn a_part_material_naming_no_material_or_bad_parameters_are_refused_without_a_change() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 20, "body_name": "BoltBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.material.set", json!({"component": "Bolt", "material": "Steel"}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    for (p, says) in [
+        (json!({"component": "Bolt", "material": "A2-70"}), "unknown material `A2-70`"),
+        (json!({"component": "Bolt", "material": "Unobtainium", "acknowledge_reference": true}), "unknown material"),
+        (json!({"component": "Bolt"}), "`material`"),
+        (json!({"component": "Bolt", "material": 5}), "`material`"),
+        (json!({"component": "Nope", "material": "Steel"}), "no component"),
+        (json!({"material": "Steel"}), "`component`"),
+        (json!({"component": "Bolt", "material": "304", "acknowledge_reference": "yes"}), "acknowledge_reference"),
+    ] {
+        let e = s.execute("component.material.set", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "nothing changed");
+    run(&mut s, "component.material.set", json!({"component": "Bolt", "material": "steel"}));
+    assert_eq!(s.undo.len(), undo, "the same part material is no change");
+}
+
+/// A part material is saved with its definition, the design root's with the design, and both come
+/// back when the design is opened again, with the same masses; a design without one saves no
+/// `part_material`. A component pasted as a new copy keeps its part material, and a deleted
+/// component's goes with it.
+#[test]
+fn part_materials_survive_save_and_reopen_copies_and_deletion() {
+    let (dir, path) = temp_design("part-material");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [20, 0, 0], "body_name": "PlateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    assert!(!s.doc.to_json().contains("\"part_material\""), "none set, none saved");
+    run(&mut s, "component.material.set", json!({"component": "Plate", "material": "5052-H32", "acknowledge_reference": true}));
+    run(&mut s, "component.material.set", json!({"component": 0, "material": "Steel"}));
+    let records = |s: &mut Session| {
+        (
+            run(s, "component.metadata", json!({"component": plate}))["part_material"].clone(),
+            run(s, "component.metadata", json!({"component": 0}))["part_material"].clone(),
+        )
+    };
+    let (before, recorded) = (mass(&mut s), records(&mut s));
+    close(&before, 7.85 + 0.2 * 2.68);
+    assert_eq!((recorded.0["material"].as_str(), recorded.1["material"].as_str()), (Some("5052-H32"), Some("Steel")), "{recorded:?}");
+    for file in [path.clone(), path.replace(".solidcraft", ".json")] {
+        run(&mut s, "file.save_as", json!({"path": file}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": file}));
+        assert_eq!((mass(&mut opened), records(&mut opened)), (before.clone(), recorded.clone()), "{file}");
+        assert!(s.doc.materials.is_empty() && opened.doc.materials.is_empty(), "no body has a material of its own");
+    }
+
+    let copy = run(&mut s, "component.paste_new", json!({"component": "Plate", "translate": [0, 30, 0]}))["component"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "component.metadata", json!({"component": copy}))["part_material"]["material"], "5052-H32");
+    close(&mass(&mut s), 7.85 + 2.0 * 0.2 * 2.68);
+    run(&mut s, "component.delete", json!({"component": copy}));
+    assert_eq!(s.doc.to_json().matches("\"part_material\"").count(), 2, "the deleted copy's went with it");
+    close(&mass(&mut s), 7.85 + 0.2 * 2.68);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body that follows its part's material looks like that material, in the viewport and in the
+/// appearance chain, the part's chain too; a body with its own material looks like its own.
+#[test]
+fn a_body_following_its_parts_material_looks_like_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Panel"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "body_name": "PanelA"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [20, 0, 0], "body_name": "PanelB"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.material.set", json!({"component": "Panel", "material": "Brass"}));
+    let look = |s: &Session, body: &str| {
+        let state = s.model.state();
+        let b = state.body(body).unwrap_or_else(|| panic!("no body {body}"));
+        s.doc.model_body_look(b).map(|l| l.color)
+    };
+    let brass = solidcraft_doc::material_color("Brass");
+    assert_eq!((look(&s, "PanelA"), look(&s, "PanelB")), (brass, brass));
+    let chain = run(&mut s, "appearance.chain", json!({"target": {"body": "PanelA"}}));
+    assert_eq!(chain["active"], "material", "{chain}");
+    let chain = run(&mut s, "appearance.chain", json!({"target": {"component": "Panel"}}));
+    let material = chain["steps"].as_array().and_then(|steps| steps.iter().find(|step| step["step"] == "material")).cloned();
+    assert_eq!(material.map(|m| m["look"]["name"].clone()), Some(json!("Brass")), "{chain}");
+    run(&mut s, "material.assign", json!({"bodies": ["PanelB"], "material": "Copper"}));
+    assert_eq!((look(&s, "PanelA"), look(&s, "PanelB")), (brass, solidcraft_doc::material_color("Copper")));
+}
+
+/// A bought part's declared mass spreads over its closed bodies by their volume, as one uniform
+/// density: each body weighs its share (`declared`), the centre of mass and the inertia are those
+/// of that density, and each body says what its own material would make it weigh. Every placement
+/// weighs the declared mass, in `component.properties`, `occurrence.properties` and
+/// `inspect.measure`, and the properties list the declaration once. Weighing bodies without a
+/// material at the default density changes nothing.
+#[test]
+fn a_declared_mass_spreads_over_a_bought_parts_bodies_by_their_volume() {
+    let mut s = Session::default();
+    let motor = run(&mut s, "component.create", json!({"name": "Motor"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Can"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Flange"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Motor", "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Can", "Flange"], "material": "Steel"}));
+    let steel = run(&mut s, "component.properties", json!({"component": motor}));
+    run(&mut s, "component.metadata.set", json!({"component": "Motor", "bom_type": "purchased"}));
+    run(&mut s, "component.mass.set", json!({"component": "Motor", "mass_g": 30, "source": "datasheet"}));
+    let declared = json!([{"component": motor, "name": "Motor", "mass_g": 30.0, "source": "datasheet"}]);
+    let check = |s: &mut Session| {
+        let p = run(s, "component.properties", json!({"component": motor}));
+        for (i, (mass, modelled)) in [(10.0, 7.85), (20.0, 15.7)].into_iter().enumerate() {
+            let body = &p["bodies"][i];
+            assert_eq!(body["mass_status"], "declared", "{p}");
+            close(&body["mass_g"], mass);
+            close(&body["density_g_cm3"], 10.0);
+            close(&body["modelled_mass_g"], modelled);
+        }
+        close(&p["total"]["mass_g"], 30.0);
+        assert_eq!(p["total"]["mass_status"], "declared", "{p}");
+        close(&p["total"]["center_of_mass"][0], (5.0 * 1000.0 + 30.0 * 2000.0) / 3000.0);
+        for i in 0..3 {
+            for j in 0..3 {
+                let want = steel["total"]["inertia_g_mm2"][i][j].as_f64().unwrap() * 10.0 / 7.85;
+                let got = p["total"]["inertia_g_mm2"][i][j].as_f64().unwrap();
+                assert!((got - want).abs() <= 1e-6 * want.abs().max(1.0), "inertia [{i}][{j}]: {got} != {want}");
+            }
+        }
+        assert_eq!(p["declared"], declared, "{p}");
+        let second = run(s, "occurrence.properties", json!({"occurrence": copy}));
+        close(&second["total"]["mass_g"], 30.0);
+        let root = run(s, "component.properties", json!({"component": "root"}));
+        close(&root["total"]["mass_g"], 60.0);
+        assert_eq!(root["declared"], declared, "listed once: {root}");
+        let m = run(s, "inspect.measure", json!({"bodies": ["Can"]}));
+        close(&m["total"]["mass_g"], 10.0);
+        assert_eq!(m["bodies"][0]["mass_status"], "declared", "{m}");
+        close(&m["bodies"][0]["modelled_mass_g"], 7.85);
+    };
+    check(&mut s);
+    run(&mut s, "material.assign", json!({"bodies": ["Can", "Flange"], "material": "Default"}));
+    let p = run(&mut s, "component.properties", json!({"component": motor}));
+    assert!(p["bodies"][0]["modelled_mass_g"].is_null(), "no material, no modelled mass: {p}");
+    close(&p["total"]["mass_g"], 30.0);
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+    let p = run(&mut s, "component.properties", json!({"component": motor}));
+    close(&p["total"]["mass_g"], 30.0);
+    assert_eq!(p["total"]["mass_status"], "declared", "{p}");
 }

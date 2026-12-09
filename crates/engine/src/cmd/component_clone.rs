@@ -297,9 +297,11 @@ pub(super) fn build(
         };
         let name = unique(&c.name, &mut used_components, origin.other_design);
         let new = scratch.doc_mut().add_component(Some(&name), mapped_parent)?;
-        // A copy keeps the definition's part properties.
+        // A copy keeps the definition's part properties, part material and declared mass.
         if let Some(added) = scratch.doc_mut().components.iter_mut().find(|x| x.id == new) {
             added.metadata = c.metadata.clone();
+            added.part_material = c.part_material.clone();
+            added.declared_mass = c.declared_mass.clone();
             added.properties = c.properties.clone();
             added.identification_color = c.identification_color;
         }

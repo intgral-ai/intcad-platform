@@ -28,7 +28,13 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     if let Some(density) = density {
-        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: material.into(),
+            density,
+            appearance: None,
+            physical_card: None,
+            ..Default::default()
+        });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
     s.doc_mut().appearances.bodies.insert("Cube".into(), solidcraft_doc::appearance::Look::custom(color, 0.4));
@@ -105,6 +111,7 @@ fn linked_design_properties_do_not_replace_conflicting_custom_materials() {
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let p = run(&mut s, "component.properties", json!({"component": c}));
@@ -127,6 +134,7 @@ fn linked_design_properties_keep_distinct_names_for_equal_material_properties() 
         density: 4.2,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     assert_link_properties(&mut s, c, "Source alloy", 4.2, [12, 34, 56]);
@@ -690,4 +698,165 @@ fn a_linked_body_whose_source_has_no_material_has_none() {
 fn assert_link_mass(s: &mut Session, component: u64, mass: f64) {
     let p = run(s, "component.properties", json!({"component": component}));
     assert!((p["total"]["mass_g"].as_f64().unwrap_or(f64::NAN) - mass).abs() < 1e-6, "{p}");
+}
+
+/// A linked design's bodies have the material its source design gives them through its part
+/// material, and follow it when the source changes. The linked component takes no part material
+/// here: its material comes from the source design, which the refusal names. A body here can
+/// still have its own.
+#[test]
+fn a_linked_designs_bodies_follow_its_part_material_and_the_link_takes_none_here() {
+    let dir = folder("part-material");
+    let file = dir.join("source.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut part, "component.material.set", json!({"component": 0, "material": "Brass"}));
+    run(&mut part, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let weighs = |s: &mut Session| run(s, "component.properties", json!({"component": c}))["total"]["mass_g"].as_f64().unwrap_or(f64::NAN);
+    let brass = solidcraft_doc::material_density("Brass").unwrap();
+    assert!((weighs(&mut s) - brass).abs() < 1e-9, "{}", weighs(&mut s));
+
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let refused = s.execute("component.material.set", &json!({"component": c, "material": "Steel"})).unwrap_err().to_string();
+    assert!(refused.contains("source design") && refused.contains("source.solidcraft"), "{refused}");
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "nothing changes");
+
+    run(&mut part, "component.material.set", json!({"component": 0, "material": "Aluminum"}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((weighs(&mut s) - 2.7).abs() < 1e-9, "{}", weighs(&mut s));
+    let body = s.model.state().bodies.iter().find(|b| b.component == c).map(|b| b.name.clone()).unwrap();
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel"}));
+    assert!((weighs(&mut s) - 7.85).abs() < 1e-9, "a body's own material here wins: {}", weighs(&mut s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An assembly saved before parts had a material of their own gives none to a linked part as
+/// it opens: the linked bodies keep the material their source gave them.
+#[test]
+fn an_older_assembly_gives_no_part_material_to_a_linked_part() {
+    let dir = folder("part-material-older");
+    let file = dir.join("source.solidcraft");
+    properties_part(&file, "Steel", None, [12, 34, 56]);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let assembly = dir.join("assembly.json");
+    run(&mut s, "file.save_as", json!({"path": assembly}));
+    let mut old: Value = serde_json::from_str(&std::fs::read_to_string(&assembly).unwrap()).unwrap();
+    old["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT - 1));
+    if let Some(o) = old.as_object_mut() {
+        o.remove("format_pending");
+    }
+    std::fs::write(&assembly, old.to_string()).unwrap();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    let read = run(&mut opened, "component.metadata", json!({"component": c}));
+    assert!(read.get("part_material").is_some_and(Value::is_null), "{read}");
+    assert_eq!(opened.doc.materials, s.doc.materials);
+    assert_link_properties(&mut opened, c, "Steel", 7.85, [12, 34, 56]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design can declare what it weighs as a whole (component 0), for when another design buys it:
+/// in its own design the value is not used. A component linked to it that this design buys weighs
+/// that value, in the properties and the bill of materials, and follows the source when it
+/// changes; the value is saved with the link. The linked component takes no declared mass here:
+/// the refusal names the source design, and nothing changes.
+#[test]
+fn a_linked_bought_part_weighs_its_source_designs_declared_mass() {
+    let dir = folder("declared-mass");
+    let file = dir.join("module.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    let set = run(&mut part, "component.mass.set", json!({"component": "root", "mass_g": 50, "source": "module datasheet"}));
+    assert_eq!((set["component"].as_u64(), set["mass_g"].as_f64()), (Some(0), Some(50.0)), "{set}");
+    let own = run(&mut part, "component.properties", json!({"component": "root"}));
+    assert_eq!(own["total"]["mass_status"], "unknown", "not used in its own design: {own}");
+    run(&mut part, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let p = run(&mut s, "component.properties", json!({"component": c}));
+    assert_eq!(p["total"]["mass_status"], "unknown", "made here, the value is not used: {p}");
+    run(&mut s, "component.metadata.set", json!({"component": c, "part_number": "MOD-1", "bom_type": "purchased"}));
+    assert_link_mass(&mut s, c, 50.0);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(
+        (r["rows"][0]["mass_g"].as_f64(), r["rows"][0]["mass_status"].as_str(), r["rows"][0]["mass_source"].as_str()),
+        (Some(50.0), Some("declared"), Some("module datasheet")),
+        "{r}"
+    );
+
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let refused = s.execute("component.mass.set", &json!({"component": c, "mass_g": 60, "source": "a guess"})).unwrap_err().to_string();
+    assert!(refused.contains("source design") && refused.contains("module.solidcraft"), "{refused}");
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "nothing changes");
+
+    run(&mut part, "component.mass.set", json!({"component": 0, "mass_g": 55, "source": "module datasheet, rev B"}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_link_mass(&mut s, c, 55.0);
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let mut cold = Session::default();
+    run(&mut cold, "doc.open", json!({"path": assembly}));
+    assert_link_mass(&mut cold, c, 55.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked design's declared masses come with its bodies: a sub-design holding two screws of one
+/// size declared at 4 g weighs 8 g here, and its row is declared. Where this design declares that
+/// size at another value, the linked screws' mass is not known: the row holding them is unknown
+/// and warned about with the size and both values. The same value here agrees again.
+#[test]
+fn a_linked_designs_declared_masses_come_with_its_bodies_and_another_value_here_is_a_mismatch() {
+    let dir = folder("declared-mass-mismatch");
+    let file = dir.join("sub.solidcraft");
+    let mut sub = Session::default();
+    let mut screws = Vec::new();
+    for x in [0, 30] {
+        let r = run(&mut sub, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [x, 0, 0]}));
+        screws.push(r["component"].as_u64().unwrap());
+    }
+    run(&mut sub, "component.mass.set", json!({"component": screws[0], "mass_g": 4, "source": "catalogue A"}));
+    run(&mut sub, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": c, "part_number": "SUB-1"}));
+    assert_link_mass(&mut s, c, 8.0);
+    let p = run(&mut s, "component.properties", json!({"component": c}));
+    assert_eq!(p["total"]["mass_status"], "declared", "{p}");
+    let row =
+        |r: &Value, pn: &str| r["rows"].as_array().and_then(|rows| rows.iter().find(|row| row["part_number"] == pn)).cloned().unwrap_or_default();
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let sub_row = row(&r, "SUB-1");
+    assert_eq!(
+        (sub_row["mass_g"].as_f64(), sub_row["mass_status"].as_str(), sub_row["mass_source"].as_str()),
+        (Some(8.0), Some("declared"), Some("catalogue A")),
+        "{r}"
+    );
+
+    let own = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [100, 0, 0]}));
+    let own = own["component"].as_u64().unwrap();
+    run(&mut s, "component.mass.set", json!({"component": own, "mass_g": 5, "source": "catalogue B"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let sub_row = row(&r, "SUB-1");
+    assert_eq!((&sub_row["mass_g"], sub_row["mass_status"].as_str()), (&Value::Null, Some("unknown")), "{r}");
+    let warning = r["warnings"].as_array().and_then(|w| w.iter().find(|w| w["code"] == "mass_declared_mismatch")).cloned().unwrap_or_default();
+    assert_eq!(warning["rows"], json!([sub_row["item"]]), "{r}");
+    let details = warning["details"].to_string();
+    assert!(details.contains("M5") && details.contains('4') && details.contains('5'), "names the size and both values: {r}");
+    assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "mass_unknown"), "the mismatch says why: {r}");
+    let p = run(&mut s, "component.properties", json!({"component": c}));
+    assert_eq!((&p["total"]["mass_g"], p["total"]["mass_status"].as_str()), (&Value::Null, Some("unknown")), "{p}");
+    let warned = p["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("mass_declared_mismatch"))));
+    assert!(warned, "{p}");
+
+    run(&mut s, "component.mass.set", json!({"component": own, "mass_g": 4, "source": "catalogue B"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(row(&r, "SUB-1")["mass_status"], "declared", "{r}");
+    let _ = std::fs::remove_dir_all(dir);
 }

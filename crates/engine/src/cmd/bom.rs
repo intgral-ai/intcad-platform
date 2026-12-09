@@ -2,6 +2,8 @@
 //! `component.metadata.set` read and change a component definition's part number, description,
 //! revision and free properties (shared by every occurrence, saved with the component; the keys
 //! and their checks are `solidcraft_doc::metadata`'s `KEYS`, the rows a component takes);
+//! `component.material.set` and `material.adopt_property` set its part material, what its bodies
+//! are made of unless a body has a material of its own (`part_material.rs`);
 //! `assembly.bom` counts the placed components of the design, or of one component, and lists
 //! them as rows, optionally written to a CSV or JSON file. With `group_children`, a part with a
 //! part number keeps the parts placed inside it (a bolt's washers and nut) in its own row.
@@ -23,7 +25,8 @@
 //! (#20): one row from the design's properties, counted once.
 //!
 //! Each row also says what a shop needs to quote it (#22): whether it is bought or made, its
-//! materials as assigned to its bodies and whether every body has one, its sheet thickness, its
+//! materials as assigned to its bodies (each by its stock grade when it has one, with where the
+//! grades came from) and whether every body has one with a grade, its sheet thickness, its
 //! finish and process (a free property of that name fills an empty one), and what one weighs and
 //! how that is known. A row that stands for a whole subassembly (at the top level, a folded
 //! numbered part, a purchased or an inseparable one) weighs every body below it; its mass is known
@@ -31,6 +34,12 @@
 //! `warnings` lists what to settle first, each problem once with its rows. The CSV writes every
 //! column, today's six first, after a UTF-8 byte order mark, and part numbers sort with their
 //! digits read as numbers (#23).
+//!
+//! A bought part can carry the mass its supplier declares (`component.mass.set`,
+//! `declared_mass.rs`): its row weighs that, `declared`, with the value's source, and covers
+//! everything below it, so a declared value inside it is not counted again
+//! (`mass_declared_nested`). Two bought parts with one part number are one part only with equal
+//! declared masses.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -38,28 +47,86 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use solidcraft_doc::declared_mass::{Cover, Declarations, mismatch_text};
 use solidcraft_doc::metadata::{BOM_KEYS, BOM_TYPE, FINISH, MAX_KEYS, Metadata, Owner, PROCESS, check_text, key_list};
-use solidcraft_doc::{BomType, DEFAULT_MATERIAL, IDENTITY, Mat, ModelBody, ModelState, apply_point, mat_mul};
+use solidcraft_doc::{BomType, GradeSource, IDENTITY, Mat, ModelBody, ModelState, apply_point, mat_mul};
 use solidcraft_kernel::BodyMeasure;
 
 use super::CommandSpec;
 use super::component_link::same_measure;
 use super::design_link::{absolute, resolve};
 use super::inspect::encloses_volume;
-use super::mass_properties::{has_material, weigh};
+use super::mass_properties::weigh_covered;
 use crate::params::{bad, str_};
-use crate::schema::bom::{Bom, BomChild, BomConflict, BomParams, BomRow, BomWarning, BomWarningCode, MakeOrBuy, MaterialStatus};
+use crate::schema::bom::{
+    AdoptPropertyParams, Bom, BomChild, BomConflict, BomParams, BomRow, BomWarning, BomWarningCode, DeclaredMassParams, DeclaredMassReply, MakeOrBuy,
+    MaterialStatus, PartMaterial, PartMaterialParams,
+};
 use crate::schema::mass_properties::MassStatus;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
+#[path = "declared_mass.rs"]
+mod declared_mass;
+#[path = "part_material.rs"]
+mod part_material;
+
 const BOM_CONTRACT: TypedContract<BomParams> = TypedContract::new();
+const DECLARED_MASS_CONTRACT: TypedContract<DeclaredMassParams> = TypedContract::new();
+const PART_MATERIAL_CONTRACT: TypedContract<PartMaterialParams> = TypedContract::new();
+const ADOPT_PROPERTY_CONTRACT: TypedContract<AdoptPropertyParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.metadata", "Part Properties", read).icon("settings").noundo().doc_only().params(
         "component: id or name (0 or \"root\": the design's own properties) → component, name, part_number, description, revision, \
-         process, finish, bom_type (components only), metadata (as saved, other tools' keys too), properties: {name: text}",
+         process, finish, bom_type (components only), metadata (as saved, other tools' keys too), properties: {name: text}, \
+         part_material: {material, grade, grade_source (library|user), density_g_cm3} or null (see component.material.set), \
+         declared_mass: {mass_g, source} or null (see component.mass.set; a standard part's is its size's, a linked component's its \
+         source design's)",
     ),
+    CommandSpec::new("component.mass.set", "Declared Mass", crate::checked!("component.mass.set", declared_mass::set))
+        .icon("measure")
+        .contract(&DECLARED_MASS_CONTRACT)
+        .output(output_schema_for::<DeclaredMassReply>)
+        .params(
+            "component: id or name: a bought part (bom_type purchased, or a standard part, whose value is its size's: every \
+             definition of that size has it, those inserted later too, and the design keeps it when none is left), or 0 / \
+             \"root\": the design itself, not used here but by a design that links this one and buys it. Not a made part (mark it \
+             purchased first) nor a linked component (its value comes from its source design). mass_g: grams above 0 and at most 1e9, or null to \
+             clear it; source: where the value comes from (a datasheet, a catalogue, a weighing), required with a mass. The part \
+             then weighs the declared mass in the bill of materials (mass_status declared, mass_source), the properties, \
+             inspect.measure, assembly.mass_properties and URDF, spread over every closed body below it by volume at one density; a \
+             value inside a part with one is not counted again. A part made again keeps its value but does not use it. One undo \
+             step; the same value again is no change → component, name, mass_g, source, part ({family, size, length} or null), \
+             changed: [{component, name}], undeclared: [{component, name}] (other definitions with its part number and no \
+             declared mass: rows of their own until their values agree), warnings",
+        ),
+    CommandSpec::new("component.material.set", "Part Material", crate::checked!("component.material.set", part_material::set))
+        .icon("material")
+        .contract(&PART_MATERIAL_CONTRACT)
+        .output(output_schema_for::<PartMaterial>)
+        .params(
+            "component: id or name (0 or \"root\": the design's own bodies; not a linked component, whose material comes from its \
+             source design); material: a built-in, design or grade-library material name, looked up in that order, or null (or Default) \
+             to clear it; acknowledge_reference?: true adds a grade of the grade library the design does not have yet as a design \
+             material, as material.assign does (without it that first use is refused). The part material is what the definition's \
+             bodies, in every placement, are made of unless a body has a material of its own (material.assign, which wins; Default \
+             removes that): mass, the bill of materials, URDF and the look follow it. Saved with the definition, kept by copies. One undo step; the same material again is no change → component, name, \
+             material, grade, grade_source (library|user), density_g_cm3, created (the material added, or null), following: [bodies \
+             without their own], own_material: [{body, material}]",
+        ),
+    CommandSpec::new("material.adopt_property", "Adopt Material Property", crate::checked!("material.adopt_property", part_material::adopt))
+        .icon("material")
+        .contract(&ADOPT_PROPERTY_CONTRACT)
+        .output(output_schema_for::<PartMaterial>)
+        .params(
+            "component: id or name (not the root, which has no free properties); acknowledge_reference?: as component.material.set. \
+             Makes the component's free property material its part material when it names a material exactly, in any case: a \
+             built-in or design material by its name, a design material by its grade (refused when several have it), or a grade of \
+             the grade library; anything else is refused, never guessed (create the material with material.create and a grade \
+             first). The free property is removed in the same undo step → as component.material.set, with property: the text \
+             adopted, removed_property: material (the free property it removed)",
+        ),
     CommandSpec::new("component.metadata.set", "Change Part Properties", set).icon("settings").doc_only().params(
         "component: id or name (not the root: use document.metadata.set); part_number?, description?, revision?, process?, finish?: \
          text (empty or null removes); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); values?: \
@@ -89,18 +156,27 @@ pub static COMMANDS: &[CommandSpec] = &[
          listed too, under it with group_children and a part number). The design's own closed bodies, when it has any, are a \
          row of their own (component 0, the design's properties, its name as definition, count 1) → rows: [{item, part_number, \
          description, revision, count, definition, unit (EA), make_or_buy (buy: purchased or a standard part), process, material \
-         (its closed bodies' materials, `; ` between), grade_source (empty), material_status (generic|none|mixed|not_applicable), \
+         (its closed bodies' materials, each by its grade when it has one, else its name; `; ` between), grade_source (library|user: \
+         where those grades came from, `; ` between; empty without grades), material_status (grade: every material has a grade|\
+         generic|none|mixed|not_applicable), \
          thickness_mm (sheet metal, `; ` between), finish (process and finish: the part property, else a free property of that \
-         name), mass_g (one unit; null when unknown or no closed body), mass_status (measured|assumed|unknown|not_applicable), bom_type, files (empty), components, \
+         name), mass_g (one unit; null when unknown or no closed body), mass_status (measured|declared: a bought part's declared \
+         mass, which covers everything below it|assumed|unknown|not_applicable), mass_source (where its declared masses came from; \
+         JSON only, not a CSV column), bom_type, files (empty), components, \
          properties, children?: [{…, unit, make_or_buy}]}] sorted by part number with digits read as numbers (PN-2 before PN-10), \
          total_occurrences (children included), total_mass_g (rows' mass × count; null when a row is unknown), known_mass_g, \
          unknown_mass_rows: [item], conflicts: [{part_number, rows: [item], children?: [item], components, differs: \
          [description|revision|material|finish|process|mass|properties|contents|geometry|bom_type] (never empty)}] (a part number \
          that different parts share, or one part on rows of different bom_types or kits, with group_children the kits' parts \
          too; empty when none), warnings: [{code: \
-         part_number_conflict|material_none|material_generic|material_mixed|material_property_mismatch|finish_missing|\
-         process_missing|finish_property_mismatch|process_property_mismatch|mass_unknown|mass_assumed, rows: [item], components, \
-         bodies}]. A row that stands for a subassembly (top level, folded, purchased or inseparable) weighs every body below it, \
+         part_number_conflict|material_none|material_generic|material_mixed|material_grade_unreviewed (a grade typed in)|\
+         material_property_mismatch (the free property material names neither the material nor the grade of the bodies, in any case)|\
+         material_process_mismatch (a library grade made by other processes only)|finish_missing|\
+         process_missing|finish_property_mismatch|process_property_mismatch|mass_unknown|mass_assumed|mass_declared_mismatch (a \
+         linked design declares a standard size at another value: those bodies' row is unknown)|mass_declared_on_make (a made part \
+         keeps a declared mass it does not use)|mass_declared_nested (a declared mass inside a bought part with one: not counted), \
+         rows: [item], components, bodies, details?: [text]}]. Bought parts with one part number are one part only with equal \
+         declared masses (else differs has mass). A row that stands for a subassembly (top level, folded, purchased or inseparable) weighs every body below it, \
          known as its least known body. The CSV starts with a UTF-8 byte order mark and has every column, today's six first, then \
          prop:<name> per free property; a field that starts with =, +, -, @, a tab or a carriage return is written after a '",
         ),
@@ -147,6 +223,8 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     }
     out.insert("metadata".into(), json!(m));
     out.insert("properties".into(), properties);
+    out.insert("part_material".into(), part_material::record_json(s, id));
+    out.insert("declared_mass".into(), declared_mass::record_json(s, id));
     Ok(Value::Object(out))
 }
 
@@ -458,6 +536,8 @@ struct Facts {
     /// What the definitions placed below it ([`Contents`]) are called, each once, sorted: a
     /// subassembly whose screw has another part number or finish is another part.
     contents: Vec<Named>,
+    /// The declared mass it weighs by, when it is a bought part with one.
+    mass: Option<f64>,
 }
 
 /// A definition's part number, description, revision, finish, process and free properties.
@@ -507,6 +587,8 @@ struct Parts<'a> {
     shapes: BTreeMap<u64, Option<Vec<(BodyMeasure, BodyScope)>>>,
     /// Each definition's own bodies as a row reads them.
     own: HashMap<u64, Vec<BodyFacts>>,
+    /// The design's declared masses.
+    declared: Declarations,
 }
 
 /// One body as a row reads it.
@@ -515,6 +597,10 @@ struct BodyFacts {
     name: String,
     /// Its material as the design spells it; `None` without one.
     material: Option<String>,
+    /// Its material's grade and where the grade came from, when it has one.
+    grade: Option<(String, GradeSource)>,
+    /// The only processes its material's library grade is made by; empty when it is not tied to one.
+    processes: Vec<String>,
     /// A sheet metal body's thickness in mm.
     thickness: Option<f64>,
     /// Whether it encloses a volume: an open body (a construction surface) is not made.
@@ -522,22 +608,46 @@ struct BodyFacts {
     /// How its mass is known (`not_applicable`: an open body) and, when it is, the mass in grams.
     status: MassStatus,
     mass: Option<f64>,
+    /// Where the linked design's declared mass it carries came from.
+    source: Option<String>,
+    /// Why its mass is unknown when a linked design declares its standard size at another value.
+    mismatch: Option<String>,
 }
 
 /// `b` as a row reads it: weighed as `component.properties` weighs it (its own volume, a
 /// perforated sheet's holes taken out, at its material's density, or without a material as the
-/// session says). A closed body that cannot be measured has an unknown mass.
-fn body_facts(s: &Session, state: &ModelState, b: &ModelBody) -> BodyFacts {
+/// session says, or by the linked design's declared mass it carries). A closed body that cannot
+/// be measured has an unknown mass. What a bought part's declared mass covers is [`Parts::made`]'s.
+fn body_facts(s: &Session, state: &ModelState, declared: &Declarations, b: &ModelBody) -> BodyFacts {
     let doc = &s.doc;
-    let material = has_material(doc, &b.name).then(|| doc.body_material(&b.name));
+    let material = doc.model_body_material(b);
+    let own = material.as_deref().and_then(|m| doc.user_material(m));
+    let grade = own.and_then(|m| m.graded()).map(|(grade, source)| (grade.to_string(), source));
+    let processes = own.map(|m| m.library_processes().to_vec()).unwrap_or_default();
     let sheet = state.sheets.iter().find(|sheet| sheet.body == b.definition_name());
     let closed = encloses_volume(&b.body);
-    let mut facts =
-        BodyFacts { name: b.name.clone(), material, thickness: sheet.map(|sheet| sheet.t), closed, status: MassStatus::NotApplicable, mass: None };
+    let mut facts = BodyFacts {
+        name: b.name.clone(),
+        material,
+        grade,
+        processes,
+        thickness: sheet.map(|sheet| sheet.t),
+        closed,
+        status: MassStatus::NotApplicable,
+        mass: None,
+        source: None,
+        mismatch: None,
+    };
     if !closed {
         return facts;
     }
-    let weighing = weigh(doc, &b.name, s.unassigned_material_mass);
+    let cover = declared.cover(&[], b);
+    match &cover {
+        Cover::Carried { carried, .. } => facts.source = Some(carried.source.clone()),
+        Cover::Mismatch { link, carried, here } => facts.mismatch = Some(mismatch_text(carried, *here, doc.links.get(link).map(|l| l.path.as_str()))),
+        Cover::None | Cover::Declared { .. } => {}
+    }
+    let weighing = weigh_covered(doc, &cover, b, s.unassigned_material_mass);
     let volume = b
         .measure()
         .ok()
@@ -561,13 +671,38 @@ struct Made {
     /// Its closed bodies, each once, in the order found: an open body is not made and weighs
     /// nothing, so it says nothing of the row's material either (as `component.properties`).
     bodies: Vec<BodyFacts>,
+    /// Where its declared masses came from, each once.
+    sources: Vec<String>,
+    /// Declared parts below a declared part, whose values are not used.
+    nested: Vec<u64>,
+    /// Parts below it (or it) that keep a declared mass they do not use, as they are made.
+    on_make: Vec<u64>,
+}
+
+impl BodyFacts {
+    /// What a row calls its material: its grade when it has one, else its name.
+    fn material_label(&self) -> Option<&str> {
+        self.grade.as_ref().map(|(grade, _)| grade.as_str()).or(self.material.as_deref())
+    }
+
+    /// Whether `text` names its material, by the material's name or its grade, in any case (as
+    /// `material.adopt_property` reads it); a body without a material is named by nothing.
+    fn named_by(&self, text: &str) -> bool {
+        self.material.as_deref().is_some_and(|m| same_text(m, text)) || self.grade.as_ref().is_some_and(|(g, _)| same_text(g, text))
+    }
 }
 
 impl Made {
-    /// The different materials, sorted, `; ` between them.
+    /// The different materials, each by its grade when it has one, sorted, `; ` between them.
     fn material(&self) -> String {
-        let names: BTreeSet<&str> = self.bodies.iter().filter_map(|b| b.material.as_deref()).collect();
+        let names: BTreeSet<&str> = self.bodies.iter().filter_map(BodyFacts::material_label).collect();
         names.into_iter().collect::<Vec<_>>().join("; ")
+    }
+
+    /// Where the grades came from, each once (`library`, then `user`), `; ` between them.
+    fn grade_source(&self) -> String {
+        let sources: BTreeSet<GradeSource> = self.bodies.iter().filter_map(|b| b.grade.as_ref().map(|(_, source)| *source)).collect();
+        sources.into_iter().map(GradeSource::as_str).collect::<Vec<_>>().join("; ")
     }
 
     fn material_status(&self) -> MaterialStatus {
@@ -575,6 +710,7 @@ impl Made {
         match (with, self.bodies.len()) {
             (_, 0) => MaterialStatus::NotApplicable,
             (0, _) => MaterialStatus::NoMaterial,
+            (w, n) if w == n && self.bodies.iter().all(|b| b.grade.is_some()) => MaterialStatus::Grade,
             (w, n) if w == n => MaterialStatus::Generic,
             _ => MaterialStatus::Mixed,
         }
@@ -611,36 +747,6 @@ fn reach(ix: &Index, o: Options, id: u64) -> (bool, bool) {
         BomType::Inseparable => (true, !folded),
         _ => (folded, false),
     }
-}
-
-/// The definitions one `root` stands for, each with how many of it one `root` holds (`root`
-/// itself once): with `whole`, everything placed below it at any depth except references and
-/// what they hold (and with `apart`, purchased parts and what they hold); without, the phantoms
-/// placed in it and in them, whose own bodies count where they are placed.
-fn below(ix: &Index, root: u64, whole: bool, apart: bool, cmd: &str) -> Result<BTreeMap<u64, u64>> {
-    let mut out = BTreeMap::from([(root, 1u64)]);
-    let mut placed = 0usize;
-    let mut stack: Vec<(u64, u64, usize)> = vec![(root, 1, 0)];
-    while let Some((comp, n, depth)) = stack.pop() {
-        for child in ix.children.get(&comp).into_iter().flatten() {
-            placed += 1;
-            if depth >= MAX_DEPTH || placed > MAX_PLACEMENTS {
-                return Err(bad(cmd, format!("the assembly is deeper than {MAX_DEPTH} levels or has more than {MAX_PLACEMENTS} placements")));
-            }
-            let stands_for = match ix.bom_type(*child) {
-                BomType::Reference => false,
-                BomType::Purchased if apart => false,
-                BomType::Phantom => true,
-                _ => whole,
-            };
-            if stands_for {
-                let held = out.entry(*child).or_default();
-                *held = held.saturating_add(n);
-                stack.push((*child, n, depth + 1));
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// A body measured where `at` puts it in a definition's own frame (after the body's own offset
@@ -683,15 +789,27 @@ impl<'a> Parts<'a> {
         for o in &s.doc.occurrences {
             placed.entry(o.parent).or_default().push((o.component, o.transform));
         }
-        Parts { s, ix, state, owned, placed, facts: BTreeMap::new(), contents: HashMap::new(), shapes: BTreeMap::new(), own: HashMap::new() }
+        let declared = Declarations::new(&s.doc, &state);
+        Parts {
+            s,
+            ix,
+            state,
+            owned,
+            placed,
+            facts: BTreeMap::new(),
+            contents: HashMap::new(),
+            shapes: BTreeMap::new(),
+            own: HashMap::new(),
+            declared,
+        }
     }
 
     /// A definition's own bodies as a row reads them, each worked out once.
     fn own(&mut self, id: u64) -> &[BodyFacts] {
         if !self.own.contains_key(&id) {
-            let (s, state) = (self.s, &self.state);
+            let (s, state, declared) = (self.s, &self.state, &self.declared);
             let facts: Vec<BodyFacts> =
-                self.owned.get(&id).into_iter().flatten().filter_map(|i| state.bodies.get(*i)).map(|b| body_facts(s, state, b)).collect();
+                self.owned.get(&id).into_iter().flatten().filter_map(|i| state.bodies.get(*i)).map(|b| body_facts(s, state, declared, b)).collect();
             self.own.insert(id, facts);
         }
         self.own.get(&id).map(Vec::as_slice).unwrap_or_default()
@@ -733,33 +851,108 @@ impl<'a> Parts<'a> {
     }
 
     /// What a row of `components` is made of and weighs. One of it weighs what the first of them
-    /// stands for (they are one part), known as the least known body of any of them.
+    /// stands for (they are one part), known as the least known body of any of them. A bought
+    /// part with a declared mass weighs that, for everything below it: the bodies it covers add
+    /// nothing, and a value declared inside it is not counted.
     fn made(&mut self, ix: &Index, o: Options, components: &[u64], cmd: &str) -> Result<Made> {
-        let mut made = Made { mass: None, status: MassStatus::NotApplicable, bodies: Vec::new() };
+        let mut made =
+            Made { mass: None, status: MassStatus::NotApplicable, bodies: Vec::new(), sources: Vec::new(), nested: Vec::new(), on_make: Vec::new() };
         let mut seen: HashSet<String> = HashSet::new();
         for (i, id) in components.iter().enumerate() {
             let (whole, apart) = reach(ix, o, *id);
             let mut mass = 0.0;
-            for (k, n) in below(ix, *id, whole, apart, cmd)? {
+            for ((k, by), n) in self.below_declared(ix, *id, whole, apart, cmd)? {
+                // A declared mass that cannot be spread over the closed bodies it covers leaves
+                // them, and so the part, unknown, as every other reader has them.
+                let unspread = by.is_some_and(|by| self.declared.volume_below(by) > 0.0 && self.declared.density(by).is_none());
+                match self.declared.of(k) {
+                    Some(_) if by == Some(k) && unspread => made.status = MassStatus::Unknown,
+                    Some(d) if by == Some(k) => {
+                        made.status = made.status.max(MassStatus::Declared);
+                        mass += d.mass_g * n as f64;
+                        if !made.sources.contains(&d.source) {
+                            made.sources.push(d.source.clone());
+                        }
+                    }
+                    Some(_) if !made.nested.contains(&k) => made.nested.push(k),
+                    _ => {}
+                }
+                if self.declared.on_make().contains(&k) && !made.on_make.contains(&k) {
+                    made.on_make.push(k);
+                }
+                let covered = by.is_some();
+                let mut carried_inside = false;
                 for b in self.own(k) {
+                    if b.closed && seen.insert(b.name.clone()) {
+                        let mut kept = b.clone();
+                        if covered {
+                            kept.status = if unspread { MassStatus::Unknown } else { MassStatus::Declared };
+                        }
+                        made.bodies.push(kept);
+                    }
+                    if covered {
+                        carried_inside |= b.source.is_some() || b.mismatch.is_some();
+                        continue;
+                    }
                     made.status = made.status.max(b.status);
                     mass += b.mass.unwrap_or_default() * n as f64;
-                    if b.closed && seen.insert(b.name.clone()) {
-                        made.bodies.push(b.clone());
+                    if let Some(source) = &b.source
+                        && !made.sources.contains(source)
+                    {
+                        made.sources.push(source.clone());
                     }
+                }
+                // A linked design's declarations inside a declared part are not counted either.
+                if carried_inside && !made.nested.contains(&k) {
+                    made.nested.push(k);
                 }
             }
             if i == 0 {
                 made.mass = Some(mass);
             }
         }
-        if !matches!(made.status, MassStatus::Measured | MassStatus::Assumed) {
+        if !matches!(made.status, MassStatus::Measured | MassStatus::Assumed | MassStatus::Declared) {
             made.mass = None;
         }
         if made.mass.is_some_and(|m| !m.is_finite()) {
             return Err(bad(cmd, "a row's mass exceeds the supported numeric range"));
         }
         Ok(made)
+    }
+
+    /// The definitions one `root` stands for, each with how many of it one `root` holds (`root`
+    /// itself once): with `whole`, everything placed below it at any depth except references and
+    /// what they hold (and with `apart`, purchased parts and what they hold); without, the phantoms
+    /// placed in it and in them, whose own bodies count where they are placed. Each comes with the
+    /// outermost declared bought part it is below (or is), from `root` down, which covers its
+    /// bodies; a definition both below a declared part and outside one is counted under each.
+    fn below_declared(&self, ix: &Index, root: u64, whole: bool, apart: bool, cmd: &str) -> Result<BTreeMap<(u64, Option<u64>), u64>> {
+        let by = |c: u64, outer: Option<u64>| outer.or_else(|| self.declared.of(c).map(|d| d.component));
+        let first = by(root, None);
+        let mut out = BTreeMap::from([((root, first), 1u64)]);
+        let mut placed = 0usize;
+        let mut stack: Vec<(u64, u64, usize, Option<u64>)> = vec![(root, 1, 0, first)];
+        while let Some((comp, n, depth, outer)) = stack.pop() {
+            for child in ix.children.get(&comp).into_iter().flatten() {
+                placed += 1;
+                if depth >= MAX_DEPTH || placed > MAX_PLACEMENTS {
+                    return Err(bad(cmd, format!("the assembly is deeper than {MAX_DEPTH} levels or has more than {MAX_PLACEMENTS} placements")));
+                }
+                let stands_for = match ix.bom_type(*child) {
+                    BomType::Reference => false,
+                    BomType::Purchased if apart => false,
+                    BomType::Phantom => true,
+                    _ => whole,
+                };
+                if stands_for {
+                    let inner = by(*child, outer);
+                    let held = out.entry((*child, inner)).or_default();
+                    *held = held.saturating_add(n);
+                    stack.push((*child, n, depth + 1, inner));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Two definitions' facts, each worked out once.
@@ -781,12 +974,8 @@ impl<'a> Parts<'a> {
         let mut contents: Vec<Named> = found.into_iter().flat_map(|c| &c.placed).map(|c| named(s, *c)).collect();
         contents.sort();
         contents.dedup();
-        let material = |i: &usize| {
-            state.bodies.get(*i).map(|b| match s.doc.materials.get(&b.name).map(|m| s.doc.material_name(m).unwrap_or_else(|| m.trim().to_string())) {
-                Some(m) if !m.eq_ignore_ascii_case(DEFAULT_MATERIAL) => m,
-                _ => String::new(),
-            })
-        };
+        // What each body is made of: its own material, else its part material.
+        let material = |i: &usize| state.bodies.get(*i).map(|b| s.doc.model_body_material(b).unwrap_or_default());
         let mut materials: Vec<String> = bodies.iter().filter_map(|(i, _, _)| material(i)).collect();
         materials.sort();
         let mut held: Vec<String> = bodies.iter().filter(|(_, _, scope)| *scope != BodyScope::Own).filter_map(|(i, _, _)| material(i)).collect();
@@ -804,6 +993,7 @@ impl<'a> Parts<'a> {
             finish: text(Metadata::finish),
             process: text(Metadata::process),
             properties,
+            mass: self.declared.of(id).map(|d| d.mass_g),
             contents,
         }
     }
@@ -865,8 +1055,7 @@ impl<'a> Parts<'a> {
     /// of its own (`one`), only what tells those rows apart: what its contents are made of, their
     /// bill of materials types, what they are called and their geometry. Bill of materials types
     /// differ when the definitions' own do, or when both hold parts and the types of those differ
-    /// (a kit and a part alone differ in contents, not type). A declared mass is not kept yet, so
-    /// `mass` never differs.
+    /// (a kit and a part alone differ in contents, not type).
     fn differs(&mut self, a: u64, b: u64, one: bool) -> Vec<&'static str> {
         let mut out = Vec::new();
         let same_geometry = self.same_shape(a, b, false);
@@ -891,6 +1080,7 @@ impl<'a> Parts<'a> {
                 ("material", materials),
                 ("finish", one || x.finish == y.finish),
                 ("process", one || x.process == y.process),
+                ("mass", one || x.mass == y.mass),
                 ("properties", one || x.properties == y.properties),
             ];
             for (field, same) in fields {
@@ -1362,6 +1552,9 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     // Each problem once, with every row it concerns, in the order of its code (and the bodies it
     // names so far).
     let mut found: BTreeMap<BomWarningCode, (BomWarning, HashSet<String>)> = BTreeMap::new();
+    // What a declared-mass warning adds to its rows' components (the inner parts it names) and its
+    // details, merged in after the rows.
+    let mut declared: BTreeMap<BomWarningCode, (Vec<u64>, Vec<String>)> = BTreeMap::new();
     for (i, r) in found_rows.into_iter().enumerate() {
         stopped(cmd)?;
         let item = i + 1;
@@ -1401,9 +1594,9 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
         let made = parts.made(&ix, o, &r.components, cmd)?;
         let make_or_buy = make_or_buy(s, r.bom_type, &r.components);
         let mut note = |code: BomWarningCode, bodies: Vec<String>| {
-            let (w, named) = found
-                .entry(code)
-                .or_insert_with(|| (BomWarning { code, rows: Vec::new(), components: Vec::new(), bodies: Vec::new() }, HashSet::new()));
+            let (w, named) = found.entry(code).or_insert_with(|| {
+                (BomWarning { code, rows: Vec::new(), components: Vec::new(), bodies: Vec::new(), details: Vec::new() }, HashSet::new())
+            });
             w.rows.push(item);
             w.components.extend(&r.components);
             for b in bodies {
@@ -1416,17 +1609,24 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
         let material_status = made.material_status();
         match material_status {
             MaterialStatus::NoMaterial => note(BomWarningCode::MaterialNone, made.names(|b| b.material.is_none())),
-            MaterialStatus::Generic => note(BomWarningCode::MaterialGeneric, made.names(|b| b.material.is_some())),
+            MaterialStatus::Generic => note(BomWarningCode::MaterialGeneric, made.names(|b| b.material.is_some() && b.grade.is_none())),
             MaterialStatus::Mixed => note(BomWarningCode::MaterialMixed, made.names(|b| b.material.is_none())),
-            MaterialStatus::NotApplicable => {}
+            MaterialStatus::Grade | MaterialStatus::NotApplicable => {}
+        }
+        // A grade typed in, not taken from the reviewed grade library.
+        let unreviewed = made.names(|b| b.grade.as_ref().is_some_and(|(_, source)| *source == GradeSource::User));
+        if !unreviewed.is_empty() {
+            note(BomWarningCode::MaterialGradeUnreviewed, unreviewed);
         }
         // A free property's value, when it has one.
         let free = |key: &str| r.properties.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
-        // The free property `material` names what the part should be made of: its bodies must be.
-        if let Some(named) = free("material")
-            && !same_text(named, &material)
-        {
-            note(BomWarningCode::MaterialPropertyMismatch, made.names(|b| b.material.as_deref().is_none_or(|m| !same_text(m, named))));
+        // The free property `material` names what the part should be made of: every body with a
+        // material must be made of it, named by the material's name or its grade, and one must be.
+        if let Some(named) = free("material") {
+            let mut with_material = made.bodies.iter().filter(|b| b.material.is_some()).peekable();
+            if with_material.peek().is_none() || with_material.any(|b| !b.named_by(named)) {
+                note(BomWarningCode::MaterialPropertyMismatch, made.names(|b| !b.named_by(named)));
+            }
         }
         // The part property counts; a free property of that name fills it when it is empty.
         let [finish, process] = [
@@ -1444,10 +1644,47 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             }
             value
         });
+        // A library grade made by some processes only (a laser-sintering powder), on a part made
+        // by another; an empty process is `process_missing`'s.
+        if !process.trim().is_empty() {
+            let other = made.names(|b| !b.processes.is_empty() && !b.processes.iter().any(|p| same_text(p, &process)));
+            if !other.is_empty() {
+                note(BomWarningCode::MaterialProcessMismatch, other);
+            }
+        }
+        // A body a linked design's contradicted declaration leaves unknown is that warning's.
+        let mismatched: Vec<(String, String)> = made
+            .bodies
+            .iter()
+            .filter_map(|b| b.mismatch.as_ref().filter(|_| b.status == MassStatus::Unknown).map(|m| (b.name.clone(), m.clone())))
+            .collect();
         match made.status {
-            MassStatus::Unknown => note(BomWarningCode::MassUnknown, made.names(|b| b.status == MassStatus::Unknown)),
+            MassStatus::Unknown => {
+                let unknown = made.names(|b| b.status == MassStatus::Unknown && b.mismatch.is_none());
+                if !unknown.is_empty() || mismatched.is_empty() {
+                    note(BomWarningCode::MassUnknown, unknown);
+                }
+            }
             MassStatus::Assumed => note(BomWarningCode::MassAssumed, made.names(|b| b.status == MassStatus::Assumed)),
-            MassStatus::Measured | MassStatus::NotApplicable => {}
+            MassStatus::Measured | MassStatus::Declared | MassStatus::NotApplicable => {}
+        }
+        if !mismatched.is_empty() {
+            note(BomWarningCode::MassDeclaredMismatch, mismatched.iter().map(|(b, _)| b.clone()).collect());
+            let details = &mut declared.entry(BomWarningCode::MassDeclaredMismatch).or_default().1;
+            for (body, text) in &mismatched {
+                let text = format!("{body}: {text}");
+                if !details.contains(&text) {
+                    details.push(text);
+                }
+            }
+        }
+        if !made.nested.is_empty() {
+            note(BomWarningCode::MassDeclaredNested, Vec::new());
+            declared.entry(BomWarningCode::MassDeclaredNested).or_default().0.extend(&made.nested);
+        }
+        if !made.on_make.is_empty() {
+            note(BomWarningCode::MassDeclaredOnMake, Vec::new());
+            declared.entry(BomWarningCode::MassDeclaredOnMake).or_default().0.extend(&made.on_make);
         }
         rows.push(BomRow {
             item,
@@ -1460,12 +1697,13 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             make_or_buy,
             process,
             material,
-            grade_source: String::new(),
+            grade_source: made.grade_source(),
             material_status,
             thickness_mm: made.thickness(),
             finish,
             mass_g: made.mass,
             mass_status: made.status,
+            mass_source: made.sources.join("; "),
             bom_type: r.bom_type.as_str().to_string(),
             files: Vec::new(),
             components: r.components,
@@ -1473,13 +1711,29 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             children,
         });
     }
+    for (code, (components, details)) in declared {
+        if let Some((w, _)) = found.get_mut(&code) {
+            for c in components {
+                if !w.components.contains(&c) {
+                    w.components.push(c);
+                }
+            }
+            w.details = details;
+        }
+    }
     stopped(cmd)?;
     // The kits' parts are compared with each other and with the rows.
     let conflicts = conflicts(&mut parts, &rows, &kit_keys, &kit_parts, &same, cmd)?;
     stopped(cmd)?;
     let mut warnings: Vec<BomWarning> = conflicts
         .iter()
-        .map(|c| BomWarning { code: BomWarningCode::PartNumberConflict, rows: c.rows.clone(), components: c.components.clone(), bodies: Vec::new() })
+        .map(|c| BomWarning {
+            code: BomWarningCode::PartNumberConflict,
+            rows: c.rows.clone(),
+            components: c.components.clone(),
+            bodies: Vec::new(),
+            details: Vec::new(),
+        })
         .collect();
     warnings.extend(found.into_values().map(|(w, _)| w));
     // Each row's mass times its count: a total only when every row's mass is known.

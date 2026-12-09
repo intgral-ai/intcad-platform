@@ -675,3 +675,46 @@ fn urdf_weighs_a_body_without_a_material_at_the_default_density_and_lists_it() {
     assert!(near(mass("B"), 1000.0 * solidcraft_doc::DEFAULT_DENSITY * 1e-6), "{:?}", mass("B"));
     assert!(near(mass("A"), 0.0027), "{:?}", mass("A"));
 }
+
+/// A link whose body follows its part's material weighs that material, and nothing is assumed.
+#[test]
+fn urdf_weighs_a_body_by_its_parts_material() {
+    let mut s = two_cubes();
+    run(&mut s, "component.material.set", json!({"component": "A", "material": "Aluminum"}));
+    run(&mut s, "component.material.set", json!({"component": "B", "material": "Steel"}));
+    let d = temp("part-material");
+    let r = run(&mut s, "file.export", json!({"path": d.join("cubes.urdf").to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(r["assumed_material"], json!([]), "{r}");
+    let p = package(&s);
+    let mass = |link: &str| p.model.links.iter().find(|l| l.name == link).and_then(|l| l.inertial).map(|i| i.mass);
+    let near = |m: Option<f64>, want: f64| m.is_some_and(|m| (m - want).abs() < 1e-12);
+    assert!(near(mass("A"), 0.0027), "{:?}", mass("A"));
+    assert!(near(mass("B"), 0.00785), "{:?}", mass("B"));
+}
+
+/// A bought part's link weighs its declared mass and is not assumed; a bought part declared
+/// without closed bodies has no link mass to give and is listed in `not_in_dynamics`.
+#[test]
+fn urdf_weighs_a_bought_part_by_its_declared_mass() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Kit"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.material.set", json!({"component": "A", "material": "Aluminum"}));
+    for name in ["B", "Kit"] {
+        run(&mut s, "component.metadata.set", json!({"component": name, "bom_type": "purchased"}));
+    }
+    run(&mut s, "component.mass.set", json!({"component": "B", "mass_g": 3.1, "source": "datasheet"}));
+    run(&mut s, "component.mass.set", json!({"component": "Kit", "mass_g": 5, "source": "kit label"}));
+    let d = temp("declared-mass");
+    let r = run(&mut s, "file.export", json!({"path": d.join("cubes.urdf").to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(r["assumed_material"], json!([]), "{r}");
+    assert_eq!(r["not_in_dynamics"], json!(["Kit"]), "{r}");
+    let p = package(&s);
+    let mass = |link: &str| p.model.links.iter().find(|l| l.name == link).and_then(|l| l.inertial).map(|i| i.mass);
+    let near = |m: Option<f64>, want: f64| m.is_some_and(|m| (m - want).abs() < 1e-12);
+    assert!(near(mass("B"), 0.0031), "{:?}", mass("B"));
+    assert!(near(mass("A"), 0.0027), "{:?}", mass("A"));
+}

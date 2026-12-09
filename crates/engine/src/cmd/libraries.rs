@@ -6,7 +6,8 @@ use crate::schema::libraries::{
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session, params::bad};
 use serde_json::{Value, json};
-use solidcraft_io::catalog::{Catalog, Definition};
+use solidcraft_doc::GradeSource;
+use solidcraft_io::catalog::{Catalog, Definition, LibraryMaterial};
 
 const INSPECT_CONTRACT: TypedContract<LibraryInspectParams> = TypedContract::new();
 const EXPORT_CONTRACT: TypedContract<LibraryExportParams> = TypedContract::new();
@@ -20,11 +21,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.export", "Export Design Library", crate::checked!("library.export", export)).icon("export").noundo().doc_only()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<LibraryExported>)
-        .params("path: .json; id? (default user.local), name?, provenance?, overwrite? false, format? solidcraft-library/2 (default) | solidcraft-library/1 (refuses PBR/cards). Copies assigned looks and design-local physical definitions; never changes the design"),
+        .params("path: .json; id? (default user.local), name?, provenance?, overwrite? false, format? solidcraft-library/2 (default) | solidcraft-library/1 (refuses PBR/cards/grades). Copies assigned looks and design-local physical definitions, with each material's grade, grade_source, library and processes; never changes the design"),
     CommandSpec::new("library.apply", "Apply Local Library Entry", crate::checked!("library.apply", apply)).icon("import").enabled(super::not_in_sketch)
         .contract(&APPLY_CONTRACT)
         .output(output_schema_for::<LibraryApplied>)
-        .params("path, entry: qualified ID, revision: exact content SHA-256; targets?: {bodies?, faces?: [{body,point}], components?}; name?: physical material name on import. Copies values in one undo step; material conflicts are explicit"),
+        .params("path, entry: qualified ID, revision: exact content SHA-256; targets?: {bodies?, faces?: [{body,point}], components?}; name?: physical material name on import. Copies values (a material's grade, grade_source, library and processes too) in one undo step; material conflicts are explicit, and a material whose grade_source is library must match the grade library's grade"),
 ];
 
 impl LibraryTargets {
@@ -127,6 +128,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             if request.targets.bodies.iter().any(|body| s.model.state().body(body).is_none()) {
                 return Err(bad(cmd, "physical material targets must name existing bodies"));
             }
+            reviewed(material)?;
             let wanted = request.name.as_deref().unwrap_or(&material.name).trim();
             if wanted.is_empty() || wanted.len() > 128 || wanted.chars().any(char::is_control) {
                 return Err(bad(cmd, "invalid physical material name"));
@@ -159,6 +161,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                     .find(|m| m.name == name)
                     .ok_or_else(|| bad(cmd, "imported physical material is missing"))?;
                 imported.appearance = copy.appearance.clone();
+                // material.create takes a grade as typed in; the file says where its grade came from.
+                imported.grade.clone_from(&copy.grade);
+                imported.grade_source = copy.grade_source;
+                imported.library.clone_from(&copy.library);
+                imported.processes.clone_from(&copy.processes);
                 false
             };
             if !request.targets.bodies.is_empty() {
@@ -168,6 +175,41 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     reply(cmd, LibraryApplied { entry: entry.id.clone(), revision: entry.revision.clone(), copied: true, result, param_warnings: Vec::new() })
+}
+
+/// Whether this build's grade library has the grade a material says it is the library's (its
+/// `library` entry, else its grade), unchanged: the same grade, density and processes. An error
+/// only when the grade library cannot be read.
+pub(crate) fn library_confirms(grade: Option<&str>, library: Option<&str>, density: f64, processes: &[String]) -> solidcraft_doc::Result<bool> {
+    let named = library.or(grade).unwrap_or_default();
+    Ok(solidcraft_doc::material_grades::grade(named)?.is_some_and(|g| {
+        grade.is_some_and(|m| m.eq_ignore_ascii_case(&g.grade))
+            && solidcraft_doc::material_grades::same_density(density, g.density_g_cm3)
+            && processes == g.processes.as_slice()
+    }))
+}
+
+/// A library material whose grade says it is the grade library's must be that grade, unchanged:
+/// the same grade, density and processes. Anything else in a file is the user's to say.
+fn reviewed(material: &LibraryMaterial) -> Result<()> {
+    let cmd = "library.apply";
+    if material.grade_source != Some(GradeSource::Library) {
+        return Ok(());
+    }
+    let matches = library_confirms(material.grade.as_deref(), material.library.as_deref(), material.density_g_cm3, &material.processes)
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    if matches {
+        return Ok(());
+    }
+    Err(bad(
+        cmd,
+        format!(
+            "material `{}` says its grade `{}` is the grade library's, but this build's grade library has no such grade or gives it another \
+             density or processes: set its grade_source to user in the file, or use the library grade with material.assign and acknowledge_reference",
+            material.name,
+            material.grade.as_deref().unwrap_or_default()
+        ),
+    ))
 }
 
 #[cfg(test)]

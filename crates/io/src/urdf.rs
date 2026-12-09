@@ -13,10 +13,10 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use solidcore_record::Vec3;
+use solidcraft_doc::declared_mass::{Cover, Declarations, mismatch_text};
 use solidcraft_doc::joints::{self, Joint, JointKind};
 use solidcraft_doc::{
-    DEFAULT_DENSITY, DEFAULT_MATERIAL, Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, apply_point,
-    mat_inverse, mat_mul,
+    DEFAULT_DENSITY, Document, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, apply_point, mat_inverse, mat_mul,
 };
 use solidcraft_geom::Mesh;
 
@@ -50,6 +50,9 @@ pub struct UrdfPackage {
     /// Closed bodies without a material, weighed at the default material's density because a
     /// link needs a mass (each listed once, in the order met). A warning names them too.
     pub assumed_material: Vec<String>,
+    /// Bought parts with a declared mass and no closed body to carry it, by name: their links
+    /// carry no part of it. A warning names them too.
+    pub not_in_dynamics: Vec<String>,
 }
 
 /// The robot before serialisation (lengths in mm): tests compose it to check the kinematics.
@@ -227,8 +230,19 @@ fn parts(doc: &Document, st: &ModelState, stem: &str, names: &mut Names, out: &m
     let mut used: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.component).collect();
     used.insert(0);
     let mut parts = BTreeMap::new();
+    let declared = Declarations::new(doc, st);
+    // Declared parts with closed bodies their declared mass cannot be spread over.
+    let mut unspread: Vec<String> = Vec::new();
     for c in used {
         let label = if c == 0 { "base".to_string() } else { doc.components.iter().find(|x| x.id == c).map(|x| x.name.clone()).unwrap_or_default() };
+        // Each definition is weighed at its first placement, as its link is placed.
+        let chain = declared.chain(0, &doc.first_path(c));
+        if declared.outermost(&chain).is_some_and(|d| d.component == c) && declared.density(c).is_none() {
+            out.not_in_dynamics.push(label.clone());
+            if declared.volume_below(c) > 0.0 {
+                unspread.push(label.clone());
+            }
+        }
         let (mut visual, mut collision) = (Mesh::default(), Mesh::default());
         let (mut masses, mut color, mut open) = (Vec::new(), None, false);
         for b in st.bodies.iter().filter(|b| doc.model_body_component(b) == c) {
@@ -245,14 +259,40 @@ fn parts(doc: &Document, st: &ModelState, stem: &str, names: &mut Names, out: &m
             append(&mut visual, &welded);
             match welded.mass_properties() {
                 Some(mp) => {
-                    // A body without a material weighs at the default material's density (its
-                    // mass is not known, but a link needs one), and is listed as assumed.
-                    if doc.body_material(&b.name).eq_ignore_ascii_case(DEFAULT_MATERIAL) && !out.assumed_material.contains(&b.name) {
-                        out.assumed_material.push(b.name.clone());
+                    let cover = declared.cover(&chain, b);
+                    if let Cover::Mismatch { link, carried, here } = cover {
+                        let file = doc.links.get(&link).map(|l| l.path.as_str());
+                        out.warnings.push(format!("mass_declared_mismatch: body `{}`: {}", b.name, mismatch_text(carried, here, file)));
                     }
-                    // g/cm³ to kg/mm³.
-                    let rho = doc.density(&b.name) * 1e-6;
-                    masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|r| r.map(|x| x * rho))));
+                    let rho = match cover {
+                        // A declared mass spread at one density over the exact volume (kg/mm³), the
+                        // mesh giving only how that mass spreads.
+                        Cover::Declared { density: Some(density), .. } | Cover::Carried { density: Some(density), .. } => {
+                            let volume = b.measure().map(|m| m.volume).ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(mp.volume);
+                            Some(if mp.volume > 0.0 { density * 1e-6 * volume / mp.volume } else { 0.0 })
+                        }
+                        // A declared mass that cannot be spread over it leaves its mass unknown:
+                        // its link carries none of it, never its material's.
+                        Cover::Declared { density: None, .. } | Cover::Carried { density: None, .. } => None,
+                        // A body's material is its own, else its part's. A body without one weighs
+                        // at the default material's density (its mass is not known, but a link
+                        // needs one), and is listed as assumed.
+                        _ => {
+                            let material = doc.model_body_material(b);
+                            if material.is_none() && !out.assumed_material.contains(&b.name) {
+                                out.assumed_material.push(b.name.clone());
+                            }
+                            // g/cm³ to kg/mm³.
+                            Some(material.as_deref().and_then(|m| doc.material_density(m)).unwrap_or(DEFAULT_DENSITY) * 1e-6)
+                        }
+                    };
+                    match rho {
+                        Some(rho) => masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|r| r.map(|x| x * rho)))),
+                        None => out.warnings.push(format!(
+                            "body `{}`: the declared mass that covers it cannot be spread over it, so its mass is unknown: its link carries none of it",
+                            b.name
+                        )),
+                    }
                     append(&mut collision, &welded);
                 }
                 None => {
@@ -284,6 +324,15 @@ fn parts(doc: &Document, st: &ModelState, stem: &str, names: &mut Names, out: &m
         }
         out.warnings
             .push(format!("no material assigned, so the mass is assumed at the default density ({DEFAULT_DENSITY} g/cm³): {}", names.join(", ")));
+    }
+    for name in &out.not_in_dynamics {
+        if unspread.contains(name) {
+            out.warnings.push(format!(
+                "`{name}` is bought with a declared mass that cannot be spread over its closed bodies: their mass is unknown and its link carries none of it"
+            ));
+        } else {
+            out.warnings.push(format!("`{name}` is bought with a declared mass but has no closed body to carry it: its link carries none of it"));
+        }
     }
     Ok(parts)
 }
@@ -542,8 +591,14 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
         return Err(IoError::Invalid("`mesh_prefix` has a character XML cannot hold".into()));
     }
     let mut names = Names::default();
-    let mut out =
-        UrdfPackage { xml: String::new(), meshes: Vec::new(), model: UrdfModel::default(), warnings: Vec::new(), assumed_material: Vec::new() };
+    let mut out = UrdfPackage {
+        xml: String::new(),
+        meshes: Vec::new(),
+        model: UrdfModel::default(),
+        warnings: Vec::new(),
+        assumed_material: Vec::new(),
+        not_in_dynamics: Vec::new(),
+    };
     let base = names.take("base_link");
     let robot = sanitise(stem, false);
     let parts = parts(doc, st, stem, &mut names, &mut out)?;

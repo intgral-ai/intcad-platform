@@ -168,12 +168,14 @@ pub enum MakeOrBuy {
     Buy,
 }
 
-/// Whether every body of a row has a material.
+/// Whether every body of a row has a material, and every material a grade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialStatus {
-    /// Every body has a material, and at least one material has no grade (no material has a
-    /// grade yet).
+    /// Every body has a material, and every material has a grade (one or several grades).
+    Grade,
+    /// Every body has a material, and at least one material has no grade (a built-in material,
+    /// or a design material without one).
     Generic,
     /// No body has a material.
     #[serde(rename = "none")]
@@ -203,12 +205,15 @@ pub struct BomRow {
     /// How it is made: the part property `process`, or when that is empty a free property
     /// `process`.
     pub process: String,
-    /// Its bodies' materials as assigned, `; ` between different ones (a subassembly row: every
-    /// body in it); empty when none has one.
+    /// Its bodies' materials (each body's own, else its part material), each by its grade when it
+    /// has one and else by its name, `; ` between different ones (a subassembly row: every body
+    /// in it); empty when none has one.
     pub material: String,
-    /// Where a grade came from; empty, as no material has a grade yet.
+    /// Where those grades came from: `library` (the reviewed grade library) or `user` (typed in
+    /// by a person or an agent, not reviewed), `; ` between them; empty when no material has a
+    /// grade.
     pub grade_source: String,
-    /// `generic`, `none`, `mixed` or `not_applicable` (no bodies).
+    /// `grade`, `generic`, `none`, `mixed` or `not_applicable` (no bodies).
     pub material_status: MaterialStatus,
     /// The thickness of its sheet metal bodies in mm, `; ` between different ones; empty when it
     /// has none.
@@ -219,9 +224,13 @@ pub struct BomRow {
     /// What one weighs, in grams: its bodies, or for a row that stands for a subassembly every
     /// body below it; `null` when that is unknown or it has no closed body.
     pub mass_g: Option<f64>,
-    /// How `mass_g` is known, as its least known body: `measured`, `assumed` (weighed at the
-    /// default density), `unknown`, or `not_applicable` (no closed body).
+    /// How `mass_g` is known, as its least known body: `measured`, `declared` (a bought part's
+    /// declared mass, which covers every body below it), `assumed` (weighed at the default
+    /// density), `unknown`, or `not_applicable` (no closed body).
     pub mass_status: MassStatus,
+    /// Where its declared masses came from, `; ` between different ones; empty when none is
+    /// declared. In the reply and the JSON file: the CSV keeps its columns.
+    pub mass_source: String,
     /// `normal`, `purchased` or `inseparable`.
     pub bom_type: String,
     /// Its files in a release package; empty, as there is none yet.
@@ -272,13 +281,20 @@ pub enum BomWarningCode {
     PartNumberConflict,
     /// No body of the row has a material.
     MaterialNone,
-    /// Every body has a material without a grade.
+    /// Every body has a material, and some materials have no grade: the bodies whose material
+    /// has none.
     MaterialGeneric,
     /// Some bodies have a material and some do not.
     MaterialMixed,
-    /// The free property `material` names another material than its bodies have (or they have
-    /// none).
+    /// A body's material has a grade typed in by a person or an agent, not taken from the
+    /// reviewed grade library. It does not stop a release.
+    MaterialGradeUnreviewed,
+    /// The free property `material` names another material than its bodies have (neither a
+    /// material's name nor its grade, in any case), or they have none.
     MaterialPropertyMismatch,
+    /// A body's material is a library grade made by some processes only (a laser-sintering
+    /// powder), and the row's process is none of them.
+    MaterialProcessMismatch,
     /// A made part without a finish.
     FinishMissing,
     /// A made part without a process.
@@ -291,6 +307,15 @@ pub enum BomWarningCode {
     MassUnknown,
     /// A body has no material, so the row's mass is assumed at the default density.
     MassAssumed,
+    /// A linked design declares a standard size at another value than this design does: the
+    /// bodies it covers have no mass anyone can trust, so the row's mass is unknown. `details`
+    /// names the size and both values.
+    MassDeclaredMismatch,
+    /// A definition keeps a declared mass but is made (not purchased): the value is not used.
+    MassDeclaredOnMake,
+    /// A declared mass inside a bought part that has one (`components` names the inner ones): only
+    /// the outer value counts.
+    MassDeclaredNested,
 }
 
 /// One problem and where it is.
@@ -303,6 +328,10 @@ pub struct BomWarning {
     pub components: Vec<u64>,
     /// The bodies concerned, by name (empty when it concerns the rows as a whole).
     pub bodies: Vec<String>,
+    /// What a person needs to settle it, when the code alone does not say (the values that
+    /// differ); left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
 }
 
 /// A part placed inside a row's component, with `group_children`.
@@ -322,6 +351,188 @@ pub struct BomChild {
     /// `EA`.
     pub unit: String,
     pub make_or_buy: MakeOrBuy,
+}
+
+/// `component.material.set`: what a definition's bodies are made of unless a body has a
+/// material of its own.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PartMaterialParams {
+    /// The component, by id or name; 0 or `root`: the design's own bodies.
+    #[serde(default, deserialize_with = "component")]
+    #[schemars(schema_with = "component_schema")]
+    pub component: Option<String>,
+    /// The material's name: built-in, the design's own, or a grade of the grade library, looked up
+    /// in that order; `null` (or `Default`) clears the part material.
+    #[serde(default, deserialize_with = "material")]
+    pub material: Option<String>,
+    /// `true` adds a grade of the grade library the design does not have yet as a design
+    /// material, as `material.assign` does; without it that first use is refused.
+    #[serde(default, deserialize_with = "acknowledge_reference")]
+    pub acknowledge_reference: Option<bool>,
+}
+
+/// `material.adopt_property`: a component's free property `material` made its part material.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AdoptPropertyParams {
+    /// The component, by id or name.
+    #[serde(default, deserialize_with = "component")]
+    #[schemars(schema_with = "component_schema")]
+    pub component: Option<String>,
+    /// `true` when the property names a grade of the grade library the design does not have yet.
+    #[serde(default, deserialize_with = "acknowledge_reference")]
+    pub acknowledge_reference: Option<bool>,
+}
+
+/// What `component.material.set` says of a `material` it cannot read.
+pub(crate) const PART_MATERIAL_TEXT: &str = "`material` must be a material name, or null to clear the part material";
+
+/// What a command says of an `acknowledge_reference` it cannot read.
+pub(crate) const ACKNOWLEDGE_TEXT: &str = "`acknowledge_reference` must be true or false";
+
+/// A material's name, or `null`, with the handler's message.
+fn material<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(m) => Ok(Some(m)),
+        _ => Err(D::Error::custom(whole(PART_MATERIAL_TEXT))),
+    }
+}
+
+/// `true` or `false`, with the handler's message; `null` is `false`.
+fn acknowledge_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(ACKNOWLEDGE_TEXT))),
+    }
+}
+
+/// A definition's part material, as `component.material.set` and `material.adopt_property` leave
+/// it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PartMaterial {
+    /// The definition: a component's id, or 0 for the design's own bodies.
+    pub component: u64,
+    /// The component's name, or the design's.
+    pub name: String,
+    /// Its part material, as the library or the design spells it; `null` when it has none.
+    pub material: Option<String>,
+    /// That material's stock grade, when it has one.
+    pub grade: Option<String>,
+    /// Where the grade came from: `library` (the reviewed grade library) or `user` (typed in).
+    pub grade_source: Option<String>,
+    /// The material's density in g/cm³; `null` without a part material.
+    pub density_g_cm3: Option<f64>,
+    /// The material this added to the design (a grade of the grade library used for the first
+    /// time), as `material.inspect` shows it; `null` when none.
+    pub created: Option<Value>,
+    /// The definition's bodies without a material of their own, which are made of the part
+    /// material (of none without one).
+    pub following: Vec<String>,
+    /// The definition's bodies with a material of their own, which they keep.
+    pub own_material: Vec<OwnMaterial>,
+    /// `material.adopt_property`: the free property's text it took.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+    /// `material.adopt_property`: the free property it removed, in the same undo step (`material`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_property: Option<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A body with a material of its own.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OwnMaterial {
+    pub body: String,
+    pub material: String,
+}
+
+/// `component.mass.set`: what a bought part weighs as its supplier declares it, and where that
+/// value came from.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DeclaredMassParams {
+    /// The component, by id or name: a purchased component, or a standard part (the value is its
+    /// size's); 0 or `root`: the design itself, used only where another design links it and buys it.
+    #[serde(default, deserialize_with = "component")]
+    #[schemars(schema_with = "component_schema")]
+    pub component: Option<String>,
+    /// Grams, above 0; `null` clears the value.
+    #[serde(default, deserialize_with = "declared_mass")]
+    #[schemars(schema_with = "declared_mass_schema")]
+    pub mass_g: Option<f64>,
+    /// Where the value comes from (a datasheet, a catalogue, a weighing); required with a mass.
+    #[serde(default, deserialize_with = "declared_source")]
+    pub source: Option<String>,
+}
+
+/// What `component.mass.set` says of a `mass_g` it cannot take.
+pub(crate) const DECLARED_MASS_TEXT: &str = "`mass_g` must be a number of grams above 0 and at most 1e9 (1000 t), or null to clear the declared mass";
+
+/// What `component.mass.set` says without a usable `source`.
+pub(crate) const DECLARED_SOURCE_TEXT: &str =
+    "`source` is required with a mass: where the value comes from (a datasheet, a catalogue, a weighing), as text";
+
+/// A mass in grams above 0 and at most
+/// [`MAX_DECLARED_MASS_G`](solidcraft_doc::declared_mass::MAX_DECLARED_MASS_G), or `null`, with
+/// the handler's message.
+fn declared_mass<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Number(n) if n.as_f64().is_some_and(solidcraft_doc::declared_mass::usable_mass) => Ok(n.as_f64()),
+        _ => Err(D::Error::custom(whole(DECLARED_MASS_TEXT))),
+    }
+}
+
+fn declared_mass_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"]})
+}
+
+/// Text, or `null`, with the handler's message.
+fn declared_source<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        _ => Err(D::Error::custom(whole(DECLARED_SOURCE_TEXT))),
+    }
+}
+
+/// A definition, by id and name.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Definition {
+    pub component: u64,
+    pub name: String,
+}
+
+/// A definition's declared mass, as `component.mass.set` leaves it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeclaredMassReply {
+    /// The component asked about; 0 for the design itself.
+    pub component: u64,
+    /// Its name, or the design's.
+    pub name: String,
+    /// Its declared mass in grams; `null` when it has none.
+    pub mass_g: Option<f64>,
+    /// Where that value came from; `null` without one.
+    pub source: Option<String>,
+    /// The standard size the value belongs to (`{family, size, length?}`), for a standard part.
+    pub part: Option<Value>,
+    /// The definitions whose declared mass changed (every definition of a standard size); empty
+    /// when the value was already so.
+    pub changed: Vec<Definition>,
+    /// Other definitions with this part number and no declared mass: the bill of materials lists
+    /// them as different parts until they have the same value.
+    pub undeclared: Vec<Definition>,
+    /// What to know about the value (the design's own is used only where another design links it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 #[cfg(test)]

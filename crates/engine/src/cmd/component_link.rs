@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
+use solidcraft_doc::declared_mass::{CarriedMass, Cover, Declarations, DeclaredMass};
 use solidcraft_doc::{DEFAULT_MATERIAL, DesignLink, Document, FeatureKind, LinkedBodyProperties, UserMaterial};
 
 use super::CommandSpec;
@@ -103,6 +104,54 @@ struct SourceProperties {
     appearance: Option<solidcraft_doc::appearance::Look>,
     /// Resolved authored overrides, by the face index in this imported body.
     faces: Vec<(usize, solidcraft_doc::appearance::Look)>,
+    /// The source design's declared mass that covers this body there.
+    declared: Option<CarriedMass>,
+    /// The source design's own declared mass (the same for every body).
+    root: Option<DeclaredMass>,
+}
+
+/// The declared mass that covers each body of a design where the world shows it, as a linked
+/// body carries it: the outermost declared bought definition on its path (or, for a body of a
+/// design that design links, what that one carries), the bodies of one placement of it sharing
+/// one number. By world body name.
+fn carried_masses(part: &Session, world: &solidcraft_doc::ModelState) -> std::collections::HashMap<String, CarriedMass> {
+    let state = part.model.state();
+    let declared = Declarations::new(&part.doc, &state);
+    let mut out = std::collections::HashMap::new();
+    if declared.is_empty() {
+        return out;
+    }
+    let paths: std::collections::HashMap<String, Vec<u64>> =
+        part.doc.body_frames(&state).into_iter().map(|(name, _, path, _)| (name, path)).collect();
+    // One number per placement of a declaring definition (or per shared declaration carried in).
+    let mut shares: Vec<(Option<Vec<u64>>, Option<(u64, u64)>)> = Vec::new();
+    let mut share = |key: (Option<Vec<u64>>, Option<(u64, u64)>)| -> u64 {
+        let at = shares.iter().position(|k| *k == key).unwrap_or_else(|| {
+            shares.push(key);
+            shares.len() - 1
+        });
+        at as u64
+    };
+    for b in &world.bodies {
+        let path = paths.get(&b.name).cloned().unwrap_or_default();
+        let chain = declared.chain(0, &path);
+        let carried = match declared.cover(&chain, b) {
+            Cover::Declared { by, .. } => {
+                // The placement of the declaring definition: the path down to it.
+                let depth = chain.iter().position(|c| *c == by.component).unwrap_or_default();
+                let name = part.doc.components.iter().find(|c| c.id == by.component).map(|c| c.name.clone()).unwrap_or_default();
+                let at = share((Some(path.get(..depth).unwrap_or_default().to_vec()), None));
+                CarriedMass { component: name, part: by.part.clone(), mass_g: by.mass_g, source: by.source.clone(), share: at }
+            }
+            Cover::Carried { link, carried, .. } => {
+                let at = share((None, Some((link, carried.share))));
+                CarriedMass { share: at, ..carried.clone() }
+            }
+            Cover::None | Cover::Mismatch { .. } => continue,
+        };
+        out.insert(b.name.clone(), carried);
+    }
+    out
 }
 
 /// What a linked file last gave, by the file: digests of its bytes, of the STEP text it gave and
@@ -250,6 +299,8 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
     // The STEP text keeps no face names: carry the design's own, so references into the linked
     // bodies follow them as they do inside the design (#3330).
     let faces = solidcraft_doc::naming::carried_face_names(&world, &feature.import.bodies);
+    let masses = carried_masses(part, &world);
+    let root = part.doc.declared_mass.clone().filter(DeclaredMass::usable);
     let properties = feature
         .import
         .bodies
@@ -277,7 +328,8 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
                 })
                 .ok_or_else(|| EngineError::Other(format!("{shown}: cannot match linked body {} to its source properties", read.name)))?;
             let key = source.definition_name();
-            let material = part.doc.body_material(key);
+            // What the source body is made of there: its own material, else its part material.
+            let material = part.doc.model_body_material(source).unwrap_or_else(|| DEFAULT_MATERIAL.into());
             let definition = if solidcraft_doc::material_density(&material).is_none() { part.doc.user_material(&material).cloned() } else { None };
             let appearance = part
                 .doc
@@ -294,7 +346,7 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
                 .filter_map(|(index, look)| names.get(index).map(|name| (name.clone(), look)))
                 .collect();
             let faces = carried.iter().enumerate().filter_map(|(index, name)| authored.get(name).map(|look| (index, look.clone()))).collect();
-            Ok(SourceProperties { material, definition, appearance, faces })
+            Ok(SourceProperties { material, definition, appearance, faces, declared: masses.get(&source.name).cloned(), root: root.clone() })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((name, feature, faces, part.doc.metadata.clone(), properties))
@@ -487,12 +539,19 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
+        // The source's declared mass for this body: nothing here overrides it.
+        changed |= next.declared != source.declared;
+        next.declared.clone_from(&source.declared);
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
     }
+    // The source design's own declared mass: what the linked part weighs while it is bought here.
+    let root = sources.first().and_then(|p| p.root.clone());
+    changed |= link.declared_mass != root;
     if let Some(link) = s.doc_mut().links.get_mut(&component) {
         link.inherited = inherited;
+        link.declared_mass = root;
     }
     Ok(changed)
 }
@@ -560,7 +619,7 @@ fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let path = stored(s.path.as_deref(), &file);
     s.doc_mut()
         .links
-        .insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, inherited: Vec::new(), file_sha256: Some(read) });
+        .insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, file_sha256: Some(read), ..Default::default() });
     s.refresh();
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));

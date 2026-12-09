@@ -2,7 +2,7 @@
 use crate::{IoError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_doc::{Document, UserMaterial, appearance::Look, valid_density};
+use solidcraft_doc::{Document, GradeSource, UserMaterial, appearance::Look, valid_density};
 use std::collections::BTreeMap;
 
 pub const FORMAT: &str = "solidcraft-library/2";
@@ -77,7 +77,7 @@ impl LibraryLook {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryMaterial {
     pub name: String,
@@ -86,6 +86,18 @@ pub struct LibraryMaterial {
     pub appearance: Option<LibraryLook>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_card: Option<solidcraft_doc::physical_material::ValidatedCard>,
+    /// The stock grade a shop buys it as, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    /// Where the grade came from: the reviewed grade library, or typed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade_source: Option<GradeSource>,
+    /// The grade of the grade library it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The only processes its library grade is made by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<String>,
 }
 impl LibraryMaterial {
     pub fn from_material(material: &UserMaterial) -> Result<Self> {
@@ -94,6 +106,10 @@ impl LibraryMaterial {
             density_g_cm3: material.density,
             appearance: material.appearance.as_ref().map(LibraryLook::from_look).transpose()?,
             physical_card: material.physical_card.clone(),
+            grade: material.grade.clone(),
+            grade_source: material.grade_source,
+            library: material.library.clone(),
+            processes: material.processes.clone(),
         })
     }
     pub fn to_material(&self, name: String) -> UserMaterial {
@@ -102,11 +118,29 @@ impl LibraryMaterial {
             density: self.density_g_cm3,
             appearance: self.appearance.as_ref().map(LibraryLook::to_look),
             physical_card: self.physical_card.clone(),
+            grade: self.grade.clone(),
+            grade_source: self.grade_source,
+            library: self.library.clone(),
+            processes: self.processes.clone(),
         }
+    }
+    /// Whether it says anything of a grade, which a `solidcraft-library/1` file cannot hold.
+    fn has_grade(&self) -> bool {
+        self.grade.is_some() || self.grade_source.is_some() || self.library.is_some() || !self.processes.is_empty()
     }
     fn validate(&self) -> Result<()> {
         if !text(&self.name, 128) || !valid_density(self.density_g_cm3) {
             return Err(invalid("invalid library material name or density"));
+        }
+        if self.grade.as_ref().is_some_and(|g| !text(g, 128))
+            || self.library.as_ref().is_some_and(|g| !text(g, 128))
+            || (self.grade_source.is_some() && self.grade.is_none())
+            || self.processes.len() > 32
+            || self.processes.iter().any(|p| !text(p, 128))
+        {
+            return Err(invalid(
+                "invalid library material grade (a grade, library grade and each of at most 32 processes 1–128 bytes; a grade source needs a grade)",
+            ));
         }
         if let Some(look) = &self.appearance {
             look.validate()?;
@@ -125,7 +159,9 @@ impl Definition {
     fn requires_v2(&self) -> bool {
         match self {
             Self::Appearance(look) => look.pbr.is_some(),
-            Self::Material(material) => material.physical_card.is_some() || material.appearance.as_ref().is_some_and(|l| l.pbr.is_some()),
+            Self::Material(material) => {
+                material.physical_card.is_some() || material.appearance.as_ref().is_some_and(|l| l.pbr.is_some()) || material.has_grade()
+            }
         }
     }
     pub fn name(&self) -> &str {
@@ -232,7 +268,7 @@ impl Catalog {
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
             if self.format == V1_FORMAT && entry.definition.requires_v2() {
-                return Err(invalid("catalog v1 cannot preserve PBR or engineering cards; export refused"));
+                return Err(invalid("catalog v1 cannot preserve PBR, engineering cards or grades; export refused"));
             }
             entry.validate(&self.id)?;
             if !ids.insert(&entry.id) {
@@ -257,7 +293,9 @@ impl Catalog {
             for entry in entries {
                 if let Some(value) = entry.get("definition").and_then(|d| d.get("value")) {
                     let has = |v: &serde_json::Value, key: &str| v.as_object().is_some_and(|o| o.contains_key(key));
-                    if has(value, "pbr") || has(value, "physical_card") || value.get("appearance").is_some_and(|a| has(a, "pbr")) {
+                    if ["pbr", "physical_card", "grade", "grade_source", "library", "processes"].iter().any(|key| has(value, key))
+                        || value.get("appearance").is_some_and(|a| has(a, "pbr"))
+                    {
                         return Err(invalid("v1 definitions cannot contain v2 fields"));
                     }
                 }

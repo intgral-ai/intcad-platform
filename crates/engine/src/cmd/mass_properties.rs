@@ -13,6 +13,10 @@
 //! lists it in `assumed_material`, and each body, occurrence and group says how its mass is
 //! known (`mass_status`). The properties and measure commands weigh it as the session says.
 //!
+//! A bought part with a declared mass weighs that mass, spread over the closed bodies below it at
+//! one density (`declared`; see `solidcraft_doc::declared_mass`); one without a closed body is
+//! listed in `not_in_dynamics` and left out.
+//!
 //! Rigid groups are the occurrences that move as one body: those an unsuppressed rigid joint
 //! ties together, and a nested occurrence that no joint places with the occurrence it sits in
 //! (the joint solver leaves it where its parent puts it). A group holding the design itself or
@@ -25,8 +29,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_doc::declared_mass::{Cover, Declarations, mismatch_text};
 use solidcraft_doc::joints::{self, JointKind, MAX_JOINTS};
-use solidcraft_doc::{DEFAULT_DENSITY, DEFAULT_MATERIAL, Document, IDENTITY, MAX_PLACEMENTS, Mat, ModelState, apply_point, mat_inverse, mat_mul};
+use solidcraft_doc::{
+    DEFAULT_DENSITY, DEFAULT_MATERIAL, Document, IDENTITY, MAX_PLACEMENTS, Mat, ModelBody, ModelState, apply_point, mat_inverse, mat_mul,
+};
 use solidcraft_geom::inertia::{self, Tensor3};
 
 use super::CommandSpec;
@@ -54,8 +61,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, inertia_local_kg_mm2 (about the centre of \
          mass, in world and frame axes)} or null when massless. Read-only; pending moves count; each body at its material's \
          density. A closed body without a material is weighed at the default material's density, listed in \
-         assumed_material and warned about; mass_status: measured, assumed (holds such a body) or not_applicable (no closed \
-         body), never unknown",
+         assumed_material and warned about; mass_status: measured, assumed (holds such a body), declared, not_applicable (no \
+         closed body), or unknown (only for a declared mass that cannot be spread, below). A bought part with a declared mass \
+         (component.mass.set) weighs that: its bodies at the declared mass over the closed volume below it, mass_status \
+         declared, not assumed; one without a closed body is listed in not_in_dynamics (with a warning) and left out, and one \
+         whose declared mass cannot be spread over its closed bodies leaves their mass unknown (mass_kg null, mass_status \
+         unknown, never at their material's density), is listed there too and left out",
     )];
 
 /// One rigid body's mass properties: mass (kg), centre of mass (mm, world) and the inertia
@@ -201,7 +212,7 @@ impl Session {
         let state = self.model.state();
         let mut names: Vec<String> = Vec::new();
         for body in &state.bodies {
-            if !has_material(&self.doc, &body.name) && !names.contains(&body.name) && crate::cmd::inspect::encloses_volume(&body.body) {
+            if !has_material(&self.doc, body) && !names.contains(&body.name) && crate::cmd::inspect::encloses_volume(&body.body) {
                 names.push(body.name.clone());
             }
         }
@@ -217,24 +228,118 @@ pub(crate) struct Weighing {
     /// g/cm³; `None` as above.
     pub density: Option<f64>,
     pub status: MassStatus,
+    /// For a body a declared mass covers: the density of its own material (g/cm³), what it would
+    /// weigh by; `None` without one, or for a body weighed by its material.
+    pub modelled: Option<f64>,
 }
 
-/// Whether `body` has a material: an assignment that names a usable material other than the
-/// default one. The library's default material counts as none, since linking a part once wrote
-/// it for a body that had no material.
-pub(crate) fn has_material(doc: &Document, body: &str) -> bool {
-    !doc.body_material(body).eq_ignore_ascii_case(DEFAULT_MATERIAL)
+/// Whether `body` has a material ([`Document::model_body_material`]): its own, else its
+/// definition's part material, naming a usable material other than the default one. The
+/// library's default material counts as none, since linking a part once wrote it for a body that
+/// had no material.
+pub(crate) fn has_material(doc: &Document, body: &ModelBody) -> bool {
+    doc.model_body_material(body).is_some()
 }
 
 /// How `body` is weighed when a body without a material weighs as `unassigned` says: by its
-/// material (`measured`), at the default material's density (`assumed`), or not at all
-/// (`unknown`).
-pub(crate) fn weigh(doc: &Document, body: &str, unassigned: UnassignedMaterialMass) -> Weighing {
-    let status = if has_material(doc, body) { MassStatus::Measured } else { unassigned.status() };
-    if status == MassStatus::Unknown {
-        return Weighing { material: None, density: None, status };
+/// material, its own or its part's (`measured`), at the default material's density (`assumed`),
+/// or not at all (`unknown`).
+pub(crate) fn weigh(doc: &Document, body: &ModelBody, unassigned: UnassignedMaterialMass) -> Weighing {
+    if let Some(material) = doc.model_body_material(body) {
+        let density = doc.material_density(&material);
+        return Weighing { material: Some(material), density, status: MassStatus::Measured, modelled: None };
     }
-    Weighing { material: Some(doc.body_material(body)), density: Some(doc.density(body)), status }
+    let status = unassigned.status();
+    if status == MassStatus::Unknown {
+        return Weighing { material: None, density: None, status, modelled: None };
+    }
+    Weighing {
+        material: Some(DEFAULT_MATERIAL.into()),
+        density: Some(doc.material_density(DEFAULT_MATERIAL).unwrap_or(DEFAULT_DENSITY)),
+        status,
+        modelled: None,
+    }
+}
+
+/// How `body` is weighed where `cover` says a declared mass covers it
+/// ([`Declarations::cover`]): at the declared density (`declared`), with what its own material
+/// would make it weigh; not at all (`unknown`) when the declared mass has no density to spread at
+/// (no closed volume it knows of) or a linked design declares its standard size at another value
+/// than this design, never at its material's density instead; else by its material, as [`weigh`].
+pub(crate) fn weigh_covered(doc: &Document, cover: &Cover<'_>, body: &ModelBody, unassigned: UnassignedMaterialMass) -> Weighing {
+    match cover {
+        Cover::None => weigh(doc, body, unassigned),
+        Cover::Declared { density, .. } | Cover::Carried { density, .. } => {
+            let own = weigh(doc, body, UnassignedMaterialMass::Unknown);
+            let status = if density.is_some() { MassStatus::Declared } else { MassStatus::Unknown };
+            Weighing { material: own.material, density: *density, status, modelled: own.density }
+        }
+        Cover::Mismatch { .. } => {
+            let own = weigh(doc, body, UnassignedMaterialMass::Unknown);
+            Weighing { material: own.material, density: None, status: MassStatus::Unknown, modelled: own.density }
+        }
+    }
+}
+
+/// What a reader says of the declared masses it met: inner declarations not used, linked
+/// declarations this design contradicts, and kept values not used as their parts are made (each
+/// a line starting with its code).
+#[derive(Default)]
+pub(crate) struct DeclaredNotes {
+    nested: std::collections::BTreeSet<u64>,
+    mismatch: Vec<String>,
+    on_make: std::collections::BTreeSet<u64>,
+}
+
+impl DeclaredNotes {
+    /// Note what `chain` (a placement's definitions, outermost first) says.
+    pub(crate) fn placement(&mut self, declared: &Declarations, chain: &[u64]) {
+        self.nested.extend(declared.nested(chain));
+        if let Some(last) = chain.last()
+            && declared.on_make().contains(last)
+        {
+            self.on_make.insert(*last);
+        }
+    }
+
+    /// Note what `cover` says of `body`.
+    pub(crate) fn body(&mut self, doc: &Document, cover: &Cover<'_>, body: &ModelBody) {
+        if let Cover::Mismatch { link, carried, here } = cover {
+            let text = format!("body `{}`: {}", body.name, mismatch_text(carried, *here, doc.links.get(link).map(|l| l.path.as_str())));
+            if !self.mismatch.contains(&text) {
+                self.mismatch.push(text);
+            }
+        }
+    }
+
+    pub(crate) fn warnings(&self, doc: &Document) -> Vec<String> {
+        let names = |ids: &std::collections::BTreeSet<u64>| -> String {
+            ids.iter()
+                .map(|id| format!("`{}`", doc.components.iter().find(|c| c.id == *id).map_or("", |c| c.name.as_str())))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut out = Vec::new();
+        if !self.nested.is_empty() {
+            out.push(format!(
+                "mass_declared_nested: {} {} a declared mass inside a bought part that has one: only the outer value counts",
+                names(&self.nested),
+                if self.nested.len() == 1 { "has" } else { "have" }
+            ));
+        }
+        for m in &self.mismatch {
+            out.push(format!("mass_declared_mismatch: {m}, so its mass is unknown"));
+        }
+        if !self.on_make.is_empty() {
+            out.push(format!(
+                "mass_declared_on_make: {} {} a declared mass but {} made, so it is not used (mark it purchased to use it)",
+                names(&self.on_make),
+                if self.on_make.len() == 1 { "keeps" } else { "keep" },
+                if self.on_make.len() == 1 { "is" } else { "are" }
+            ));
+        }
+        out
+    }
 }
 
 /// For tests that read a total mass, centre of mass or inertia of bodies they give no material:
@@ -255,7 +360,7 @@ pub(crate) fn unassigned_warning(status: MassStatus, names: &[String]) -> Option
     let what = match status {
         MassStatus::Unknown => "the mass is unknown".to_string(),
         MassStatus::Assumed => format!("the mass is assumed at the default density ({DEFAULT_DENSITY} g/cm³)"),
-        MassStatus::NotApplicable | MassStatus::Measured => return None,
+        MassStatus::NotApplicable | MassStatus::Measured | MassStatus::Declared => return None,
     };
     let mut listed: Vec<String> = names.iter().take(NAMED).map(|b| format!("`{b}`")).collect();
     if names.len() > NAMED {
@@ -343,6 +448,10 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
     let mut occurrences = Vec::with_capacity(ids.len());
     let mut totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
     let mut assumed_material: Vec<String> = Vec::new();
+    let declared = Declarations::new(doc, state);
+    let mut notes = DeclaredNotes::default();
+    let mut not_in_dynamics: Vec<String> = Vec::new();
+    let mut unspread: Vec<String> = Vec::new();
     for (i, &id) in ids.iter().enumerate() {
         let (component, name, world, path, fixed) = if id == 0 {
             (0, doc.name.clone(), IDENTITY, Vec::new(), true)
@@ -356,15 +465,37 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
             return Err(out_of_range());
         }
         let (mut bodies, mut parts, mut skipped, mut status) = (Vec::new(), Vec::new(), 0, MassStatus::NotApplicable);
+        let chain = declared.chain(0, &path);
+        notes.placement(&declared, &chain);
+        // A bought part declared without a closed body: no body to carry its mass. One with closed
+        // bodies it cannot spread its mass over leaves their mass unknown.
+        if declared.outermost(&chain).is_some_and(|d| d.component == component)
+            && declared.density(component).is_none()
+            && let Some(c) = doc.components.iter().find(|c| c.id == component)
+            && !not_in_dynamics.contains(&c.name)
+        {
+            not_in_dynamics.push(c.name.clone());
+            if declared.volume_below(component) > 0.0 {
+                unspread.push(c.name.clone());
+            }
+        }
         for (k, body) in state.bodies.iter().enumerate().filter(|(k, _)| owners.get(*k) == Some(&component)) {
             let Some(s) = shape.get(&k) else { continue };
-            // A dynamics model needs a mass: without a material, the default material's density.
-            let weighing = weigh(doc, &body.name, UnassignedMaterialMass::DefaultDensity);
-            let density = weighing.density.unwrap_or(DEFAULT_DENSITY);
+            let cover = declared.cover(&chain, body);
+            notes.body(doc, &cover, body);
+            // A dynamics model needs a mass: without a material, the default material's density;
+            // a linked declaration this design contradicts is left for the material. A declared
+            // mass that cannot be spread leaves the body's mass unknown: it is left out, never
+            // weighed at its material's density instead.
+            let weighing = match cover {
+                Cover::Mismatch { .. } => weigh(doc, body, UnassignedMaterialMass::DefaultDensity),
+                _ => weigh_covered(doc, &cover, body, UnassignedMaterialMass::DefaultDensity),
+            };
+            let weighs_at = if weighing.status == MassStatus::Unknown { None } else { Some(weighing.density.unwrap_or(DEFAULT_DENSITY)) };
             let mut entry = BodyMassEntry {
                 name: body.name.clone(),
                 material: weighing.material.unwrap_or_else(|| DEFAULT_MATERIAL.to_string()),
-                density_g_cm3: density,
+                density_g_cm3: weighs_at.or(weighing.modelled).unwrap_or(DEFAULT_DENSITY),
                 closed: s.closed,
                 ..BodyMassEntry::default()
             };
@@ -377,19 +508,29 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
                 let at = doc.model_body_offset(body).map_or(world, |offset| mat_mul(&world, offset));
                 let l = linear(&at);
                 let volume = s.volume * det3(&l).abs();
-                // g/cm³ × mm³ is mg; kg is 1e-6 of that.
-                let mass = volume * density * 1e-6;
-                let inertia = s.gyration.map(|g| inertia::from_gyration(&inertia::transformed(&g, &l), mass));
-                let part = MassBody { mass, center: apply_point(&at, s.centroid), inertia };
-                if !(part.is_finite() && volume.is_finite()) {
+                if !volume.is_finite() {
                     return Err(out_of_range());
                 }
-                if inertia.is_none() {
-                    warnings.push(format!("body `{}`: its mesh does not close, so its inertia is unknown", body.name));
-                }
-                parts.push(part);
                 entry.volume_mm3 = Some(volume);
-                entry.mass_kg = Some(mass);
+                if let Some(density) = weighs_at {
+                    // g/cm³ × mm³ is mg; kg is 1e-6 of that.
+                    let mass = volume * density * 1e-6;
+                    let inertia = s.gyration.map(|g| inertia::from_gyration(&inertia::transformed(&g, &l), mass));
+                    let part = MassBody { mass, center: apply_point(&at, s.centroid), inertia };
+                    if !part.is_finite() {
+                        return Err(out_of_range());
+                    }
+                    if inertia.is_none() {
+                        warnings.push(format!("body `{}`: its mesh does not close, so its inertia is unknown", body.name));
+                    }
+                    parts.push(part);
+                    entry.mass_kg = Some(mass);
+                } else {
+                    warnings.push(format!(
+                        "body `{}`: the declared mass that covers it cannot be spread over it, so its mass is unknown: it is left out",
+                        body.name
+                    ));
+                }
             } else {
                 skipped += 1;
                 warnings.push(format!("body `{}` is not a closed solid: it adds no mass", body.name));
@@ -451,7 +592,17 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
         });
     }
     warnings.extend(unassigned_warning(MassStatus::Assumed, &assumed_material));
-    Ok(AssemblyMassResult { occurrences, groups: out_groups, assumed_material, warnings, param_warnings: Vec::new() })
+    warnings.extend(notes.warnings(doc));
+    for name in &not_in_dynamics {
+        if unspread.contains(name) {
+            warnings.push(format!(
+                "`{name}` is bought with a declared mass that cannot be spread over its closed bodies: their mass is unknown and it is left out"
+            ));
+        } else {
+            warnings.push(format!("`{name}` is bought with a declared mass but has no closed body to carry it: it is left out"));
+        }
+    }
+    Ok(AssemblyMassResult { occurrences, groups: out_groups, assumed_material, not_in_dynamics, warnings, param_warnings: Vec::new() })
 }
 
 fn run(s: &mut Session, _p: &Value) -> Result<Value> {

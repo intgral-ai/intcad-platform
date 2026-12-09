@@ -1087,4 +1087,66 @@ mod tests {
         assert!((volume(&mut reopened) - 6000.0).abs() < 1e-6);
         assert!(reopened.doc.configuration_matches());
     }
+
+    /// A design saved before parts had a material of their own, whose configurations change a
+    /// body's material (one row leaving it without one), opens with no part material for the
+    /// definition that body belongs to and every body assignment kept, while a part beside it
+    /// whose bodies share a material gets it. Each configuration weighs what it did, and the
+    /// row the design matches is the same.
+    #[test]
+    fn an_older_design_whose_configurations_change_a_bodys_material_keeps_every_assignment() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-config-part-materials-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Housing"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [20, 0, 0], "body_name": "Lid"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Lid"], "material": "Steel"}));
+        run(&mut s, "component.create", json!({"name": "Fitting"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "FittingA"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "FittingB"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "material.assign", json!({"bodies": ["FittingA", "FittingB"], "material": "Steel"}));
+        run(&mut s, "config.configure", json!({"materials": ["Housing"]}));
+        run(&mut s, "config.row", json!({"name": "Steel", "values": {"material:Housing": "Steel"}}));
+        run(&mut s, "config.row", json!({"name": "Alu", "values": {"material:Housing": "Aluminum"}}));
+        let rows = ["Default", "Steel", "Alu"];
+        let weigh = |s: &mut Session| -> Vec<(f64, bool)> {
+            rows.iter()
+                .map(|row| {
+                    run(s, "config.activate", json!({"row": row}));
+                    let mass = run(s, "inspect.measure", json!({}))["total"]["mass_g"].as_f64().unwrap_or(f64::NAN);
+                    (mass, run(s, "config.table", json!({}))["matches"].as_bool().unwrap_or(false))
+                })
+                .collect()
+        };
+        let before = weigh(&mut s);
+        run(&mut s, "config.activate", json!({"row": "Steel"}));
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        old["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT - 1));
+        if let Some(o) = old.as_object_mut() {
+            o.remove("format_pending");
+        }
+        let path = dir.join("old.json");
+        std::fs::write(&path, old.to_string()).unwrap();
+
+        let mut opened = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut opened);
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let table = run(&mut opened, "config.table", json!({}));
+        assert_eq!((table["active"].as_str(), table["matches"].as_bool()), (Some("Steel"), Some(true)), "{table}");
+        let root = run(&mut opened, "component.metadata", json!({"component": 0}));
+        assert!(root.get("part_material").is_some_and(Value::is_null), "no part material for the design: {root}");
+        let fitting = run(&mut opened, "component.metadata", json!({"component": "Fitting"}));
+        assert_eq!(fitting["part_material"]["material"], "Steel", "{fitting}");
+        let own: Vec<(&str, &str)> = opened.doc.materials.iter().map(|(b, m)| (b.as_str(), m.as_str())).collect();
+        assert_eq!(own, [("Housing", "Steel"), ("Lid", "Steel")], "the design's bodies keep theirs");
+        let after = weigh(&mut opened);
+        for ((row, (was, matched)), (is, matches)) in rows.iter().zip(&before).zip(&after) {
+            assert!((was - is).abs() <= 1e-9, "{row}: {was} g before, {is} g after");
+            assert_eq!(matched, matches, "{row}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

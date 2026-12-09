@@ -45,6 +45,7 @@ fn catalog() -> Catalog {
                     density_g_cm3: 0.7,
                     physical_card: None,
                     appearance: Some(LibraryLook { name: "Timber tint".into(), color: [180, 120, 70], opacity: 1.0, pbr: None }),
+                    ..Default::default()
                 }),
                 Provenance::default(),
             )
@@ -456,6 +457,7 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
             density: 1.0,
             appearance: None,
             physical_card: None,
+            ..Default::default()
         });
     }
     let before = s.doc.clone();
@@ -470,4 +472,94 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
     assert!(s.execute("library.apply", &json!({"path":file.0,"entry":entry.id,"revision":entry.revision,"name":"Steel"})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!((s.undo.len(), s.redo.len(), s.revision), history);
+}
+
+/// A design material's stock grade, where the grade came from, the grade library entry it was made
+/// from and the processes it is for travel through a library file: exported with the material and
+/// copied into another design as they were. A file that claims the reviewed library's grade with
+/// another density is refused before anything changes.
+#[test]
+fn library_export_and_apply_carry_a_materials_grade_its_source_and_processes() {
+    let file = File::new();
+    let mut s = session();
+    s.execute("material.assign", &json!({"bodies":["Body1"],"material":"PA12","acknowledge_reference":true})).unwrap();
+    s.execute("material.create", &json!({"name":"Plate alloy","density_g_cm3":2.7,"grade":"6082-T6"})).unwrap();
+    s.execute("library.export", &json!({"path":file.0})).unwrap();
+    let raw: Value = serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
+    let material = |name: &str| {
+        raw["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["definition"]["kind"] == "material" && e["definition"]["value"]["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}: {raw}"))
+    };
+    let (pa12, plate) = (material("PA12"), material("Plate alloy"));
+    let value = &pa12["definition"]["value"];
+    assert_eq!(
+        (&value["grade"], &value["grade_source"], &value["library"], &value["processes"]),
+        (&json!("PA12"), &json!("library"), &json!("PA12"), &json!(["SLS", "selective laser sintering", "激光烧结"])),
+        "{pa12}"
+    );
+    let value = &plate["definition"]["value"];
+    assert_eq!((&value["grade"], &value["grade_source"]), (&json!("6082-T6"), &json!("user")), "{plate}");
+    assert!(value.get("processes").is_none() && value.get("library").is_none(), "{plate}");
+
+    let mut t = session();
+    t.execute("library.apply", &json!({"path":file.0,"entry":pa12["id"],"revision":pa12["revision"],"targets":{"bodies":["Body1"]}})).unwrap();
+    t.execute("library.apply", &json!({"path":file.0,"entry":plate["id"],"revision":plate["revision"]})).unwrap();
+    for name in ["PA12", "Plate alloy"] {
+        let inspect = |s: &mut Session| s.execute("material.inspect", &json!({"material":name})).unwrap();
+        assert_eq!(inspect(&mut t), inspect(&mut s), "{name} is copied as it was");
+    }
+    assert_eq!(t.execute("component.properties", &json!({})).unwrap()["total"], s.execute("component.properties", &json!({})).unwrap()["total"]);
+
+    let mut tampered = raw.clone();
+    let mut revision = String::new();
+    for entry in tampered["entries"].as_array_mut().unwrap() {
+        if entry["definition"]["value"]["name"] == "PA12" {
+            entry["definition"]["value"]["density_g_cm3"] = json!(1.01);
+            revision = serde_json::from_value::<Entry>(entry.clone()).unwrap().content_revision().unwrap();
+            entry["revision"] = json!(revision);
+        }
+    }
+    std::fs::write(&file.0, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+    let mut u = session();
+    let (before, history) = (u.doc.clone(), (u.undo.len(), u.redo.len(), u.revision));
+    let refused = u
+        .execute("library.apply", &json!({"path":file.0,"entry":pa12["id"],"revision":revision,"targets":{"bodies":["Body1"]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("grade library"), "{refused}");
+    assert_eq!(u.doc, before);
+    assert_eq!((u.undo.len(), u.redo.len(), u.revision), history);
+}
+
+/// A grade of the grade library given to a part as its part material is a design material like
+/// one given to a body: exported with its grade and source, and applied to a body of another
+/// design, which then weighs the same.
+#[test]
+fn a_part_materials_library_grade_is_exported_and_applied_like_a_bodys() {
+    let file = File::new();
+    let mut s = session();
+    s.execute("component.material.set", &json!({"component":0,"material":"304","acknowledge_reference":true})).unwrap();
+    s.execute("library.export", &json!({"path":file.0})).unwrap();
+    let raw: Value = serde_json::from_slice(&std::fs::read(&file.0).unwrap()).unwrap();
+    let entry = raw["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["definition"]["kind"] == "material" && e["definition"]["value"]["name"] == "304")
+        .cloned()
+        .unwrap_or_else(|| panic!("{raw}"));
+    let value = &entry["definition"]["value"];
+    assert_eq!((&value["grade"], &value["grade_source"], &value["library"]), (&json!("304"), &json!("library"), &json!("304")), "{entry}");
+    let mut t = session();
+    t.execute("library.apply", &json!({"path":file.0,"entry":entry["id"],"revision":entry["revision"],"targets":{"bodies":["Body1"]}})).unwrap();
+    let inspect = |s: &mut Session| s.execute("material.inspect", &json!({"material":"304"})).unwrap();
+    assert_eq!(inspect(&mut t), inspect(&mut s));
+    let total = |s: &mut Session| s.execute("component.properties", &json!({})).unwrap()["total"].clone();
+    assert_eq!(total(&mut t), total(&mut s));
+    assert!(total(&mut s)["mass_g"].as_f64().is_some_and(|m| (m - 7.9).abs() < 1e-9), "{}", total(&mut s));
 }
