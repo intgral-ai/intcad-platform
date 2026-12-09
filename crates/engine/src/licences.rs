@@ -22,7 +22,7 @@ mod tests {
     const LOCK: &str = include_str!("../../../Cargo.lock");
     const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const FORK_SOURCE: &str =
-        "git+https://github.com/intgral-ai/solidcore?rev=16e9bd607347e0045f9f20babc3035fa6f7282d7#16e9bd607347e0045f9f20babc3035fa6f7282d7";
+        "git+https://github.com/intgral-ai/solidcore?rev=6254c36fd5736af1bc002504caa7a8b6e5a81b45#6254c36fd5736af1bc002504caa7a8b6e5a81b45";
     const RECORD_SOURCE: &str =
         "git+https://github.com/tangency-labs/solidcore?rev=f5e8e9a29e0c9b7cf6c4040a5bc8878382b3c62f#f5e8e9a29e0c9b7cf6c4040a5bc8878382b3c62f";
     const IMAGE_CREDIT: &str = "decoding state machines from image 0.25.10 (https://github.com/image-rs/image),";

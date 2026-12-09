@@ -114,7 +114,31 @@ This fork branch's current list is that pinned change plus:
   by the picked face's extended surface instead of passing the face, with an
   exact section-on-face check. The port carries only the native kernel subset;
   the `solidcore-ops` and CLI layers are not in this repository. No check is
-  disabled or skipped.
+  disabled or skipped in those two upstream predicate files.
+- `82e654550212518b6c1ca6075dda691583f180c4` (public upstream #3005 part 1
+  of 3, by jyviko; "Local operation: unmoved faces keep their edges; a
+  certified reach and seam rule; an unsound result is refused"), a subset in
+  `crates/solidcore/src/intersect/surface_drop_curve.rs` only: compute
+  `along_seam` from the iso curve's middle point (`is_on_seam`), and remove a
+  solution whose image across the seam lies on the iso curve (`on_iso` /
+  `across`), plus the self-contained test
+  `a_line_along_a_cone_seam_drops_to_both_seam_lines`.
+
+  Purpose: an iso curve that leaves the seam must also remove the seam's
+  image across it; the pre-existing seam-image removal at tolerance 0.0 stays
+  unchanged. The pinned code removed that image only on an exact
+  floating-point match between two separately computed routes to the same UV
+  value, so a cylinder side section could be returned twice (observed on
+  aarch64-apple-darwin). This is unconditional: no `UpstreamFixes` flag is
+  added or changed and no tolerance is changed. The donor's unrelated
+  blank-line deletion and everything else in #3005 (offset reach, local
+  operation, surface extend, goldens, difftest, tests and fixtures) are not
+  taken.
+- Intgral local hardening, not upstream: `topology/face/curve_on_strict.rs` and
+  `p2::classify_interval_on_face_strict`. A classifier failure propagates; an
+  empty classification, a coverage gap or non-finite/reversed endpoints is an
+  error (inconclusive), never `true`. The upstream `curve_on` entry point and
+  its callers/tests are unchanged. No tolerance is changed.
 - the local law-corner port series below, ported from the same public
   `tangency-labs/solidcore` history.
 
@@ -195,6 +219,7 @@ On this fork branch, changes to upstream code are limited to the pinned
 `78623e16` patch, the `dedee58fa` patch, the `23a97889b` #2369 setback squash,
 the `69061cc3c` #2491 test-only change, the `d5ace450e` #2984 intersect change
 (without its `docs/ssi.md` hunk), the `a26f816` WR-727 change, the `3c203047`
-WR-737 change, the `8a2f50821` #16717 native subset, and the local law-corner
-series above; the tracer adaptation is Intgral-local.
+WR-737 change, the `8a2f50821` #16717 native subset, the `82e654550` #3005
+part 1 seam-image subset, and the local law-corner series above; the tracer
+adaptation and the strict classifier are Intgral-local.
 `git diff 8ddce901671f1cebd9214a31d21895d725e886c8` shows all of them.
