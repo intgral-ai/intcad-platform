@@ -2626,6 +2626,61 @@ class DynamicEnvironmentTests(unittest.TestCase):
             ),
             [],
         )
+        self.assertFalse(
+            workspace_full.path_within(
+                " /x/sysroot/lib", "/x/sysroot", LINUX, strict=True
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                "/x/sysroot/lib", "/x/sysroot ", LINUX, strict=True
+            )
+        )
+        self.assertEqual(
+            workspace_full.filter_native_dirs(
+                ["native= /x/ci/lib"], "/x/ci", LINUX
+            ),
+            [],
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                "/x/sysroot/lib\x01", "/x/sysroot", LINUX, strict=True
+            )
+        )
+        self.assertTrue(
+            workspace_full.path_within(
+                r"\\?\C:\a\lib", r"C:\a", WINDOWS, strict=True
+            )
+        )
+        self.assertTrue(
+            workspace_full.path_within(
+                r"\\?\UNC\server\share\lib",
+                r"\\server\share",
+                WINDOWS,
+                strict=True,
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                r"\\.\C:\a", r"C:\a", WINDOWS, strict=True
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                r"\\?\GLOBALROOT\Device\x",
+                r"\\?\GLOBALROOT",
+                WINDOWS,
+                strict=True,
+            )
+        )
+        self.assertFalse(
+            workspace_full.path_within(
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x",
+                r"C:\a",
+                WINDOWS,
+                strict=True,
+            )
+        )
         combined_inventory = ledger_inventory(LINUX)
         combined_list = ledger_tests_list(LINUX)
         combined_inventory["executables"][0]["compileKind"] = "host"

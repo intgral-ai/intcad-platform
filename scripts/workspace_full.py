@@ -714,7 +714,7 @@ def target_platform(target: str) -> str:
 
 def msys_to_native(value: str) -> str:
     """Convert a common Git-Bash path form to a native Windows path form."""
-    text = value.strip()
+    text = value
     if text.startswith("/cygdrive/") and len(text) > 12:
         drive = text[10]
         rest = text[12:]
@@ -741,17 +741,34 @@ NATIVE_PREFIX_RE = re.compile(
 def lexical_components(value: str, triple: str) -> tuple[str, ...] | None:
     """Pure lexical absolute-path components for the target OS.
 
-    No filesystem access. Relative paths and any ``..`` component are rejected.
-    Windows rules are chosen from the recorded triple, not the bind host:
-    drive letters are case-insensitive, mixed separators accepted, UNC roots
-    preserved.
+    No filesystem access and no trimming: the exact recorded string is
+    validated. Relative paths, leading/trailing whitespace, control
+    characters, any ``..`` component and unsupported device namespaces are
+    rejected. Windows rules are chosen from the recorded triple, not the bind
+    host: drive letters are case-insensitive, mixed separators accepted, UNC
+    roots preserved, and verbatim ``\\?\\C:``/``\\?\\UNC\\`` mapped to the
+    ordinary forms.
     """
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value:
+        return None
+    if value != value.strip():
+        return None
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
         return None
     platform = target_platform(triple)
-    text = value.strip()
+    text = value
     if platform == "windows":
         text = text.replace("\\", "/")
+        if text.startswith("//?/"):
+            rest = text[4:]
+            if rest.lower().startswith("unc/") and len(rest) > 4:
+                text = "//" + rest[4:]
+            elif re.match(r"^[A-Za-z]:/", rest):
+                text = rest
+            else:
+                return None
+        if text.startswith("//./"):
+            return None
         if text.startswith("//"):
             parts = [part for part in text[2:].split("/") if part not in ("", ".")]
             if len(parts) < 2 or any(part == ".." for part in parts):
@@ -796,7 +813,7 @@ def filter_native_dirs(
     for entry in native_dirs:
         if not isinstance(entry, str):
             continue
-        path = NATIVE_PREFIX_RE.sub("", entry.strip())
+        path = NATIVE_PREFIX_RE.sub("", entry)
         if path and path_within(path, root_output, triple):
             eligible.append(path)
     return eligible
@@ -1040,7 +1057,7 @@ def toolchain_problems(
                 if not isinstance(raw, str):
                     problems.append("inventory native dir entry is not a string")
                     continue
-                path = NATIVE_PREFIX_RE.sub("", raw.strip())
+                path = NATIVE_PREFIX_RE.sub("", raw)
                 if lexical_components(path, target) is None:
                     problems.append(
                         "inventory native path is relative or contains traversal"
