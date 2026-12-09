@@ -118,6 +118,10 @@ jobs:
             df -h "$work_dir" "$target_dir" || true
             du -sh "$target_dir" || true
           } > "$work_dir/disk.log" 2>&1
+      - name: Start the macOS crash-report window
+        if: ${{ runner.os == 'macOS' }}
+        continue-on-error: true
+        run: touch "$WORK_DIR/crash-epoch.marker" || true
       - name: Fetch locked dependencies
         env:
           CARGO_NET_OFFLINE: 'false'
@@ -381,6 +385,291 @@ jobs:
             ${{ runner.temp }}/workspace-full/failures/*.json
             ${{ runner.temp }}/workspace-full/failures/*.log
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Collect OS crash reports
+        if: ${{ always() && runner.os == 'macOS' }}
+        continue-on-error: true
+        run: |
+          set +e
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          crash_dir="$work_dir/crash-reports"
+          marker="$work_dir/crash-epoch.marker"
+          inventory="$work_dir/inventory.json"
+          tests_list="$work_dir/tests-list.json"
+          target_dir="${CARGO_TARGET_DIR:-$work_dir/target}"
+          target_dir="${target_dir%/}"
+          index="$crash_dir/index.txt"
+          copied="$crash_dir/.copied.$$"
+          list="$crash_dir/.find.$$"
+          records="$crash_dir/.records.$$"
+          mkdir -p "$crash_dir" || true
+          : > "$index" || true
+          : > "$copied" || true
+          found=0
+          skipped=0
+          partials=0
+          normalize_path() {
+            value="$1"
+            while :; do
+              case "$value" in
+                /private/*) value=${value#/private} ;;
+                /private) value=/ ;;
+                *) break ;;
+              esac
+            done
+            printf '%s\n' "$value"
+          }
+          proc_path() {
+            file="$1"
+            case "$file" in
+              *.ips)
+                sed -n 's/.*"procPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1
+                ;;
+              *.crash)
+                sed -n 's/^Path:[[:space:]]*//p' "$file" 2>/dev/null | head -n 1
+                ;;
+            esac
+          }
+          have_records=0
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=
+          if [ -n "$python_bin" ]; then
+            paths_text=$("$python_bin" -B - "$inventory" "$tests_list" 2>/dev/null <<'PY'
+          import json
+          import sys
+
+          def norm(path):
+              if path.startswith("/private/"):
+                  return path[len("/private"):]
+              return path
+
+          def read_paths(name):
+              try:
+                  with open(name, encoding="utf-8") as handle:
+                      doc = json.load(handle)
+              except Exception:
+                  return []
+              if not isinstance(doc, dict):
+                  return []
+              items = doc.get("executables")
+              if not isinstance(items, list):
+                  return []
+              result = []
+              for item in items:
+                  if not isinstance(item, dict):
+                      continue
+                  path = item.get("path")
+                  if isinstance(path, str) and path:
+                      value = norm(path)
+                      if value not in result:
+                          result.append(value)
+              return result
+
+          recorded = []
+          for name in sys.argv[1:]:
+              for value in read_paths(name):
+                  if value not in recorded:
+                      recorded.append(value)
+          if not recorded:
+              sys.exit(2)
+          for value in recorded:
+              print(value)
+          PY
+          )
+            paths_rc=$?
+            if [ "$paths_rc" -eq 0 ] && [ -n "$paths_text" ]; then
+              printf '%s\n' "$paths_text" > "$records" 2>/dev/null || true
+              if [ -s "$records" ]; then
+                have_records=1
+              fi
+            fi
+          fi
+          matches_report() {
+            src="$1"
+            raw=$(proc_path "$src")
+            [ -n "$raw" ] || return 1
+            value=$(normalize_path "$raw")
+            [ -n "$value" ] || return 1
+            if [ "$have_records" -eq 1 ]; then
+              if grep -F -xq -- "$value" "$records" 2>/dev/null; then
+                return 0
+              fi
+              return 1
+            fi
+            target_norm=$(normalize_path "$target_dir")
+            [ -n "$target_norm" ] || return 1
+            if [ "${value#"$target_norm/"}" != "$value" ]; then
+              return 0
+            fi
+            return 1
+          }
+          validate_ips_python() {
+            snapshot="$1"
+            "$python_bin" -B - "$snapshot" 2>/dev/null <<'PY'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+                  header = handle.readline()
+                  body = handle.read()
+              header_doc = json.loads(header)
+              body_doc = json.loads(body)
+          except Exception:
+              sys.exit(1)
+          if not isinstance(header_doc, dict) or not isinstance(body_doc, dict):
+              sys.exit(1)
+          proc = body_doc.get("procPath")
+          if not isinstance(proc, str) or not proc:
+              sys.exit(1)
+          if "threads" not in body_doc and "exception" not in body_doc:
+              sys.exit(1)
+          sys.exit(0)
+          PY
+          }
+          # Only a parsed .ips snapshot counts as complete; everything else stays partial.
+          validate_ips() {
+            snapshot="$1"
+            if [ -n "$python_bin" ]; then
+              validate_ips_python "$snapshot"
+            else
+              return 1
+            fi
+          }
+          validate_snapshot() {
+            snapshot="$1"
+            case "$snapshot" in
+              *.ips) validate_ips "$snapshot" ;;
+              *) return 1 ;;
+            esac
+          }
+          process_report() {
+            src="$1"
+            tag="$2"
+            allow_partial="${3:-0}"
+            if grep -F -xq -- "$src" "$copied" 2>/dev/null; then
+              return 0
+            fi
+            matches_report "$src" || return 1
+            base=${src##*/}
+            temp="$crash_dir/.tmp.$$.$tag-$base"
+            rm -f "$temp" 2>/dev/null || true
+            if ! cp "$src" "$temp" 2>/dev/null; then
+              rm -f "$temp" 2>/dev/null || true
+              return 2
+            fi
+            if validate_snapshot "$temp"; then
+              dest="$crash_dir/$tag-$base"
+              suffix=1
+              while [ -e "$dest" ]; do
+                dest="$crash_dir/$tag-$base.$suffix"
+                suffix=$((suffix + 1))
+              done
+              if mv "$temp" "$dest" 2>/dev/null; then
+                bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+                printf '%s %s\n' "${dest##*/}" "${bytes:-0}" >> "$index" 2>/dev/null || true
+                printf '%s\n' "$src" >> "$copied" 2>/dev/null || true
+                found=$((found + 1))
+                return 0
+              fi
+              rm -f "$temp" 2>/dev/null || true
+              return 2
+            fi
+            if [ "$allow_partial" -eq 1 ]; then
+              dest="$crash_dir/$tag-$base.partial"
+              suffix=1
+              while [ -e "$dest" ]; do
+                dest="$crash_dir/$tag-$base.$suffix.partial"
+                suffix=$((suffix + 1))
+              done
+              if mv "$temp" "$dest" 2>/dev/null; then
+                bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+                printf '%s %s partial\n' "${dest##*/}" "${bytes:-0}" >> "$index" 2>/dev/null || true
+                partials=$((partials + 1))
+                return 3
+              fi
+            fi
+            rm -f "$temp" 2>/dev/null || true
+            return 2
+          }
+          collect_dir() {
+            dir="$1"
+            tag="$2"
+            [ -d "$dir" ] || return 0
+            [ -e "$marker" ] || return 0
+            find "$dir" -type f -newer "$marker" \
+              \( -name '*.ips' -o -name '*.crash' \) -print \
+              > "$list" 2>/dev/null || true
+            while IFS= read -r src; do
+              [ -n "$src" ] || continue
+              process_report "$src" "$tag" 0
+            done < "$list"
+            rm -f "$list" 2>/dev/null || true
+          }
+          scan_once() {
+            collect_dir "${HOME:-}/Library/Logs/DiagnosticReports" home
+            collect_dir "/Library/Logs/DiagnosticReports" system
+          }
+          count_dir() {
+            dir="$1"
+            tag="$2"
+            [ -d "$dir" ] || return 0
+            [ -e "$marker" ] || return 0
+            find "$dir" -type f -newer "$marker" \
+              \( -name '*.ips' -o -name '*.crash' \) -print \
+              > "$list" 2>/dev/null || true
+            while IFS= read -r src; do
+              [ -n "$src" ] || continue
+              process_report "$src" "$tag" 1
+              report_rc=$?
+              if [ "$report_rc" -eq 0 ] || [ "$report_rc" -eq 3 ]; then
+                continue
+              fi
+              skipped=$((skipped + 1))
+            done < "$list"
+            rm -f "$list" 2>/dev/null || true
+          }
+          scan_once
+          crash_seen=0
+          for log in "$work_dir/workspace-full.log" "$work_dir/complement.log" "$work_dir"/failures/*.log; do
+            [ -f "$log" ] || continue
+            if grep -F -q '(signal:' "$log" 2>/dev/null; then
+              crash_seen=1
+            fi
+          done
+          for exit_file in "$work_dir"/failures/*.exit; do
+            [ -f "$exit_file" ] || continue
+            exit_value=$(tr -d ' \r\n' < "$exit_file" 2>/dev/null)
+            case "$exit_value" in
+              -[0-9]*) crash_seen=1 ;;
+            esac
+          done
+          attempts=0
+          while [ "$crash_seen" -eq 1 ] && [ "$found" -eq 0 ] && [ "$attempts" -lt 6 ]; do
+            attempts=$((attempts + 1))
+            sleep "${CRASH_RESCAN_SLEEP:-10}"
+            scan_once
+          done
+          count_dir "${HOME:-}/Library/Logs/DiagnosticReports" home
+          count_dir "/Library/Logs/DiagnosticReports" system
+          if [ "$found" -eq 0 ] && [ "$partials" -eq 0 ]; then
+            printf 'none\n' >> "$index" 2>/dev/null || true
+          fi
+          printf 'skipped-newer %s\n' "$skipped" >> "$index" 2>/dev/null || true
+          echo "collected $found crash report(s), partial $partials, skipped $skipped newer non-matching report(s) into $crash_dir"
+          rm -f "$copied" "$list" "$records" 2>/dev/null || true
+          rm -f "$crash_dir"/.tmp.$$.* 2>/dev/null || true
+          exit 0
+      - name: Upload OS crash reports
+        if: ${{ always() && runner.os == 'macOS' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-crash-reports-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/workspace-full/crash-reports
+          if-no-files-found: ignore
           retention-days: 7
 
   bind:
