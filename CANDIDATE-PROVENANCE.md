@@ -119,14 +119,16 @@ Intgral hardening, not upstream); and SolidCraft
 `74e135a12e2abb90c9fe404ce2cf19c8217cafcf`, the `height_at` direction-rule
 reference.
 
-The final assembly was verified with the locked dependency graph and no path
-override: `cargo tree -i solidcore` reports the pinned git source at
-`8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5`. The full-workspace gate,
+The final assembly was verified locally on Linux x86_64 with the locked
+dependency graph and no path override: `cargo tree -i solidcore` reports the
+pinned git source at `8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5`. The
+full-workspace gate,
 `PROPTEST_CASES=0 cargo test --locked --offline --profile ci --workspace --no-fail-fast`,
 passed 6832 tests, ignored 30, and failed 4; the only failures were the four
 tests in `tests/KNOWN_FAILING_TESTS`. The gate sets `PROPTEST_CASES=0` (no
 random property inputs). With those four skipped, the complement exited 0 with
-0 failed.
+0 failed. This local result is not three-platform evidence; that comes from the
+hosted full-workspace run on the pull request head.
 
 ### History
 
