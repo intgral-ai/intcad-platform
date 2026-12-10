@@ -802,27 +802,64 @@ impl Session {
     }
 
     /// [`Self::opened`], its features evaluated under `validation` ([`Session::set_validation`]).
-    pub fn opened_validating(mut doc: Document, saved: Option<&solidcraft_doc::SavedModel>, validation: solidcraft_kernel::Validation) -> Self {
+    pub fn opened_validating(doc: Document, saved: Option<&solidcraft_doc::SavedModel>, validation: solidcraft_kernel::Validation) -> Self {
+        Self::opened_reporting(doc, saved.ok_or(solidcraft_io::ModelCacheMiss::NotSaved), validation).0
+    }
+
+    /// [`Self::opened_validating`], and whether the session is the model `doc`'s file kept, or
+    /// why it is not ([`Self::saved_model`]).
+    pub(crate) fn opened_reporting(
+        mut doc: Document,
+        saved: std::result::Result<&solidcraft_doc::SavedModel, solidcraft_io::ModelCacheMiss>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, std::result::Result<(), String>) {
         // A design's font files are checked like its other paths before it is evaluated.
         solidcraft_io::vfs::install_checks();
         // The session keeps what is hidden (an undo step of its own); the design file carries it.
         let visibility = std::mem::take(&mut doc.visibility);
         let doc = Arc::new(doc);
-        // A model saved under another check mode holds that mode's results: evaluated again.
-        let model = Self::saved_model(&doc, saved).filter(|model| model.validation() == validation).unwrap_or_else(|| {
-            let mut model = Model::new();
-            model.set_validation(validation);
-            model.evaluate_shared(&doc);
-            model
-        });
-        Self::with_model(doc, visibility, model)
+        let (model, cache) = match Self::saved_model(&doc, saved, validation) {
+            Ok(model) => (model, Ok(())),
+            Err(why) => {
+                let mut model = Model::new();
+                model.set_validation(validation);
+                model.evaluate_shared(&doc);
+                (model, Err(why))
+            }
+        };
+        (Self::with_model(doc, visibility, model), cache)
     }
 
-    /// The model `doc`'s file kept, when it is `doc`'s evaluation and the cache is not turned off.
-    pub(crate) fn saved_model(doc: &Arc<Document>, saved: Option<&solidcraft_doc::SavedModel>) -> Option<Model> {
-        saved
-            .filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())
-            .and_then(|saved| Model::adopt(doc, saved).map_err(|e| log::info!("the saved model is not used: {e}")).ok())
+    /// The model `doc`'s file kept, when it is `doc`'s evaluation under `validation` and the
+    /// cache is not turned off; otherwise why it is not used, in words.
+    pub(crate) fn saved_model(
+        doc: &Arc<Document>,
+        saved: std::result::Result<&solidcraft_doc::SavedModel, solidcraft_io::ModelCacheMiss>,
+        validation: solidcraft_kernel::Validation,
+    ) -> std::result::Result<Model, String> {
+        let saved = saved.map_err(|miss| miss.reason().to_string())?;
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+            return Err(format!("turned off by {}NO_MODEL_CACHE", solidcraft_geom::env::PREFIX));
+        }
+        let model = Model::adopt(doc, saved).map_err(|e| {
+            log::info!("the saved model is not used: {e}");
+            let miss = if Model::refused_as_changed(&e) {
+                solidcraft_io::ModelCacheMiss::DocumentChanged
+            } else {
+                solidcraft_io::ModelCacheMiss::Unreadable
+            };
+            miss.reason().to_string()
+        })?;
+        // A model saved under another check mode holds that mode's results: evaluated again.
+        if model.validation() != validation {
+            return Err(Self::saved_under(model.validation()));
+        }
+        Ok(model)
+    }
+
+    /// Why a saved model checked under `mode`, another mode than the session's, is not used.
+    pub(crate) fn saved_under(mode: solidcraft_kernel::Validation) -> String {
+        format!("saved under another check mode ({})", mode.id())
     }
 
     /// A session on `doc` evaluated as `model`, with what it hides.

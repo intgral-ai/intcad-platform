@@ -9,7 +9,7 @@ mod drawing;
 mod native_cache;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
-pub use native_cache::read_design_geometry;
+pub use native_cache::{ModelCacheMiss, read_design_geometry};
 pub use thumbnail::{THUMBNAIL_SIZE, read_design_thumbnail, read_design_thumbnail_file};
 
 use serde_json::{Map, Value, json};
@@ -762,10 +762,14 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         read_document(&mut self.reader)
     }
 
-    /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
-    fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
-        let document = self.reader.document(16 << 20).ok()?;
-        native_cache::read_geometry_before_document(&mut self.reader, &document).ok()
+    /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document. When
+    /// the model is not read, why.
+    fn geometry_before_document(&mut self) -> std::result::Result<solidcraft_doc::SavedModel, ModelCacheMiss> {
+        if !native_cache::kept(&self.reader) {
+            return Err(ModelCacheMiss::NotSaved);
+        }
+        let document = self.reader.document(16 << 20).map_err(native_cache::unreadable)?;
+        native_cache::read_geometry_before_document(&mut self.reader, &document)
     }
 }
 
@@ -779,6 +783,15 @@ pub(super) fn read(bytes: &[u8]) -> Result<Document> {
 /// keeps one seekable file handle instead of buffering the complete archive. JSON continues
 /// through the normal migrations.
 pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
+    read_design_file_and_model(path, notify).map(|(doc, model)| (doc, model.ok()))
+}
+
+/// [`read_design_file`], with why the model the file keeps was not read when it was not (a JSON
+/// design keeps none).
+pub fn read_design_file_and_model(
+    path: &str,
+    notify: Option<impl FnOnce(DesignPreview)>,
+) -> Result<(Document, std::result::Result<solidcraft_doc::SavedModel, ModelCacheMiss>)> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     if is_container_source(&mut source)? {
@@ -786,7 +799,7 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
         // A design with its model opens without a picture first: the model is the session.
         let model = reader.geometry_before_document();
         if let Some(notify) = notify
-            && model.is_none()
+            && model.is_err()
             && let Ok(preview) = read_preview(&mut reader.reader)
         {
             notify(preview);
@@ -795,7 +808,7 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
     } else {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
-        Ok((crate::read_design(&bytes)?, None))
+        Ok((crate::read_design(&bytes)?, Err(ModelCacheMiss::NotSaved)))
     }
 }
 
@@ -1585,6 +1598,49 @@ mod tests {
         manifest.as_object_mut().unwrap().remove("kernel");
         entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
         assert!(read_design_geometry(&package(&entries)).is_none());
+    }
+
+    /// Opening a design file says why the model it keeps was not read: one computed by another
+    /// evaluation source was "built from another source", one whose document was changed after its
+    /// model was saved (the document's digest is not the one the model records) "document
+    /// changed". The design itself opens either way, and a model that is read has no miss.
+    #[test]
+    fn a_saved_model_that_is_not_read_says_why() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let original = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&original["cache/model.json"]).unwrap();
+        let evaluation = manifest["evaluation"].as_str().unwrap();
+        // The same platform, other evaluation source.
+        let mut other = manifest.clone();
+        other["evaluation"] = json!(format!("{}/{}", "0".repeat(64), evaluation.rsplit('/').next().unwrap()));
+        let mut entries = original.clone();
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&other).unwrap());
+        let other_source = package(&entries);
+        // The document renamed after its model was saved; the model's record is as it was.
+        let mut metadata: Value = serde_json::from_slice(&original["document.json"]).unwrap();
+        metadata["name"] = json!("Renamed after saving");
+        let mut entries = original.clone();
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let changed = package(&entries);
+        let dir = std::env::temp_dir().join(format!("solidcraft-model-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            read_design_file_and_model(path.to_str().unwrap(), None::<fn(DesignPreview)>).unwrap()
+        };
+        let (read, model) = open("other-source.sc", &other_source);
+        assert_eq!(read.to_json(), doc.to_json());
+        assert_eq!(model.err().map(ModelCacheMiss::reason), Some("built from another source"));
+        let (read, model) = open("changed.sc", &changed);
+        assert_eq!(read.name, "Renamed after saving");
+        assert_eq!(model.err().map(ModelCacheMiss::reason), Some("document changed"));
+        let (_, model) = open("saved.sc", &bytes);
+        assert_eq!(model.map(|m| m.bodies.len()).ok(), Some(1), "the model of this source, for this document, is read");
+        let (_, model) = open("plain.sc", &write_design_container(&doc).unwrap());
+        assert_eq!(model.err().map(ModelCacheMiss::reason), Some("not saved with the design"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

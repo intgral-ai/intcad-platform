@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("open")
         .key("Ctrl+O")
         .noundo()
-        .params("path: .sc design (or a .solidcraft design from an earlier release), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ or glTF; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.xyz/.pts point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); names?: auto|solid|product|instance for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere) → open_elsewhere: {host, user, app, opened} when another app has the design open (its lock file is fresh)"),
+        .params("path: .sc design (or a .solidcraft design from an earlier release), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.igs/.fcstd/.3dm/.3mf/.stl/.obj/.glb/.gltf file (STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ or glTF; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.xyz/.pts point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); up?: z|y for a STEP, IGES, FreeCAD, Rhino or glTF file (see file.insert_step and file.insert_mesh); names?: auto|solid|product|instance for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere) → open_elsewhere: {host, user, app, opened} when another app has the design open (its lock file is fresh); model_cache: {used, reason?} for a design: whether it opened from the model its file keeps, and if not why (e.g. not saved with the design, built from another source, document changed, saved under another check mode), also logged"),
     CommandSpec::new("file.insert_step", "Insert STEP", insert_step)
         .at("SOLID", "INSERT")
         .icon("import")
@@ -397,13 +397,15 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Stamped before it is read: a write while it is being read is a change too.
     let disk = solidcraft_io::design_lock::stamp(path);
     let (doc, saved) = read_design(s, path)?;
-    let opened = Session::opened_at_validating(doc, saved.as_ref(), Some(path), s.validation());
-    opened_design(s, opened, path, read_only, disk)
+    let (opened, cache) = Session::opened_at_reporting(doc, saved.as_ref().map_err(|miss| *miss), Some(path), s.validation());
+    opened_design(s, opened, path, read_only, disk, &cache)
 }
 
-/// Read the design file at `path` for `doc.open`, under its file's name if it has none of its own.
-fn read_design(s: &mut Session, path: &str) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
-    let (mut doc, saved) = solidcraft_io::read_design_file(path, s.open_preview.take()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+/// Read the design file at `path` for `doc.open`, under its file's name if it has none of its own,
+/// with the model the file keeps or why it is not read.
+fn read_design(s: &mut Session, path: &str) -> Result<(Document, std::result::Result<solidcraft_doc::SavedModel, solidcraft_io::ModelCacheMiss>)> {
+    let (mut doc, saved) =
+        solidcraft_io::read_design_file_and_model(path, s.open_preview.take()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     if let Some(stem) = default_name_for(&doc.name, path) {
         doc.name = stem;
     }
@@ -411,19 +413,22 @@ fn read_design(s: &mut Session, path: &str) -> Result<(Document, Option<solidcra
 }
 
 /// `doc.open` of a design: `opened`, the design read from `path` and evaluated, takes `s`'s
-/// place, and the reply says what it is.
+/// place, and the reply says what it is, and whether it opened from the model its file keeps
+/// (`cache`, and if not why).
 fn opened_design(
     s: &mut Session,
     opened: Session,
     path: &str,
     read_only: bool,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
+    cache: &std::result::Result<(), String>,
 ) -> Result<Value> {
     s.replace_design(opened);
     s.disk = disk;
     s.read_only = read_only;
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let mut out = json!({"path": path, "features": s.doc.features.len(), "errors": errors, "name": s.doc.name});
+    out["model_cache"] = model_cache_reply(path, cache);
     if read_only {
         out["read_only"] = json!(true);
     }
@@ -432,6 +437,17 @@ fn opened_design(
         out["open_elsewhere"] = json!({"host": lock.host, "user": lock.user, "app": lock.app, "opened": lock.opened});
     }
     Ok(out)
+}
+
+/// `doc.open`'s `model_cache`: `{used: true}`, or `{used: false, reason}`. Logged too, so a slow
+/// open says why it evaluated every feature.
+fn model_cache_reply(path: &str, cache: &std::result::Result<(), String>) -> Value {
+    let reply = match cache {
+        Ok(()) => json!({"used": true}),
+        Err(reason) => json!({"used": false, "reason": reason}),
+    };
+    log::info!("{path}: model_cache: {reply}");
+    reply
 }
 
 /// The name a design never given one by its user is shown under.
@@ -585,13 +601,25 @@ impl Session {
 
     /// [`Self::opened_at`], its features evaluated under `validation` ([`Session::set_validation`]).
     pub fn opened_at_validating(
-        mut doc: Document,
+        doc: Document,
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> Self {
+        Self::opened_at_reporting(doc, saved.ok_or(solidcraft_io::ModelCacheMiss::NotSaved), path, validation).0
+    }
+
+    /// [`Self::opened_at_validating`], and whether the session is the model the file kept, or why
+    /// it is not ([`Session::opened_reporting`]).
+    pub(crate) fn opened_at_reporting(
+        mut doc: Document,
+        saved: std::result::Result<&solidcraft_doc::SavedModel, solidcraft_io::ModelCacheMiss>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, std::result::Result<(), String>) {
         super::component_link::resolve_design_links(&mut doc, path);
-        Self::opened_validating(doc, saved, validation).located(path)
+        let (opened, cache) = Self::opened_reporting(doc, saved, validation);
+        (opened.located(path), cache)
     }
 
     /// This session, just opened, as the design in the file at `path`.
@@ -1787,6 +1815,93 @@ mod tests {
         let measured = reopened.execute("inspect.measure", &json!({})).unwrap();
         assert!((measured["bodies"][0]["volume_mm3"].as_f64().unwrap() - 12000.).abs() < 1e-6);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// What this thread logged at the level the CLI's `--debug` shows (info, from the engine's
+    /// crates) that mentions `model_cache`, taken: the log is captured from the first call on.
+    fn logged_model_cache() -> Vec<String> {
+        use std::cell::RefCell;
+        thread_local! {
+            static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, m: &log::Metadata) -> bool {
+                m.level() <= log::Level::Info && m.target().starts_with("solidcraft")
+            }
+            fn log(&self, r: &log::Record) {
+                if self.enabled(r.metadata()) {
+                    let line = r.args().to_string();
+                    if line.contains("model_cache") {
+                        LINES.with(|l| l.borrow_mut().push(line));
+                    }
+                }
+            }
+            fn flush(&self) {}
+        }
+        static CAPTURE: Capture = Capture;
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            if log::set_logger(&CAPTURE).is_ok() {
+                log::set_max_level(log::LevelFilter::Info);
+            }
+        });
+        LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+
+    /// `doc.open` says whether a design opened from the model its file keeps, and if not why:
+    /// in its reply and in the log, both as `model_cache: {used, reason}`, so a slow open
+    /// explains itself. A model saved for the design before it was edited is "document changed".
+    #[test]
+    fn doc_open_says_whether_it_used_the_saved_model_and_why_not() {
+        let _ = logged_model_cache();
+        let dir = std::env::temp_dir().join(format!("solidcraft-model-cache-reason-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("box.sc").to_string_lossy().to_string();
+        let mut session = Session::new(Document::new("Cache reason"));
+        session.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        session.execute("file.save_as", &json!({"path": path})).unwrap();
+        // The reply's `model_cache`, after checking the log said the same of the same file.
+        let open = |validation: solidcraft_kernel::Validation, path: &str, expected: Value| {
+            let mut s = Session::default();
+            s.set_validation(validation);
+            let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+            assert_eq!(reply["model_cache"], expected, "{reply}");
+            assert_eq!(logged_model_cache(), vec![format!("{path}: model_cache: {expected}")]);
+            s
+        };
+        // What opening evaluated is the model's `recomputed`, its count over every evaluation:
+        // the refresh `execute` runs after `doc.open` finds every result current, so the last
+        // evaluation's count (`last_recomputed`) reads 0 whether or not the open evaluated.
+        let mut s = open(Default::default(), &path, json!({"used": true}));
+        assert_eq!(s.model.recomputed, 0);
+        let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume(&mut s) - 6000.).abs() < 1e-6);
+
+        // The box made 20 long after its model was saved: the file keeps the 10 mm box's model.
+        let mut changed = (*session.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Box { length, .. }) = changed.features.last_mut().map(|f| &mut f.kind) {
+            *length = "20".into();
+        }
+        let saved = saved_geometry(&session, &session.doc).unwrap();
+        let edited = dir.join("edited.sc").to_string_lossy().to_string();
+        std::fs::write(
+            &edited,
+            solidcraft_io::write_design_container_with_cache(&changed, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap(),
+        )
+        .unwrap();
+        let mut s = open(Default::default(), &edited, json!({"used": false, "reason": "document changed"}));
+        assert_eq!(s.model.recomputed, 1);
+        assert!((volume(&mut s) - 12000.).abs() < 1e-6);
+
+        // Opened under another check mode than the model was saved under.
+        let s = open(solidcraft_kernel::Validation::Off, &path, json!({"used": false, "reason": "saved under another check mode (each_feature)"}));
+        assert_eq!(s.model.recomputed, 1);
+
+        // Saved without its model.
+        session.execute("file.save_as", &json!({"path": path, "cache": false})).unwrap();
+        open(Default::default(), &path, json!({"used": false, "reason": "not saved with the design"}));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// #9170: a design holding a mesh body (an inserted STL) keeps its saved model and opens from
