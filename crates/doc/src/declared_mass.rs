@@ -211,11 +211,9 @@ impl Declarations {
             doc.components.iter().filter(keeps).filter_map(|c| doc.declaration(c.id)).map(|d| (d.component, d)).collect();
         let mut carried = HashMap::new();
         for (component, link) in &doc.links {
-            let names: Vec<&str> = st.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.as_str()).collect();
-            let slots = doc.feature(link.feature).map(|f| f.body_name_slots(names.len())).unwrap_or_default();
-            for (name, slot) in names.iter().zip(slots) {
+            for (name, slot) in doc.linked_body_slots(link, st) {
                 if let Some(c) = link.inherited.get(slot).and_then(|p| p.declared.clone()).filter(|c| usable_mass(c.mass_g)) {
-                    carried.insert((*name).to_string(), (*component, c));
+                    carried.insert(name.to_string(), (*component, c));
                 }
             }
         }

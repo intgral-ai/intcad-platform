@@ -860,3 +860,34 @@ fn a_linked_designs_declared_masses_come_with_its_bodies_and_another_value_here_
     assert_eq!(row(&r, "SUB-1")["mass_status"], "declared", "{r}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A linked body removed here leaves the others what each has in its own design: the next body
+/// does not take the removed one's declared mass, nor the material that one was given there since
+/// when Update Links reads the design again.
+#[test]
+fn a_linked_body_removed_here_leaves_the_others_their_own_properties() {
+    let dir = folder("declared-mass-removed");
+    let file = dir.join("kit.solidcraft");
+    let mut kit = Session::default();
+    for (k, (name, mass)) in [("Light", 5), ("Heavy", 20)].into_iter().enumerate() {
+        run(&mut kit, "component.create", json!({"name": name}));
+        run(&mut kit, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40 * k, 0, 0], "body_name": format!("{name}Body")}));
+        run(&mut kit, "material.assign", json!({"bodies": [format!("{name}Body")], "material": "Steel"}));
+        run(&mut kit, "component.activate", json!({"component": 0}));
+        run(&mut kit, "component.metadata.set", json!({"component": name, "part_number": name, "bom_type": "purchased"}));
+        run(&mut kit, "component.mass.set", json!({"component": name, "mass_g": mass, "source": "catalogue"}));
+    }
+    run(&mut kit, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    assert_link_mass(&mut s, c, 25.0);
+    run(&mut s, "solid.remove", json!({"bodies": ["LightBody"]}));
+    assert_link_mass(&mut s, c, 20.0);
+    run(&mut kit, "component.mass.set", json!({"component": "Heavy", "mass_g": 21, "source": "catalogue, rev B"}));
+    run(&mut kit, "material.assign", json!({"bodies": ["LightBody"], "material": "Aluminum"}));
+    run(&mut kit, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_link_mass(&mut s, c, 21.0);
+    assert_eq!(s.doc.materials.get("HeavyBody").map(String::as_str), Some("Steel"));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -491,14 +491,13 @@ fn inherit_faces(
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
     let state = s.model.state();
-    let names: Vec<String> = state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.clone()).collect();
-    let slots = s.doc.feature(link.feature).map(|f| f.body_name_slots(names.len())).unwrap_or_default();
+    let bodies: Vec<(String, usize)> = s.doc.linked_body_slots(&link, &state).into_iter().map(|(name, slot)| (name.to_string(), slot)).collect();
     let mut inherited = link.inherited.clone();
     inherited.resize(sources.len(), LinkedBodyProperties::default());
     let mut changed = false;
-    for (name, slot) in names.iter().zip(slots) {
-        let Some(source) = sources.get(slot) else { continue };
-        let old = link.inherited.get(slot);
+    for (name, slot) in &bodies {
+        let Some(source) = sources.get(*slot) else { continue };
+        let old = link.inherited.get(*slot);
         let current_definition = material_fingerprint(&s.doc, &s.doc.body_material(name))?;
         // A body with no material here reads as the default material, as the snapshot has it.
         let local = s.doc.materials.get(name).map_or(DEFAULT_MATERIAL, String::as_str);
@@ -542,7 +541,7 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         // The source's declared mass for this body: nothing here overrides it.
         changed |= next.declared != source.declared;
         next.declared.clone_from(&source.declared);
-        if let Some(snapshot) = inherited.get_mut(slot) {
+        if let Some(snapshot) = inherited.get_mut(*slot) {
             *snapshot = next;
         }
     }

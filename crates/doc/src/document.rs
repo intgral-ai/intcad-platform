@@ -3930,6 +3930,35 @@ impl Document {
             .collect()
     }
 
+    /// The bodies of `state` that a linked component's Import made, by name, each with its slot in
+    /// [`DesignLink::inherited`]. While all are there they take the slots in order; once one is
+    /// removed, each of the others keeps its own by its stored name, as it is or numbered
+    /// (`Plate (2)`) beside another body of that name.
+    pub fn linked_body_slots<'a>(&self, link: &DesignLink, state: &'a crate::ModelState) -> Vec<(&'a str, usize)> {
+        let Some(f) = self.feature(link.feature) else { return Vec::new() };
+        let bodies: Vec<&str> = state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.as_str()).collect();
+        let slots = f.body_name_slots(bodies.len().max(f.body_names.len()));
+        let mut free: Vec<usize> =
+            slots.into_iter().enumerate().filter(|(k, slot)| *k < bodies.len() || *slot < f.body_names.len()).map(|(_, slot)| slot).collect();
+        if bodies.len() >= free.len() {
+            return bodies.into_iter().zip(free).collect();
+        }
+        let stored = |slot: &usize| f.body_names.get(*slot).map(|n| n.trim()).filter(|n| !n.is_empty());
+        let numbered = |name: &'a str| name.strip_suffix(')')?.rsplit_once(" (").filter(|(_, n)| n.parse::<u32>().is_ok()).map(|(base, _)| base);
+        let mut found: Vec<Option<usize>> = vec![None; bodies.len()];
+        let passes: [&dyn Fn(&'a str) -> Option<&'a str>; 2] = [&|name: &'a str| Some(name), &numbered];
+        for key in passes {
+            for (&name, slot) in bodies.iter().zip(&mut found).filter(|(_, slot)| slot.is_none()) {
+                if let Some(at) = key(name).and_then(|name| free.iter().position(|k| stored(k) == Some(name))) {
+                    *slot = Some(free.remove(at));
+                }
+            }
+        }
+        // Names a design saved before they were stored does not have: in order, as before.
+        let mut rest = free.into_iter();
+        bodies.into_iter().zip(found).filter_map(|(name, slot)| Some((name, slot.or_else(|| rest.next())?))).collect()
+    }
+
     /// Recorded transfers already converted geometry into the new local frame.
     pub fn model_body_offset(&self, body: &crate::ModelBody) -> Option<&crate::Mat> {
         if body.transferred { None } else { self.body_offsets.get(&body.name) }
