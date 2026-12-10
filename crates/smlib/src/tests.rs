@@ -95,7 +95,7 @@ const NO_KERNEL: [&str; 14] = [
     "hold_a_kernel",
 ];
 
-const ANSWERING: [&str; 64] = [
+const ANSWERING: [&str; 68] = [
     "set_dump_dir",
     "current_call",
     "crash_test",
@@ -127,6 +127,10 @@ const ANSWERING: [&str; 64] = [
     "split_faces",
     "split_body",
     "split_body_by_sheet",
+    "edges_on_face",
+    "point_on_face",
+    "face_line_hits",
+    "face_bounds",
     "untrim_face",
     "extend_sheet",
     "face_points",
