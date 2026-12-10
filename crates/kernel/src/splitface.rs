@@ -592,6 +592,11 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, plane: &Pl
     // by surface kind alone or an error status: a cap or a sphere cut by another feature has
     // more faces or boundary loops and takes the splitter. Every other split error propagates.
     if is_closed_whole_sphere_face(target.record(), face) {
+        // Decided from the record alone, this miss still must not outrun a stop: the caller's
+        // legacy trim would otherwise take it for a geometric answer.
+        if crate::stopped() {
+            return Err(cancelled("split face"));
+        }
         return Ok(None);
     }
     let parts = split_body(tool, &SplitTool::Face { body: target, face })?;
@@ -686,6 +691,9 @@ fn prism_part(target: &Body, face: usize, part: &Body, planar: &[PlanarFace], se
 /// error); a missing curve/interval, an unsupported classification or any error is an error,
 /// never a certification.
 fn section_lies_on_face(target: &Body, face: usize, part: &Body, edges: &[usize], tolerance: f64) -> Result<bool> {
+    if crate::stopped() {
+        return Err(cancelled("split prism"));
+    }
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(invalid("the section tolerance is not positive"));
     }
@@ -698,7 +706,14 @@ fn section_lies_on_face(target: &Body, face: usize, part: &Body, edges: &[usize]
     let part_order = part_order.ok_or_else(|| invalid("a piece's record is numbered unlike its SMLib body"))?;
     let native_face = native_index(&target_order.faces, face, "face")?;
     let native_edges: Vec<usize> = edges.iter().map(|&e| native_index(&part_order.edges, e, "edge")).collect::<Result<_>>()?;
-    target_native.edges_on_face(&part_native, native_face, &native_edges, tolerance).map_err(|e| KernelError::smlib("split prism", e))
+    let on = target_native.edges_on_face(&part_native, native_face, &native_edges, tolerance).map_err(|e| KernelError::smlib("split prism", e))?;
+    // The query borrows a body and so runs without a token: the check after it is what observes
+    // a stop that came in meanwhile. A query error, an internal one above all, was returned
+    // above as it is and is never turned into a cancellation.
+    if crate::stopped() {
+        return Err(cancelled("split prism"));
+    }
+    Ok(on)
 }
 
 /// The canonical cancellation refusal for a face query on the certified route, whose kernel
@@ -1202,6 +1217,18 @@ mod tests {
         assert!(e.to_lowercase().contains("cancel"), "{e}");
     }
 
+    /// A stop at the closed-sphere boundary is a cancellation, not the miss the legacy trim takes.
+    #[test]
+    fn a_stopped_sphere_split_is_cancelled_not_a_miss() {
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 40.0), 15.0).unwrap();
+        let tool = box_solid(Vec3::new(-1.0, -1.0, 20.0), Vec3::new(1.0, 1.0, 22.0)).unwrap();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let r = stop.within(|| face_split_if_on_face(&tool, &ball, 0, &Plane::XY, 20.0, 26.0));
+        let e = r.expect_err("a stopped sphere split silently became a miss").to_string();
+        assert!(e.to_lowercase().contains("cancel"), "{e}");
+    }
+
     /// A full sphere's closed face is the one known construction the legacy trim still serves:
     /// identified by the stored surface, ahead of the splitter, and returned as a miss.
     #[test]
@@ -1346,6 +1373,20 @@ mod tests {
         let r = stop.within(|| face_line_hits(&b, top, Vec3::new(5.0, 5.0, 10.0), Vec3::Z));
         let e = r.expect_err("a stopped face query").to_string();
         assert!(e.to_lowercase().contains("cancel"), "{e}");
+    }
+
+    /// A pre-stopped token surfaces as a cancellation at the section certification boundary, not
+    /// a failure.
+    #[test]
+    fn a_stopped_section_certification_is_cancelled() {
+        let target = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = top(&target, 30.0);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let r = stop.within(|| section_lies_on_face(&target, top, &target, &[0], 1e-6));
+        let e = r.expect_err("a stopped section certification");
+        let why = e.to_string();
+        assert!(e.is_cancelled() && why.contains("split prism: cancelled"), "{why}");
     }
 
     #[test]
