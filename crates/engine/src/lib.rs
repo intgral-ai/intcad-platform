@@ -829,9 +829,12 @@ impl Session {
             .and_then(|saved| Model::adopt(doc, saved).map_err(|e| log::info!("the saved model is not used: {e}")).ok())
     }
 
-    /// A session on `doc` evaluated as `model`, with what it hides.
+    /// A session on `doc` evaluated as `model`, with what it hides. A library grade this build's
+    /// grade library does not confirm is the user's ([`Session::review_library_grades`]), and a
+    /// design saved before parts had a material of their own gets its part materials now
+    /// ([`Session::adopt_part_materials`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        Session {
+        let mut session = Session {
             stop: Default::default(),
             is_copy: false,
             saved: doc.clone(),
@@ -907,7 +910,10 @@ impl Session {
             motion_traces: Default::default(),
             command_check: None,
             crash_journal: false,
-        }
+        };
+        session.review_library_grades();
+        session.adopt_part_materials();
+        session
     }
 
     /// Become `fresh` (another design opened, recovered or started), keeping the settings that
@@ -2531,6 +2537,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         name,
         units,
         metadata,
+        part_material,
+        declared_mass,
+        standard_masses,
         params,
         text_params,
         features: _,
@@ -2550,6 +2559,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         point_clouds,
         param_comments,
         materials,
+        legacy_body_materials,
         print_faces,
         user_materials,
         appearances,
@@ -2568,6 +2578,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *metadata == b.metadata
+        && *part_material == b.part_material
+        && *declared_mass == b.declared_mass
+        && *standard_masses == b.standard_masses
         && *params == b.params
         && *text_params == b.text_params
         && *marker == b.marker
@@ -2586,6 +2599,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *point_clouds == b.point_clouds
         && *param_comments == b.param_comments
         && *materials == b.materials
+        && *legacy_body_materials == b.legacy_body_materials
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances

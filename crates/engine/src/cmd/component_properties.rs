@@ -8,7 +8,9 @@ use solidcraft_doc::{Document, Mat};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
-use crate::cmd::mass_properties::{unassigned_warning, weigh};
+use solidcraft_doc::declared_mass::{Cover, Declarations};
+
+use crate::cmd::mass_properties::{DeclaredNotes, unassigned_warning, weigh_covered};
 use crate::params::bad;
 use crate::schema::mass_properties::MassStatus;
 use crate::{Result, Session};
@@ -86,7 +88,7 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "no active component"))?
     };
-    let mut out = properties(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let mut out = properties(s, &doc, &path, false, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
     out["component"] = json!(id);
     out["name"] = json!(name);
     Ok(out)
@@ -107,7 +109,7 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(cmd, "occurrence has multiple placements; supply its `path`")),
         }
     };
-    let mut out = properties(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let mut out = properties(s, &doc, &path, true, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
     out["occurrence"] = json!(id);
     out["name"] = json!(doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.as_str()));
     Ok(out)
@@ -202,7 +204,11 @@ fn measure_placed(body: &solidcraft_doc::ModelBody, transform: Mat) -> Result<Pl
     })
 }
 
-fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<Vec3>, cmd: &str) -> Result<Value> {
+/// The physical properties of the placement `selected` (the design's own when empty) and, with
+/// `descendants`, everything placed below it. `from_root`: a placement of the design, whose
+/// declared masses are read along its whole path from the top of the design, so a bought part
+/// with one around it covers it; otherwise a definition measured on its own, read from it down.
+fn properties(s: &Session, doc: &Document, selected: &[u64], from_root: bool, descendants: bool, about: Option<Vec3>, cmd: &str) -> Result<Value> {
     let state = s.model.state();
     let mut bodies = Vec::new();
     let (mut volume, mut area, mut mass) = (0.0, 0.0, 0.0);
@@ -253,8 +259,45 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
     let mut done = 0;
     // Closed bodies' (mass, centre of mass, inertia about it), all in world axes.
     let mut parts: Vec<(f64, Vec3, Option<Tensor3>)> = Vec::new();
+    // Declared masses: the outermost declared bought definition on a placement's path covers the
+    // bodies below it; the path starts at the top of the design for a placement (`from_root`), at
+    // what is measured for a definition on its own.
+    let declared = Declarations::new(doc, &state);
+    let (root, depth) = if from_root { (0, 0) } else { selected_placements.first().map_or((0, 0), |(c, path, _)| (*c, path.len())) };
+    let mut notes = DeclaredNotes::default();
+    let mut listed: Vec<Value> = Vec::new();
+    let mut listed_declared: BTreeSet<u64> = BTreeSet::new();
+    // A declared definition measured on its own weighs its own value, though every placement of
+    // it is inside a bought part whose declared mass counts there instead: said in a warning.
+    let inside = (!from_root && root != 0 && declared.of(root).is_some())
+        .then(|| placements(doc, cmd).ok())
+        .flatten()
+        .map(|all| all.into_iter().filter(|(c, _, _)| *c == root).map(|(_, path, _)| path).collect::<Vec<_>>())
+        .filter(|paths| !paths.is_empty() && paths.iter().all(|path| declared.nested(&declared.chain(0, path)).contains(&root)))
+        .map(|_| {
+            let name = doc.components.iter().find(|c| c.id == root).map_or("", |c| c.name.as_str());
+            format!(
+                "mass_declared_nested: `{name}` is placed only inside bought parts with a declared mass of their own: wherever it is \
+                 placed, theirs counts, not its own"
+            )
+        });
+    // A declared mass without a closed body to sit in counts, but has no centre.
+    let mut unplaced = false;
     for (component, path, transform) in selected_placements {
         placement_count += 1;
+        let chain = declared.chain(root, path.get(depth..).unwrap_or_default());
+        notes.placement(&declared, &chain);
+        if let Some(d) = declared.outermost(&chain) {
+            if listed_declared.insert(d.component) {
+                listed.push(declared_entry(doc, d.component, d.mass_g, &d.source, d.part.as_ref(), d.file.as_deref(), None));
+            }
+            // A declared mass without a closed body counts once, at its own placement.
+            if d.component == component && declared.density(component).is_none() {
+                mass += d.mass_g;
+                status = status.max(MassStatus::Declared);
+                unplaced = true;
+            }
+        }
         for &(index, body) in by_component.get(&component).into_iter().flatten() {
             if let Some(w) = &watch {
                 if w.cancelled() {
@@ -275,8 +318,18 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
                 measured.area = corrected.area;
                 measured.centroid = corrected.centroid;
             }
-            // Without a material: unknown, or at the default density, as the session says.
-            let weighing = weigh(doc, &body.name, s.unassigned_material_mass);
+            // A declared mass covers it, or it weighs by its material; without one, unknown or at the
+            // default density, as the session says.
+            let cover = declared.cover(&chain, body);
+            notes.body(doc, &cover, body);
+            if let Cover::Carried { link, carried, .. } = &cover {
+                let file = doc.links.get(link).map(|l| l.path.as_str());
+                let entry = declared_entry(doc, *link, carried.mass_g, &carried.source, carried.part.as_ref(), file, Some(&carried.component));
+                if !listed.contains(&entry) {
+                    listed.push(entry);
+                }
+            }
+            let weighing = weigh_covered(doc, &cover, body, s.unassigned_material_mass);
             let closed = measured.closed;
             let density = weighing.density.filter(|_| closed);
             let body_mass = density.map(|density| measured.volume * density / 1000.0);
@@ -288,7 +341,7 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
             if closed {
                 volume += measured.volume;
                 status = status.max(weighing.status);
-                if weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
+                if matches!(cover, Cover::None) && weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
                     no_material.push(body.name.clone());
                 }
                 if let Some(body_mass) = body_mass {
@@ -304,14 +357,19 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
             faces += measured.faces;
             edges += measured.edges;
             vertices += measured.vertices;
-            bodies.push(json!({"name": body.name, "component": component, "path": path,
+            let mut entry = json!({"name": body.name, "component": component, "path": path,
                 "material": weighing.material,
                 "closed": closed, "density_g_cm3": density,
                 "mass_g": body_mass, "mass_status": if closed { weighing.status } else { MassStatus::NotApplicable },
                 "volume_mm3": closed.then_some(measured.volume),
                 "area_mm2": measured.area, "center_of_mass": closed.then_some(measured.centroid),
                 "inertia_g_mm2": body_inertia,
-                "bbox": {"min": measured.bbox.min, "max": measured.bbox.max}}));
+                "bbox": {"min": measured.bbox.min, "max": measured.bbox.max}});
+            // What its own material would make a body a declared mass covers weigh.
+            if !matches!(cover, Cover::None) {
+                entry["modelled_mass_g"] = json!(weighing.modelled.filter(|_| closed).map(|d| measured.volume * d / 1000.0));
+            }
+            bodies.push(entry);
         }
     }
     if let Some(w) = &watch {
@@ -322,7 +380,7 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
     }
     // A total that includes a body of unknown mass is unknown: never a partial sum.
     let known = status != MassStatus::Unknown;
-    let centroid = if known && mass > 0.0 { Some(moment / mass) } else { None };
+    let centroid = if known && mass > 0.0 && !unplaced { Some(moment / mass) } else { None };
     if centroid.is_some_and(|point| !point.is_finite()) {
         return Err(bad(cmd, "center of mass exceeds supported numeric range"));
     }
@@ -340,7 +398,7 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
     let mut out = json!({"path": selected, "coordinate_frame": "world", "descendants": descendants,
         "placement_count": placement_count, "body_count": bodies.len(), "bodies": bodies,
         "total": {"open_bodies_skipped": skipped, "volume_mm3": volume, "area_mm2": area, "mass_g": known.then_some(mass),
-            "mass_status": status, "center_of_mass": centroid, "first_moment_g_mm": known.then_some(moment), "inertia_g_mm2": at_centre,
+            "mass_status": status, "center_of_mass": centroid, "first_moment_g_mm": (known && !unplaced).then_some(moment), "inertia_g_mm2": at_centre,
             "principal_moments_g_mm2": principal.map(|(moments, _)| moments), "principal_axes": principal.map(|(_, axes)| axes),
             "bbox": bbox, "faces": faces, "edges": edges, "vertices": vertices}});
     if let Some(point) = about {
@@ -348,10 +406,37 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
             centroid.zip(at_centre).map(|(c, i)| inertia::shifted(&i, mass, point - c)).filter(|i| i.iter().flatten().all(|x| x.is_finite()));
         out["total"]["inertia_about"] = json!({"point": point, "inertia_g_mm2": shifted});
     }
-    if let Some(warning) = unassigned_warning(s.unassigned_material_mass.status(), &no_material) {
-        out["warnings"] = json!([warning]);
+    out["declared"] = Value::Array(listed);
+    let warnings: Vec<String> =
+        unassigned_warning(s.unassigned_material_mass.status(), &no_material).into_iter().chain(notes.warnings(doc)).chain(inside).collect();
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
+}
+
+/// One declaration as the properties list it: the declaring definition (for a linked design's,
+/// the linked component and, as `name`, its definition there), the value, its source, and the
+/// standard size and source design when it has them.
+fn declared_entry(
+    doc: &Document,
+    component: u64,
+    mass_g: f64,
+    source: &str,
+    part: Option<&solidcraft_doc::StandardPart>,
+    file: Option<&str>,
+    name: Option<&str>,
+) -> Value {
+    let name =
+        name.map(str::to_string).unwrap_or_else(|| doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default());
+    let mut entry = json!({"component": component, "name": name, "mass_g": mass_g, "source": source});
+    if let Some(part) = part {
+        entry["part"] = json!(part);
+    }
+    if let Some(file) = file {
+        entry["file"] = json!(file);
+    }
+    entry
 }
 
 /// The tessellating work a properties command did on this thread, for tests: placed copies

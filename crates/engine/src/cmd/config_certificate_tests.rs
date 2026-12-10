@@ -140,10 +140,13 @@ fn legacy_v9_imported_emboss_anchor_and_ordinary_face_paint_replay_without_renam
     let FeatureKind::Sketch { plane, .. } = &reopened.doc.feature(badge).unwrap().kind else { panic!() };
     assert_eq!(plane, &saved_plane);
     assert_eq!(reopened.doc.appearances.faces, paint);
-    assert_eq!(reopened.doc.materials.get("Sleeve"), Some(&"Steel".to_string()));
     assert!(reopened.model.result(anchored.id).unwrap().error.is_none());
     let state = reopened.model.state();
     let body = state.body("Sleeve").unwrap();
+    // Still steel: saved before parts had a material of their own, the design's only body's
+    // material is now the design's part material, which the body follows.
+    assert_eq!(reopened.doc.model_body_material(body).as_deref(), Some("Steel"));
+    assert_eq!(reopened.doc.part_material(0), Some("Steel"));
     assert!((body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().measure().volume - volume).abs() < 1e-8);
     assert!(!reopened.doc.face_colors(body).is_empty());
 }

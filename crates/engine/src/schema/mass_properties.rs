@@ -23,6 +23,9 @@ pub enum MassStatus {
     NotApplicable,
     /// From each body's volume and the density of the material assigned to it.
     Measured,
+    /// A bought part's mass as its supplier declares it, spread over its closed bodies by their
+    /// volume.
+    Declared,
     /// A body has no material, so it was weighed at the default material's density.
     Assumed,
     /// A body has no material and no density was assumed for it: the mass is not known.
@@ -104,6 +107,9 @@ pub struct BodyMassEntry {
     pub name: String,
     /// Its physical material (the default material when none is assigned).
     pub material: String,
+    /// The density it is weighed at; for a body whose mass is unknown (a declared mass that
+    /// cannot be spread over it or that linked designs disagree on), its material's, which it is
+    /// not weighed at.
     pub density_g_cm3: f64,
     /// A closed solid: an open body (a surface) has no volume and adds no mass.
     pub closed: bool,
@@ -111,7 +117,9 @@ pub struct BodyMassEntry {
     pub volume_mm3: Option<f64>,
     pub mass_kg: Option<f64>,
     /// `measured` with a material, `assumed` without one (weighed at the default material's
-    /// density), `not_applicable` for an open body.
+    /// density), `declared` under a declared mass, `unknown` (no mass) under a declared mass that
+    /// cannot be spread over it or that linked designs disagree on, `not_applicable` for an open
+    /// body.
     #[serde(default)]
     pub mass_status: MassStatus,
 }
@@ -174,6 +182,10 @@ pub struct AssemblyMassResult {
     /// dynamics model needs a mass (each listed once, in `occurrences` order). A warning names them too.
     #[serde(default)]
     pub assumed_material: Vec<String>,
+    /// Bought parts with a declared mass and no closed body to carry it, by name: left out of the
+    /// dynamics model (a warning names them too), though the design's properties count them.
+    #[serde(default)]
+    pub not_in_dynamics: Vec<String>,
     /// Approximations made (open bodies, repeated subassemblies, scaled frames, assumed
     /// materials).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

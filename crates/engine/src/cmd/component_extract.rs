@@ -295,6 +295,9 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
+    // The component's part material and declared mass are the new design's own.
+    part.part_material = source.components.iter().find(|c| c.id == comp).and_then(|c| c.part_material.clone());
+    part.declared_mass = source.components.iter().find(|c| c.id == comp).and_then(|c| c.declared_mass.clone());
     part.features.retain(|f| sc.inside.contains(&f.id));
     for f in &mut part.features {
         f.component = to_root(f.component);
@@ -603,7 +606,14 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
         f.link_faces = faces;
     }
     let path = stored(s.path.as_deref(), &file);
-    s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, ..Default::default() });
+    let d = s.doc_mut();
+    d.links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, ..Default::default() });
+    // A linked component's material and declared mass come from its design: its bodies take what
+    // they are made of there (`inherit_properties`), so it keeps neither here.
+    if let Some(c) = d.components.iter_mut().find(|c| c.id == comp) {
+        c.part_material = None;
+        c.declared_mass = None;
+    }
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {

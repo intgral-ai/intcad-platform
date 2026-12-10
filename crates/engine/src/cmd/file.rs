@@ -986,7 +986,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         written.push(t.clone());
     }
     Ok(json!({"path": path, "format": "Urdf", "files": written, "links": pkg.model.links.len(), "joints": pkg.model.joints.len(),
-            "assumed_material": pkg.assumed_material, "warnings": pkg.warnings}))
+            "assumed_material": pkg.assumed_material, "not_in_dynamics": pkg.not_in_dynamics, "warnings": pkg.warnings}))
 }
 
 fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2325,5 +2325,156 @@ mod tests {
         for o in formats::DESIGN_SAVE_OPTIONS {
             assert!(params_of("file.save_as").contains(o.param), "`{}` is not a documented parameter of file.save_as", o.param);
         }
+    }
+
+    fn ran(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// `s`'s design as the format before part materials wrote it, at `path`.
+    fn write_previous_format(s: &Session, path: &std::path::Path) {
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        old["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT - 1));
+        if let Some(o) = old.as_object_mut() {
+            o.remove("format_pending");
+        }
+        std::fs::write(path, old.to_string()).unwrap();
+    }
+
+    /// What each body of the design weighs, by name.
+    fn body_masses(s: &mut Session) -> std::collections::BTreeMap<String, f64> {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let m = ran(s, "inspect.measure", json!({"bodies": [name]}));
+                let mass = m["total"]["mass_g"].as_f64().unwrap_or_else(|| panic!("{name} has a mass: {m}"));
+                (name, mass)
+            })
+            .collect()
+    }
+
+    /// A design saved before a part had a material of its own opens with one for each part
+    /// (and the design itself) whose closed bodies all have one and the same material, and
+    /// those bodies follow it; a part whose bodies have different materials, or some none, keeps
+    /// each body's own; a part without any has none. Nothing weighs differently, opening is no
+    /// change (nothing to save or undo), and the part materials are saved from then on. A
+    /// design saved in this format is opened as it is.
+    #[test]
+    fn an_older_design_gives_each_part_whose_bodies_share_one_material_that_material() {
+        let dir = name_dir("part-materials");
+        let mut s = Session::default();
+        let parts: [(&str, [(&str, Option<&str>); 2]); 4] = [
+            ("Same", [("SameA", Some("Aluminum")), ("SameB", Some("Aluminum"))]),
+            ("Different", [("DifferentA", Some("Steel")), ("DifferentB", Some("Aluminum"))]),
+            ("Bare", [("BareA", None), ("BareB", None)]),
+            ("Half", [("HalfA", Some("Brass")), ("HalfB", None)]),
+        ];
+        for (i, (part, bodies)) in parts.iter().enumerate() {
+            ran(&mut s, "component.create", json!({"name": part}));
+            for (j, (body, _)) in bodies.iter().enumerate() {
+                let corner = [i as f64 * 40.0, j as f64 * 15.0, 0.0];
+                ran(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5 + 5 * j, "corner": corner, "body_name": body}));
+            }
+            ran(&mut s, "component.activate", json!({"component": 0}));
+            for (body, material) in bodies {
+                if let Some(material) = material {
+                    ran(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+                }
+            }
+        }
+        ran(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "body_name": "RootBody"}));
+        ran(&mut s, "material.assign", json!({"bodies": ["RootBody"], "material": "Steel"}));
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+        let before = body_masses(&mut s);
+        let old = dir.join("old.json");
+        write_previous_format(&s, &old);
+
+        let mut opened = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut opened);
+        ran(&mut opened, "doc.open", json!({"path": old}));
+        let part_material = |s: &mut Session, c: Value| ran(s, "component.metadata", json!({"component": c}))["part_material"]["material"].clone();
+        for (component, material) in [(json!("Same"), json!("Aluminum")), (json!(0), json!("Steel"))] {
+            assert_eq!(part_material(&mut opened, component.clone()), material, "{component}");
+        }
+        for component in ["Different", "Bare", "Half"] {
+            assert_eq!(part_material(&mut opened, json!(component)), Value::Null, "{component}");
+        }
+        let own: Vec<(&str, &str)> = opened.doc.materials.iter().map(|(b, m)| (b.as_str(), m.as_str())).collect();
+        assert_eq!(own, [("DifferentA", "Steel"), ("DifferentB", "Aluminum"), ("HalfA", "Brass")], "the equal ones are cleared");
+        let after = body_masses(&mut opened);
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+        for (body, mass) in &before {
+            assert!((after[body] - mass).abs() <= 1e-9, "{body}: {mass} g before, {} g after", after[body]);
+        }
+        let bom = ran(&mut opened, "assembly.bom", json!({}));
+        let status = |definition: &str| {
+            let rows = bom["rows"].as_array().unwrap();
+            rows.iter().find(|r| r["definition"] == definition).map(|r| r["material_status"].clone()).unwrap_or_else(|| panic!("{bom}"))
+        };
+        for (definition, expected) in [("Same", "generic"), ("Different", "generic"), ("Bare", "none"), ("Half", "mixed")] {
+            assert_eq!(status(definition), expected, "{definition}: {bom}");
+        }
+        assert!(!opened.is_dirty(), "opening is no change");
+        assert!(opened.undo.is_empty(), "and nothing to undo");
+
+        let new = dir.join("new.json");
+        ran(&mut opened, "file.save_as", json!({"path": new}));
+        let mut again = Session::default();
+        ran(&mut again, "doc.open", json!({"path": new}));
+        assert_eq!(*again.doc, *opened.doc, "saved and read back as it is");
+        assert_eq!(part_material(&mut again, json!("Same")), json!("Aluminum"));
+
+        // A design of this format: its bodies keep their materials, and no part has one.
+        let current = dir.join("current.json");
+        ran(&mut s, "file.save_as", json!({"path": current}));
+        let mut now = Session::default();
+        ran(&mut now, "doc.open", json!({"path": current}));
+        assert_eq!(part_material(&mut now, json!("Same")), Value::Null);
+        assert_eq!(now.doc.materials, s.doc.materials);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Giving a design part materials as it opens leaves its declared masses as they were: a
+    /// design marked for that step, with a declared mass on a bought part, on a standard part's
+    /// size and on the design itself, opens with its part materials and the same declared masses,
+    /// and opening is still no change.
+    #[test]
+    fn giving_a_design_part_materials_as_it_opens_leaves_its_declared_masses() {
+        let dir = name_dir("declared-masses");
+        let mut s = Session::default();
+        ran(&mut s, "component.create", json!({"name": "Bolt"}));
+        ran(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BoltBody"}));
+        ran(&mut s, "component.activate", json!({"component": 0}));
+        ran(&mut s, "material.assign", json!({"bodies": ["BoltBody"], "material": "Steel"}));
+        ran(&mut s, "component.metadata.set", json!({"component": "Bolt", "bom_type": "purchased"}));
+        let screw = ran(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [30, 0, 0]}));
+        let screw = screw["component"].clone();
+        let declared = [
+            (json!("Bolt"), json!({"mass_g": 3.1, "source": "datasheet"})),
+            (screw, json!({"mass_g": 4.2, "source": "catalogue"})),
+            (json!("root"), json!({"mass_g": 50.0, "source": "module datasheet"})),
+        ];
+        for (component, value) in &declared {
+            ran(&mut s, "component.mass.set", json!({"component": component, "mass_g": value["mass_g"], "source": value["source"]}));
+        }
+        s.doc_mut().legacy_body_materials = true;
+        let marked = dir.join("marked.json");
+        ran(&mut s, "file.save_as", json!({"path": marked}));
+
+        let mut opened = Session::default();
+        ran(&mut opened, "doc.open", json!({"path": marked}));
+        let read = ran(&mut opened, "component.metadata", json!({"component": "Bolt"}));
+        assert_eq!(read["part_material"]["material"], "Steel", "the step ran: {read}");
+        assert!(!opened.doc.legacy_body_materials);
+        for (component, value) in &declared {
+            let read = ran(&mut opened, "component.metadata", json!({"component": component}));
+            assert_eq!(&read["declared_mass"], value, "{component}: {read}");
+        }
+        let bom = ran(&mut opened, "assembly.bom", json!({}));
+        let bolt = bom["rows"].as_array().and_then(|rows| rows.iter().find(|r| r["definition"] == "Bolt")).cloned().unwrap_or_default();
+        assert_eq!((bolt["mass_g"].as_f64(), bolt["mass_status"].as_str()), (Some(3.1), Some("declared")), "{bom}");
+        assert!(!opened.is_dirty(), "opening is no change");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

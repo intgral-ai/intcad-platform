@@ -1,0 +1,1650 @@
+{
+ "about": "Stock grades a shop can buy: a short grade, a density in g/cm3 and the public sources it was read from. Reference data for review, not certified design values. A card, where there is one, holds the source's other properties; processes, where given, are the only processes the grade applies to.",
+ "grades": [
+  {
+   "grade": "304",
+   "designation": "304 stainless steel plate - Sandmeyer reference",
+   "family": "metal",
+   "density_g_cm3": 7.9,
+   "sources": [
+    {
+     "id": "sandmeyer-304",
+     "title": "Sandmeyer Steel Alloy 304/304L plate",
+     "reference": "https://www.sandmeyersteel.com/alloy-304-304l/"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "304 stainless steel plate - Sandmeyer reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "sandmeyer-304",
+      "title": "Sandmeyer Steel Alloy 304/304L plate",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.sandmeyersteel.com/alloy-304-304l/"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 7900.0
+      },
+      "source_id": "sandmeyer-304",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier 304/304L plate reference; verify grade, heat and thickness. Main table is the numerical authority. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 500.0
+      },
+      "source_id": "sandmeyer-304",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier 304/304L plate reference; verify grade, heat and thickness. Main table is the numerical authority. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[273.15,373.15],\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 599843884.506
+      },
+      "source_id": "sandmeyer-304",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier 304/304L plate reference; verify grade, heat and thickness. Main table is the numerical authority. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        16.3,
+        16.3,
+        16.3
+       ],
+       "axes": "material123"
+      },
+      "source_id": "sandmeyer-304",
+      "conditions": {
+       "temperature_k": 373.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier 304/304L plate reference; verify grade, heat and thickness. Main table is the numerical authority. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        1.66e-05,
+        1.66e-05,
+        1.66e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "sandmeyer-304",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier 304/304L plate reference; verify grade, heat and thickness. Main table is the numerical authority. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[293.15,373.15],\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 289579806.313
+      },
+      "source_id": "sandmeyer-304",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier 304/304L plate reference; verify grade, heat and thickness. Main table is the numerical authority. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"0.2% proof stress\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "6061-T6",
+   "designation": "6061-T6 aluminium sheet - supplier reference",
+   "family": "metal",
+   "density_g_cm3": 2.7,
+   "sources": [
+    {
+     "id": "alfa-6061",
+     "title": "Alfa Chemistry aluminium alloy 6061",
+     "reference": "https://alloys.alfa-chemistry.com/aluminum-alloy-6061.html"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "6061-T6 aluminium sheet - supplier reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "alfa-6061",
+      "title": "Alfa Chemistry aluminium alloy 6061",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://alloys.alfa-chemistry.com/aluminum-alloy-6061.html"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 2700.0
+      },
+      "source_id": "alfa-6061",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "6061-T6 sheet, 0.020-0.500 in; physical constants are general supplier 6061 values. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "elasticity",
+       "model": {
+        "symmetry": "isotropic",
+        "young_modulus_pa": 70000000000.0,
+        "poisson_ratio": 0.33
+       }
+      },
+      "source_id": "alfa-6061",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "6061-T6 sheet, 0.020-0.500 in; physical constants are general supplier 6061 values. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference model; not validated part behavior."
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 289579806.313
+      },
+      "source_id": "alfa-6061",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "6061-T6 sheet, 0.020-0.500 in; physical constants are general supplier 6061 values. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        166.0,
+        166.0,
+        166.0
+       ],
+       "axes": "material123"
+      },
+      "source_id": "alfa-6061",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "6061-T6 sheet, 0.020-0.500 in; physical constants are general supplier 6061 values. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        2.34e-05,
+        2.34e-05,
+        2.34e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "alfa-6061",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "6061-T6 sheet, 0.020-0.500 in; physical constants are general supplier 6061 values. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 241316505.261
+      },
+      "source_id": "alfa-6061",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "6061-T6 sheet, 0.020-0.500 in; physical constants are general supplier 6061 values. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "Ti-6Al-4V",
+   "designation": "Ti-6Al-4V Grade 5 - Metalcor reference",
+   "family": "metal",
+   "density_g_cm3": 4.43,
+   "sources": [
+    {
+     "id": "metalcor-ti5",
+     "title": "Metalcor titanium grade 5 3.7164/65",
+     "reference": "https://www.metalcor.de/en/datenblatt/125/"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "Ti-6Al-4V Grade 5 - Metalcor reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "metalcor-ti5",
+      "title": "Metalcor titanium grade 5 3.7164/65",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.metalcor.de/en/datenblatt/125/"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 4430.0
+      },
+      "source_id": "metalcor-ti5",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Grade 5 supplier reference; product form and anneal must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 560.0
+      },
+      "source_id": "metalcor-ti5",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Grade 5 supplier reference; product form and anneal must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        7.1,
+        7.1,
+        7.1
+       ],
+       "axes": "material123"
+      },
+      "source_id": "metalcor-ti5",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Grade 5 supplier reference; product form and anneal must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "C11000",
+   "designation": "C11000 ETP copper - CDA reference",
+   "family": "metal",
+   "density_g_cm3": 8.91292931669,
+   "sources": [
+    {
+     "id": "cda-c11000",
+     "title": "Copper Development Association C11000",
+     "reference": "https://alloys.copper.org/alloy/C11000"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "C11000 ETP copper - CDA reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "cda-c11000",
+      "title": "Copper Development Association C11000",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://alloys.copper.org/alloy/C11000"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 8912.92931669
+      },
+      "source_id": "cda-c11000",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "elasticity",
+       "model": {
+        "symmetry": "isotropic",
+        "young_modulus_pa": 117210873984.0,
+        "poisson_ratio": 0.328125
+       }
+      },
+      "source_id": "cda-c11000",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference model; not validated part behavior. Poisson ratio derived from same-source E and G, not independently measured."
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 385.1856
+      },
+      "source_id": "cda-c11000",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        391.1460346,
+        391.1460346,
+        391.1460346
+       ],
+       "axes": "material123"
+      },
+      "source_id": "cda-c11000",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        1.692e-05,
+        1.692e-05,
+        1.692e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "cda-c11000",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[293.15,373.15],\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "C36000",
+   "designation": "C36000 Free-cutting brass - CDA reference",
+   "family": "metal",
+   "density_g_cm3": 8.49773074603,
+   "sources": [
+    {
+     "id": "cda-c36000",
+     "title": "Copper Development Association C36000",
+     "reference": "https://alloys.copper.org/alloy/C36000"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "C36000 Free-cutting brass - CDA reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "cda-c36000",
+      "title": "Copper Development Association C36000",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://alloys.copper.org/alloy/C36000"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 8497.73074603
+      },
+      "source_id": "cda-c36000",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "elasticity",
+       "model": {
+        "symmetry": "isotropic",
+        "young_modulus_pa": 96526602104.4,
+        "poisson_ratio": 0.320754716981
+       }
+      },
+      "source_id": "cda-c36000",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference model; not validated part behavior. Poisson ratio derived from same-source E and G, not independently measured."
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 376.812
+      },
+      "source_id": "cda-c36000",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        115.959222647,
+        115.959222647,
+        115.959222647
+       ],
+       "axes": "material123"
+      },
+      "source_id": "cda-c36000",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        2.052e-05,
+        2.052e-05,
+        2.052e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "cda-c36000",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[293.15,573.15],\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "C93200",
+   "designation": "C93200 Bearing bronze - CDA reference",
+   "family": "metal",
+   "density_g_cm3": 8.91292931669,
+   "sources": [
+    {
+     "id": "cda-c93200",
+     "title": "Copper Development Association C93200",
+     "reference": "https://alloys.copper.org/alloy/C93200"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "C93200 Bearing bronze - CDA reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "cda-c93200",
+      "title": "Copper Development Association C93200",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://alloys.copper.org/alloy/C93200"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 8912.92931669
+      },
+      "source_id": "cda-c93200",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 376.812
+      },
+      "source_id": "cda-c93200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        58.1526847901,
+        58.1526847901,
+        58.1526847901
+       ],
+       "axes": "material123"
+      },
+      "source_id": "cda-c93200",
+      "conditions": {
+       "temperature_k": 293.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        1.8e-05,
+        1.8e-05,
+        1.8e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "cda-c93200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General alloy physical properties; temper and product form not selected. Strength is intentionally not generalized.  | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[293.15,373.15],\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "Nickel 200",
+   "designation": "Nickel 200 - strip reference",
+   "family": "metal",
+   "density_g_cm3": 8.9,
+   "sources": [
+    {
+     "id": "elgiloy-ni200",
+     "title": "Elgiloy Nickel 200 and 201 strip",
+     "reference": "https://www.elgiloy.com/strip-nickel-200-and-201-alloys"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "Nickel 200 - strip reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "elgiloy-ni200",
+      "title": "Elgiloy Nickel 200 and 201 strip",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.elgiloy.com/strip-nickel-200-and-201-alloys"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 8900.0
+      },
+      "source_id": "elgiloy-ni200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Nickel 200 strip; anneal and strength grade require selection. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        70.2,
+        70.2,
+        70.2
+       ],
+       "axes": "material123"
+      },
+      "source_id": "elgiloy-ni200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Nickel 200 strip; anneal and strength grade require selection. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        1.52e-05,
+        1.52e-05,
+        1.52e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "elgiloy-ni200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Nickel 200 strip; anneal and strength grade require selection. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[293.15,773.15],\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "C45",
+   "designation": "C45 steel - Ovako physical reference",
+   "family": "metal",
+   "density_g_cm3": 7.8,
+   "sources": [
+    {
+     "id": "ovako-c45",
+     "title": "Ovako C45 steel navigator",
+     "reference": "https://steelnavigator.ovako.com/steel-grades/c45/"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "C45 steel - Ovako physical reference",
+    "family": "metal",
+    "sources": [
+     {
+      "id": "ovako-c45",
+      "title": "Ovako C45 steel navigator",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://steelnavigator.ovako.com/steel-grades/c45/"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 7800.0
+      },
+      "source_id": "ovako-c45",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General C45 physical constants; heat treatment, section and product variant must be specified for strength. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "elasticity",
+       "model": {
+        "symmetry": "isotropic",
+        "young_modulus_pa": 210000000000.0,
+        "poisson_ratio": 0.3
+       }
+      },
+      "source_id": "ovako-c45",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General C45 physical constants; heat treatment, section and product variant must be specified for strength. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference model; not validated part behavior."
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_expansion",
+       "per_k": [
+        1.2e-05,
+        1.2e-05,
+        1.2e-05
+       ],
+       "axes": "material123"
+      },
+      "source_id": "ovako-c45",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "General C45 physical constants; heat treatment, section and product variant must be specified for strength. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"temperature_interval_k\":[293.15,573.15],\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "ABS",
+   "designation": "TECARAN ABS grey - stock-shape reference",
+   "family": "polymer",
+   "density_g_cm3": 1.04,
+   "sources": [
+    {
+     "id": "ensinger-abs-stock",
+     "title": "Ensinger TECARAN ABS grey",
+     "reference": "https://www.ensingerplastics.com/en/shapes/tecaran-abs-grey"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECARAN ABS grey - stock-shape reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-abs-stock",
+      "title": "Ensinger TECARAN ABS grey",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en/shapes/tecaran-abs-grey"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1040.0
+      },
+      "source_id": "ensinger-abs-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 32000000.0
+      },
+      "source_id": "ensinger-abs-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 32000000.0
+      },
+      "source_id": "ensinger-abs-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "POM-C",
+   "designation": "TECAFORM AH natural POM-C - stock-shape reference",
+   "family": "polymer",
+   "density_g_cm3": 1.41,
+   "sources": [
+    {
+     "id": "ensinger-pom-c",
+     "title": "Ensinger TECAFORM AH natural POM-C",
+     "reference": "https://www.ensingerplastics.com/en-gb/shapes/acetal-tecaform-ah-natural"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECAFORM AH natural POM-C - stock-shape reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-pom-c",
+      "title": "Ensinger TECAFORM AH natural POM-C",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en-gb/shapes/acetal-tecaform-ah-natural"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1410.0
+      },
+      "source_id": "ensinger-pom-c",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 1400.0
+      },
+      "source_id": "ensinger-pom-c",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"ISO 22007-4:2008\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 67000000.0
+      },
+      "source_id": "ensinger-pom-c",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 67000000.0
+      },
+      "source_id": "ensinger-pom-c",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PEEK",
+   "designation": "TECAPEEK natural PEEK - stock-shape reference",
+   "family": "polymer",
+   "density_g_cm3": 1.31,
+   "sources": [
+    {
+     "id": "ensinger-peek",
+     "title": "Ensinger TECAPEEK natural PEEK",
+     "reference": "https://www.ensingerplastics.com/en/shapes/peek-tecapeek-natural"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECAPEEK natural PEEK - stock-shape reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-peek",
+      "title": "Ensinger TECAPEEK natural PEEK",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en/shapes/peek-tecapeek-natural"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1310.0
+      },
+      "source_id": "ensinger-peek",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 1100.0
+      },
+      "source_id": "ensinger-peek",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"ISO 22007-4:2008\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 116000000.0
+      },
+      "source_id": "ensinger-peek",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 116000000.0
+      },
+      "source_id": "ensinger-peek",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PC",
+   "designation": "TECANAT natural PC - stock-shape reference",
+   "family": "polymer",
+   "density_g_cm3": 1.19,
+   "sources": [
+    {
+     "id": "ensinger-pc",
+     "title": "Ensinger TECANAT natural PC",
+     "reference": "https://www.ensingerplastics.com/en-gb/shapes/polycarbonate-tecanat-natural"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECANAT natural PC - stock-shape reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-pc",
+      "title": "Ensinger TECANAT natural PC",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en-gb/shapes/polycarbonate-tecanat-natural"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1190.0
+      },
+      "source_id": "ensinger-pc",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 1300.0
+      },
+      "source_id": "ensinger-pc",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"ISO 22007-4:2008\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 69000000.0
+      },
+      "source_id": "ensinger-pc",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 69000000.0
+      },
+      "source_id": "ensinger-pc",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PA6",
+   "designation": "TECAMID 6 natural PA6 - stock-shape reference",
+   "family": "polymer",
+   "density_g_cm3": 1.14,
+   "sources": [
+    {
+     "id": "ensinger-pa6-stock",
+     "title": "Ensinger TECAMID 6 natural PA6",
+     "reference": "https://www.ensingerplastics.com/en/shapes/pa6-tecamid-6-natural"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECAMID 6 natural PA6 - stock-shape reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-pa6-stock",
+      "title": "Ensinger TECAMID 6 natural PA6",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en/shapes/pa6-tecamid-6-natural"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1140.0
+      },
+      "source_id": "ensinger-pa6-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "specific_heat",
+       "j_kg_k": 1600.0
+      },
+      "source_id": "ensinger-pa6-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"ISO 22007-4:2008\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 79000000.0
+      },
+      "source_id": "ensinger-pa6-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 78000000.0
+      },
+      "source_id": "ensinger-pa6-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; conditioning and extrusion direction require review. Not an injection-moulding or printed-part certificate. | typical reference; source review required; not design allowables. | {\"crosshead_speed_mm_min\":50,\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-2\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PTFE",
+   "designation": "TECAFLON PTFE natural - stock reference",
+   "family": "polymer",
+   "density_g_cm3": 2.15,
+   "sources": [
+    {
+     "id": "ensinger-ptfe",
+     "title": "Ensinger TECAFLON PTFE natural",
+     "reference": "https://www.ensingerplastics.com/en/shapes/tecaflon-ptfe-natural"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECAFLON PTFE natural - stock reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-ptfe",
+      "title": "Ensinger TECAFLON PTFE natural",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en/shapes/tecaflon-ptfe-natural"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 2150.0
+      },
+      "source_id": "ensinger-ptfe",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled PTFE stock; not porous film, filled bearing grade or installed seal. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 22000000.0
+      },
+      "source_id": "ensinger-ptfe",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled PTFE stock; not porous film, filled bearing grade or installed seal. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PP",
+   "designation": "TECAFINE PP grey - stock reference",
+   "family": "polymer",
+   "density_g_cm3": 0.91,
+   "sources": [
+    {
+     "id": "ensinger-pp",
+     "title": "Ensinger TECAFINE PP grey",
+     "reference": "https://www.ensingerplastics.com/en-sg/shapes/polypropylene-tecafine-pp-grey"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECAFINE PP grey - stock reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-pp",
+      "title": "Ensinger TECAFINE PP grey",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en-sg/shapes/polypropylene-tecafine-pp-grey"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 910.0
+      },
+      "source_id": "ensinger-pp",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; not foam, film or a moulded/printed part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 33000000.0
+      },
+      "source_id": "ensinger-pp",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; not foam, film or a moulded/printed part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-1\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PE-HD",
+   "designation": "TECAFINE PE 300 black - stock reference",
+   "family": "polymer",
+   "density_g_cm3": 0.96,
+   "sources": [
+    {
+     "id": "ensinger-hdpe",
+     "title": "Ensinger TECAFINE PE 300 black",
+     "reference": "https://www.ensingerplastics.com/en-gb/shapes/polyethylene-tecafine-pe-300-black"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "TECAFINE PE 300 black - stock reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "ensinger-hdpe",
+      "title": "Ensinger TECAFINE PE 300 black",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.ensingerplastics.com/en-gb/shapes/polyethylene-tecafine-pe-300-black"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 960.0
+      },
+      "source_id": "ensinger-hdpe",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; not foam, film or a moulded/printed part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "yield_strength",
+       "pa": 23000000.0
+      },
+      "source_id": "ensinger-hdpe",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Unfilled stock shape; not foam, film or a moulded/printed part certificate. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"DIN EN ISO 527-1\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PMMA",
+   "designation": "PMMA sheet - Goodfellow stock reference",
+   "family": "polymer",
+   "density_g_cm3": 1.19,
+   "sources": [
+    {
+     "id": "goodfellow-pmma-sheet",
+     "title": "Goodfellow PMMA film and sheet reference",
+     "reference": "https://www.goodfellow.com/eu/pmma-film-group"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "PMMA sheet - Goodfellow stock reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "goodfellow-pmma-sheet",
+      "title": "Goodfellow PMMA film and sheet reference",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.goodfellow.com/eu/pmma-film-group"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1190.0
+      },
+      "source_id": "goodfellow-pmma-sheet",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier PMMA film/sheet property ranges; exact stock thickness, grade, processing and conditioning must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 80000000.0
+      },
+      "source_id": "goodfellow-pmma-sheet",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Supplier PMMA film/sheet property ranges; exact stock thickness, grade, processing and conditioning must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PVC",
+   "designation": "PVC stock - Kuhn supplier reference",
+   "family": "polymer",
+   "density_g_cm3": 1.4,
+   "sources": [
+    {
+     "id": "kuhn-pvc-stock",
+     "title": "Kuhn PVC stock-material reference",
+     "reference": "https://www.kuhn-marsberg.de/en/product/PVC/"
+    }
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "PVC stock - Kuhn supplier reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "kuhn-pvc-stock",
+      "title": "Kuhn PVC stock-material reference",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.kuhn-marsberg.de/en/product/PVC/"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 1400.0
+      },
+      "source_id": "kuhn-pvc-stock",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Kuhn PVC stock material; not plasticized PVC, foam PVC or an identified wire-jacket formulation. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"ISO 1183-1\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "thermal_conductivity",
+       "w_m_k": [
+        0.159,
+        0.159,
+        0.159
+       ],
+       "axes": "material123"
+      },
+      "source_id": "kuhn-pvc-stock",
+      "conditions": {
+       "temperature_k": 296.15,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Kuhn PVC stock material; not plasticized PVC, foam PVC or an identified wire-jacket formulation. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"} | Isotropic reference approximation, not measured directional tensor."
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "PA12",
+   "designation": "EOS PA 2200 - laser-sintered part reference",
+   "family": "polymer",
+   "density_g_cm3": 0.93,
+   "sources": [
+    {
+     "id": "eos-pa2200",
+     "title": "EOS PA 2200 PA12 reference",
+     "reference": "https://www.eos.info/polymer-solutions/polymer-materials/biocompatible"
+    }
+   ],
+   "processes": [
+    "SLS",
+    "selective laser sintering",
+    "激光烧结"
+   ],
+   "card": {
+    "schema_version": 1,
+    "designation": "EOS PA 2200 - laser-sintered part reference",
+    "family": "polymer",
+    "sources": [
+     {
+      "id": "eos-pa2200",
+      "title": "EOS PA 2200 PA12 reference",
+      "kind": "public_reference",
+      "license": null,
+      "reference": "https://www.eos.info/polymer-solutions/polymer-materials/biocompatible"
+     }
+    ],
+    "properties": [
+     {
+      "data": {
+       "kind": "density",
+       "kg_m3": 930.0
+      },
+      "source_id": "eos-pa2200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Manufacturer process-specific PA12 reference; machine/process set, moisture, build direction and porosity must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     },
+     {
+      "data": {
+       "kind": "tensile_strength",
+       "pa": 48000000.0
+      },
+      "source_id": "eos-pa2200",
+      "conditions": {
+       "temperature_k": null,
+       "moisture_dry_basis_kg_kg": null,
+       "strain_rate_per_s": null,
+       "state": "Manufacturer process-specific PA12 reference; machine/process set, moisture, build direction and porosity must be selected. | typical reference; source review required; not design allowables. | {\"direction\":\"not_reported\",\"test_method\":\"not_reported\"}"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "grade": "5052-H32",
+   "designation": "5052-H32 aluminium sheet",
+   "family": "metal",
+   "density_g_cm3": 2.68,
+   "sources": [
+    {
+     "id": "aalco-5052-h32",
+     "title": "Aalco Aluminium Alloy 5052 H32 Sheet and Treadplate datasheet",
+     "reference": "https://www.aalco.co.uk/datasheets/Aluminium-Alloy-5052-H32-Sheet-and-Treadplate_138.ashx",
+     "figure": "2.68 g/cm3"
+    },
+    {
+     "id": "protolabs-5052-h32",
+     "title": "Protolabs datasheet, sheet metal aluminum 5052-H32",
+     "reference": "https://Protolabs.com/media/iw0mfa0k/datasheet-sm-aluminum5052-h32.pdf",
+     "figure": "2.68 g/cc (0.0968 lb/in3), AA; Typical"
+    }
+   ]
+  },
+  {
+   "grade": "316/316L",
+   "designation": "316/316L stainless steel",
+   "family": "metal",
+   "density_g_cm3": 8.03,
+   "sources": [
+    {
+     "id": "upmet-316-316l",
+     "title": "UPMet 316/316L datasheet",
+     "reference": "https://www.upmet.com/sites/default/files/datasheets/316-316l.pdf",
+     "figure": "0.29 lb/in3 (8.027 g/cm3)"
+    },
+    {
+     "id": "rolledalloys-316-316l",
+     "title": "Rolled Alloys 316/316L Stainless datasheet",
+     "reference": "https://www.rolledalloys.com/wp-content/uploads/316_316L_Stainless_DataSheet_RolledAlloys.pdf",
+     "figure": "0.29 lb/in3 (no metric figure found; = 8.03 g/cm3)"
+    }
+   ]
+  },
+  {
+   "grade": "S235JR",
+   "designation": "S235JR (EN 10025-2) structural steel",
+   "family": "metal",
+   "density_g_cm3": 7.85,
+   "sources": [
+    {
+     "id": "thyssenkrupp-s235jr",
+     "title": "thyssenkrupp S235JR 1.0038 datasheet (11/2016)",
+     "reference": "https://ucpcdn.thyssenkrupp.com/_legacy/UCPthyssenkruppBAMXFrance/assets.files/product_pdf/carbon_flat_steel_/plates_and_slabs_carbon_steel/s235jr_1_0038_11_2016_engl.pdf",
+     "figure": "7.85 kg/dm3 at 20 C"
+    },
+    {
+     "id": "ovako-s235",
+     "title": "Ovako Steel Navigator, S235",
+     "reference": "https://steelnavigator.ovako.com/steel-grades/s235/pdf",
+     "figure": "7800 kg/m3"
+    }
+   ]
+  },
+  {
+   "grade": "ASTM A36",
+   "designation": "ASTM A36 structural steel",
+   "family": "metal",
+   "density_g_cm3": 7.85,
+   "sources": [
+    {
+     "id": "azom-a36",
+     "title": "AZoM, ASTM A36 Mild/Low Carbon Steel",
+     "reference": "https://www.azom.com/article.aspx?ArticleID=6117",
+     "figure": "7.85 g/cm3 (0.284 lb/in3)"
+    },
+    {
+     "id": "kmac-a36",
+     "title": "K-mac A36 Carbon Steel Data",
+     "reference": "https://kmac-distribution.com/technical/a36-carbon-steel.htm",
+     "figure": "0.284 lb/in3 (= 7.86 g/cm3)"
+    }
+   ]
+  },
+  {
+   "grade": "DC01",
+   "designation": "DC01 (EN 10130) cold-rolled steel sheet",
+   "family": "metal",
+   "density_g_cm3": 7.85,
+   "sources": [
+    {
+     "id": "thyssenkrupp-dc01-dc07",
+     "title": "thyssenkrupp Materials Schulte Werkstoffdatenblatt DC01 DC07",
+     "reference": "https://d2zo35mdb530wx.cloudfront.net/_binary/UCPthyssenkruppBAMaterialsSchulte/0d00af0a-9cf3-47ff-b05e-a48e1bd1f810/Werkstoffdatenblatt-DC01-DC07.pdf",
+     "figure": "7,85 kg/dm3 at 20 C"
+    },
+    {
+     "id": "gnee-dc01",
+     "title": "Gnee Steel DIN EN 10130 DC01 (trader page; search snippet only, not fetched)",
+     "reference": "https://www.gneeppgi.com/info/din-en-10130-dc01-cold-rolled-steel-1-0330-ma-103227204.html",
+     "figure": "7.85 g/cm3"
+    }
+   ]
+  },
+  {
+   "grade": "PA66",
+   "designation": "PA66 unfilled polyamide 66 (stock shape)",
+   "family": "polymer",
+   "density_g_cm3": 1.15,
+   "sources": [
+    {
+     "id": "ensinger-tecamid-66-natural",
+     "title": "Ensinger TECAMID 66 natural product page",
+     "reference": "https://www.ensingerplastics.com/en/shapes/pa66-tecamid-66-natural",
+     "figure": "1.15 g/cm3 (no test standard stated)"
+    },
+    {
+     "id": "ensinger-tecamid-66-sheet-modernplastics",
+     "title": "Ensinger TECAMID 66 datasheet as hosted by Modern Plastics (older)",
+     "reference": "https://www.modernplastics.com/wp-content/uploads/2015/04/TECAMID-66.pdf",
+     "figure": "1.14 g/cm3"
+    }
+   ]
+  },
+  {
+   "grade": "PA66-GF30",
+   "designation": "PA66 with 30% glass fibre",
+   "family": "polymer",
+   "density_g_cm3": 1.36,
+   "sources": [
+    {
+     "id": "ensinger-tecamid-66-gf30-natural",
+     "title": "Ensinger TECAMID 66 GF30 natural product page (US)",
+     "reference": "https://www.ensingerplastics.com/en-us/shapes/products/glass-filled-pa66-tecamid-66-gf30-natural",
+     "figure": "1.36 g/cm3 (no test standard stated)"
+    },
+    {
+     "id": "zytel-70g30hslr-bk099",
+     "title": "DuPont Zytel 70G30HSLR BK099 datasheet (CAMPUS, via Protolabs)",
+     "reference": "https://www.protolabs.com/media/talj10zw/zytel-70g30hslr-bk-30-glass-fibre-black.pdf",
+     "figure": "1370 kg/m3, ISO 1183"
+    }
+   ]
+  }
+ ]
+}

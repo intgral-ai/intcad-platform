@@ -251,10 +251,10 @@ pub fn material_look(material: &str) -> Option<Look> {
 }
 
 impl Document {
-    /// Read the same precedence used by body and face display resolution. Components
-    /// have no material assignment of their own: the material step is present only
-    /// when their directly owned bodies all have the same material look. Empty or
-    /// mixed components have no material step. Root is not an assignable component.
+    /// Read the same precedence used by body and face display resolution. A component's
+    /// material step is present only when its directly owned bodies all have the same
+    /// material look (each body's own material, else the part material). Empty or mixed
+    /// components have no material step. Root is not an assignable component.
     pub fn appearance_chain(&self, state: &crate::ModelState, target: AppearanceTarget<'_>) -> crate::Result<AppearanceChain> {
         self.appearances.check_budget()?;
         match target {
@@ -288,11 +288,7 @@ impl Document {
                         self.body_components.get(&b.name).copied().or_else(|| features.get(&b.feature).copied()).unwrap_or(0)
                     }
                 };
-                let mut materials = state
-                    .bodies
-                    .iter()
-                    .filter(|b| owner(b) == id)
-                    .map(|b| self.materials.get(b.definition_name()).and_then(|m| self.material_look(m)));
+                let mut materials = state.bodies.iter().filter(|b| owner(b) == id).map(|b| self.body_material_look(b.definition_name(), id));
                 let material = materials.next().flatten().filter(|first| materials.all(|look| look.as_ref() == Some(first)));
                 Ok(AppearanceChain { face: None, body: None, component: self.appearances.components.get(&id).cloned(), material })
             }
@@ -304,8 +300,17 @@ impl Document {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: self.materials.get(name).and_then(|material| self.material_look(material)),
+            material: self.body_material_look(name, component),
         }
+    }
+
+    /// The look the material of body `name` of definition `component` gives it: what it is made
+    /// of ([`Document::effective_material`], its own material or its part material), else the
+    /// look of the material it names without one it can be weighed with.
+    fn body_material_look(&self, name: &str, component: u64) -> Option<Look> {
+        self.effective_material(name, component)
+            .and_then(|material| self.material_look(&material))
+            .or_else(|| self.materials.get(name).and_then(|material| self.material_look(material)))
     }
 
     /// Resolve a picked face through the same appearance chain used by the viewport.

@@ -318,3 +318,76 @@ fn a_body_without_a_material_is_weighed_at_the_default_density_and_listed_as_ass
         assert!(warned, "{what}: {r}");
     }
 }
+
+/// A body without a material of its own whose part has one weighs that material and is
+/// measured, as is a copy of the part placed elsewhere; nothing is assumed.
+#[test]
+fn a_body_following_its_parts_material_is_measured() {
+    let mut s = Session::default();
+    let bolt = run(&mut s, "component.create", json!({"name": "Bolt", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BoltBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.material.set", json!({"component": "Bolt", "material": "Steel"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [50, 0, 0]}));
+    let (bolt, copy) = (bolt["occurrence"].as_u64().unwrap(), copy["occurrence"].as_u64().unwrap_or_else(|| panic!("{copy}")));
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    assert_eq!(r["assumed_material"], json!([]), "{r}");
+    for o in [bolt, copy] {
+        let o = occurrence(&r, o);
+        assert_eq!((&o["mass_status"], &o["bodies"][0]["material"]), (&json!("measured"), &json!("Steel")), "{r}");
+        near(num(&o["mass"]["mass_kg"]), 1000.0 * 7.85 * 1e-6, 1e-9);
+    }
+}
+
+/// A bought part's declared mass is what dynamics weighs it as: its body's density is the
+/// declared mass over the body's volume, nothing is assumed, and its placement says `declared`.
+/// A bought part without closed bodies, whose declared mass has nowhere to sit, is listed in
+/// `not_in_dynamics` with a warning, while the design's properties still count it.
+#[test]
+fn a_declared_mass_is_what_dynamics_weighs_a_bought_part_as() {
+    let mut s = Session::default();
+    let bolt = run(&mut s, "component.create", json!({"name": "Bolt", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 20, "body_name": "BoltBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Kit", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for name in ["Bolt", "Kit"] {
+        run(&mut s, "component.metadata.set", json!({"component": name, "bom_type": "purchased"}));
+    }
+    run(&mut s, "component.mass.set", json!({"component": "Bolt", "mass_g": 3.1, "source": "供应商规格书"}));
+    run(&mut s, "component.mass.set", json!({"component": "Kit", "mass_g": 5, "source": "kit label"}));
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let o = occurrence(&r, bolt["occurrence"].as_u64().unwrap());
+    let body = &o["bodies"][0];
+    near(num(&body["density_g_cm3"]), 3100.0 / num(&body["volume_mm3"]), 1e-9);
+    near(num(&body["mass_kg"]), 0.0031, 1e-9);
+    assert_eq!((&body["mass_status"], &o["mass_status"]), (&json!("declared"), &json!("declared")), "{r}");
+    near(num(&o["mass"]["mass_kg"]), 0.0031, 1e-9);
+    assert_eq!(r["assumed_material"], json!([]), "{r}");
+    assert_eq!(r["not_in_dynamics"], json!(["Kit"]), "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Kit`"))), "{r}");
+    let p = run(&mut s, "component.properties", json!({"component": "root"}));
+    near(num(&p["total"]["mass_g"]), 8.1, 1e-9);
+}
+
+/// A declared mass that cannot be spread over a closed body (no finite density: no closed volume
+/// it knows of, or a volume too small for the value) leaves that body's mass unknown in every
+/// reader that weighs by `weigh_covered`: never its own material's density instead, which is still
+/// what its material would make it weigh.
+#[test]
+fn a_declared_mass_without_a_density_leaves_a_closed_body_unknown() {
+    use crate::schema::mass_properties::{MassStatus, UnassignedMaterialMass};
+    use solidcraft_doc::declared_mass::{Cover, Declaration};
+    let mut s = Session::default();
+    let (component, _, body) = part(&mut s, "Bolt", [10.0, 10.0, 10.0], "Steel");
+    let state = s.model.state();
+    let body = state.bodies.iter().find(|b| b.name == body).unwrap();
+    let by = Declaration { component, mass_g: 3.1, source: "datasheet".into(), part: None, file: None };
+    for unassigned in UnassignedMaterialMass::ALL {
+        let w = super::weigh_covered(&s.doc, &Cover::Declared { by: &by, density: None }, body, unassigned);
+        assert_eq!((w.density, w.status), (None, MassStatus::Unknown), "{unassigned:?}: {w:?}");
+        assert_eq!(w.modelled, solidcraft_doc::material_density("Steel"), "{w:?}");
+        let w = super::weigh_covered(&s.doc, &Cover::Declared { by: &by, density: Some(3.1) }, body, unassigned);
+        assert_eq!((w.density, w.status), (Some(3.1), MassStatus::Declared), "{w:?}");
+    }
+}

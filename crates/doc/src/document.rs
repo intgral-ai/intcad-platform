@@ -2325,6 +2325,18 @@ pub struct Component {
     /// the bill of materials reads them.
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
+    /// The definition's part material: what its bodies are made of unless a body has a material
+    /// of its own (`Document::materials`). It names a material (built-in, the design's own, or
+    /// one made from a grade of the grade library); its grade, density and card are that
+    /// material's. A linked component has none: its bodies' materials come from its source design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_material: Option<String>,
+    /// What the definition weighs as its supplier declares it, with where that value came from:
+    /// used while it is bought (`purchased`), kept but not used while it is made. A standard
+    /// part's belongs to its size ([`Document::standard_masses`]), a linked component's to its
+    /// source design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_mass: Option<crate::declared_mass::DeclaredMass>,
     /// Free text properties of the definition (material grade, finish, supplier…), by name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub properties: std::collections::BTreeMap<String, String>,
@@ -3084,6 +3096,10 @@ pub struct DesignLink {
     /// before it was kept have none and are taken as up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
+    /// The source design's own declared mass (its [`Document::declared_mass`]) as this design last
+    /// read it: what the linked component weighs while this design buys it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_mass: Option<crate::declared_mass::DeclaredMass>,
 }
 
 impl DesignLink {
@@ -3109,6 +3125,10 @@ pub struct LinkedBodyProperties {
     /// inheritance; Some(empty) records that the source has no authored face overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faces: Option<Vec<crate::appearance::FaceLook>>,
+    /// The source design's declared mass that covers this body there, when one does: the body
+    /// weighs by it here unless a declaration here covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<crate::declared_mass::CarriedMass>,
 }
 
 impl LinkedBodyProperties {
@@ -3142,6 +3162,17 @@ pub struct Document {
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
+    /// The design root's part material: what the design's own bodies are made of unless a body
+    /// has a material of its own, as a component's [`Component::part_material`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_material: Option<String>,
+    /// What the design weighs as a whole, as declared for a design that links it and buys it; not
+    /// used in this design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_mass: Option<crate::declared_mass::DeclaredMass>,
+    /// Declared masses of standard part sizes, kept whether or not a part of that size is placed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standard_masses: Vec<crate::declared_mass::StandardMass>,
     pub params: Vec<Param>,
     /// Named texts the words of sketch texts can be built from ([`crate::text_params`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3197,9 +3228,15 @@ pub struct Document {
     /// Comments of feature-input parameters (by name).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub param_comments: std::collections::BTreeMap<String, String>,
-    /// Physical material per body (by body name); others use the default.
+    /// Physical material per body (by body name): a body's own, which overrides its definition's
+    /// part material. A body with neither has none.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub materials: std::collections::BTreeMap<String, String>,
+    /// Saved before definitions had a part material, with body materials: once a session has
+    /// evaluated the design, each definition whose bodies share one material gets it as its part
+    /// material, and this is cleared. Saved while set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_body_materials: bool,
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
@@ -3494,6 +3531,9 @@ impl Document {
             name: name.into(),
             units: default_units(),
             metadata: Default::default(),
+            part_material: None,
+            declared_mass: None,
+            standard_masses: Vec::new(),
             params: Vec::new(),
             text_params: Vec::new(),
             features: Vec::new(),
@@ -3512,6 +3552,7 @@ impl Document {
             body_components: Default::default(),
             body_offsets: Default::default(),
             materials: Default::default(),
+            legacy_body_materials: false,
             print_faces: Default::default(),
             user_materials: Vec::new(),
             appearances: Default::default(),
@@ -3754,6 +3795,40 @@ impl Document {
         self.material_density(&self.body_material(body)).unwrap_or(DEFAULT_DENSITY)
     }
 
+    /// A definition's part material as stored: a component's, or the design root's (`component`
+    /// 0). A component linked to another design has none here, whatever it stores: its bodies'
+    /// materials come from its source design.
+    pub fn part_material(&self, component: u64) -> Option<&str> {
+        if component == 0 {
+            return self.part_material.as_deref();
+        }
+        if self.links.contains_key(&component) {
+            return None;
+        }
+        self.components.iter().find(|c| c.id == component).and_then(|c| c.part_material.as_deref())
+    }
+
+    /// The material `name` gives a body, as the library or this design spells it: none when it is
+    /// unknown, has no usable density, or is the library's default material (what a body without
+    /// a material is weighed as when the session says so).
+    pub fn usable_material(&self, name: &str) -> Option<String> {
+        self.material_name(name).filter(|m| !m.eq_ignore_ascii_case(DEFAULT_MATERIAL) && self.material_density(m).is_some())
+    }
+
+    /// What the body named `body` (a definition's body name) of definition `component` is made
+    /// of: its own material (`materials`, which overrides), else its definition's part material,
+    /// else none.
+    pub fn effective_material(&self, body: &str, component: u64) -> Option<String> {
+        self.materials.get(body).and_then(|m| self.usable_material(m)).or_else(|| self.part_material(component).and_then(|m| self.usable_material(m)))
+    }
+
+    /// What an evaluated body is made of: its own material, else the part material of the
+    /// definition that owns it ([`Document::model_body_component`]), else none. Everything that
+    /// reads a body's material (its mass, its look, the bill of materials, exports) asks this.
+    pub fn model_body_material(&self, body: &crate::ModelBody) -> Option<String> {
+        self.effective_material(body.definition_name(), self.model_body_component(body))
+    }
+
     /// A material defined in this design, by name (case-insensitive).
     pub fn user_material(&self, name: &str) -> Option<&UserMaterial> {
         let name = name.trim();
@@ -3853,6 +3928,35 @@ impl Document {
                 }
             })
             .collect()
+    }
+
+    /// The bodies of `state` that a linked component's Import made, by name, each with its slot in
+    /// [`DesignLink::inherited`]. While all are there they take the slots in order; once one is
+    /// removed, each of the others keeps its own by its stored name, as it is or numbered
+    /// (`Plate (2)`) beside another body of that name.
+    pub fn linked_body_slots<'a>(&self, link: &DesignLink, state: &'a crate::ModelState) -> Vec<(&'a str, usize)> {
+        let Some(f) = self.feature(link.feature) else { return Vec::new() };
+        let bodies: Vec<&str> = state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.as_str()).collect();
+        let slots = f.body_name_slots(bodies.len().max(f.body_names.len()));
+        let mut free: Vec<usize> =
+            slots.into_iter().enumerate().filter(|(k, slot)| *k < bodies.len() || *slot < f.body_names.len()).map(|(_, slot)| slot).collect();
+        if bodies.len() >= free.len() {
+            return bodies.into_iter().zip(free).collect();
+        }
+        let stored = |slot: &usize| f.body_names.get(*slot).map(|n| n.trim()).filter(|n| !n.is_empty());
+        let numbered = |name: &'a str| name.strip_suffix(')')?.rsplit_once(" (").filter(|(_, n)| n.parse::<u32>().is_ok()).map(|(base, _)| base);
+        let mut found: Vec<Option<usize>> = vec![None; bodies.len()];
+        let passes: [&dyn Fn(&'a str) -> Option<&'a str>; 2] = [&|name: &'a str| Some(name), &numbered];
+        for key in passes {
+            for (&name, slot) in bodies.iter().zip(&mut found).filter(|(_, slot)| slot.is_none()) {
+                if let Some(at) = key(name).and_then(|name| free.iter().position(|k| stored(k) == Some(name))) {
+                    *slot = Some(free.remove(at));
+                }
+            }
+        }
+        // Names a design saved before they were stored does not have: in order, as before.
+        let mut rest = free.into_iter();
+        bodies.into_iter().zip(found).filter_map(|(name, slot)| Some((name, slot.or_else(|| rest.next())?))).collect()
     }
 
     /// Recorded transfers already converted geometry into the new local frame.
@@ -4699,8 +4803,10 @@ mod materials;
 pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS, material_color};
 
 /// A physical material defined in a design (`material.create`): its name, its density and,
-/// optionally, the look it gives bodies without an appearance of their own.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// optionally, the look it gives bodies without an appearance of their own, its engineering card
+/// and the stock grade a shop buys it as. A material without a grade saves none of the grade's
+/// keys, as before.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserMaterial {
     pub name: String,
     /// Density (g/cm³).
@@ -4710,6 +4816,69 @@ pub struct UserMaterial {
     /// Candidate engineering data; independent of assigned mass density and optics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_card: Option<crate::physical_material::ValidatedCard>,
+    /// The stock grade a shop buys it as (`6061-T6`), when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    /// Where `grade` came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade_source: Option<GradeSource>,
+    /// The grade of the grade library ([`crate::material_grades`]) the material was made from,
+    /// kept through later edits as a record of where it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The only processes its library grade is made by (a laser-sintering powder: `SLS`, …), as
+    /// the grade library names them; empty when it is not tied to one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<String>,
+}
+
+/// Where a design material's grade came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradeSource {
+    /// The reviewed grade library, with its density unchanged.
+    Library,
+    /// Typed in, by a person or an agent: not reviewed.
+    User,
+}
+
+impl GradeSource {
+    /// As saved and reported: `library` or `user`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Library => "library",
+            Self::User => "user",
+        }
+    }
+}
+
+impl UserMaterial {
+    /// The design material a grade of the grade library becomes: named by its short grade, with
+    /// its density, card and processes, its grade the library's.
+    pub fn from_library(grade: &crate::material_grades::LibraryGrade) -> Self {
+        Self {
+            name: grade.grade.clone(),
+            density: grade.density_g_cm3,
+            appearance: None,
+            physical_card: grade.card.clone(),
+            grade: Some(grade.grade.clone()),
+            grade_source: Some(GradeSource::Library),
+            library: Some(grade.grade.clone()),
+            processes: grade.processes.clone(),
+        }
+    }
+
+    /// Its grade and where that came from, when it has one; a grade saved without its source is
+    /// taken as typed in.
+    pub fn graded(&self) -> Option<(&str, GradeSource)> {
+        self.grade.as_deref().map(|grade| (grade, self.grade_source.unwrap_or(GradeSource::User)))
+    }
+
+    /// The only processes its grade is made by, while that grade is the library's; empty
+    /// otherwise.
+    pub fn library_processes(&self) -> &[String] {
+        if matches!(self.graded(), Some((_, GradeSource::Library))) { &self.processes } else { &[] }
+    }
 }
 
 /// Bound design-owned definitions consistently in commands and normal file loading.

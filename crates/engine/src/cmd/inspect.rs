@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .key("I")
         .noundo()
-        .params("bodies?: [names] (default all); names_only?: bool (each world body's name and its definition's, nothing measured) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies; area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; mass_status per body and in total (measured, assumed, unknown, not_applicable); a closed body without a material has material, density and mass null (mass_status unknown), so total.mass_g is null and total.known_mass_g sums the known masses, with a warning naming it (a session started with unassigned_material_mass default_density weighs it at the default material's density, assumed); a closed body that fails to measure (error) has mass_g null and mass_status unknown, so total.mass_g is null; or items: [1-2 selections] (face/edge: type, body, point; index optional) → length/area/volume; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle"),
+        .params("bodies?: [names] (default all); names_only?: bool (each world body's name and its definition's, nothing measured) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies; area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; mass_status per body and in total (measured, declared, assumed, unknown, not_applicable); a body a bought part's declared mass covers (component.mass.set) weighs its share of it (declared) and gives modelled_mass_g, what its own material would weigh; a closed body without a material has material, density and mass null (mass_status unknown), so total.mass_g is null and total.known_mass_g sums the known masses, with a warning naming it (a session started with unassigned_material_mass default_density weighs it at the default material's density, assumed); a closed body that fails to measure (error) has mass_g null and mass_status unknown, so total.mass_g is null; or items: [1-2 selections] (face/edge: type, body, point; index optional) → length/area/volume; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle"),
     CommandSpec::new("document.inspect", "Inspect Design", inspect).icon("inspect").noundo().params("measure?: bool (include body measurements)"),
     CommandSpec::new("document.revision", "Design Revision", revision).icon("inspect").noundo().params(
         "→ document_id (this open design's id: kept while it stays open, another for each design started or opened), \
@@ -69,7 +69,18 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("material.assign", "Physical Material", physical_material)
         .at("SOLID", "MODIFY")
         .icon("material")
-        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`)"),
+        .params(
+            "bodies: [names]; material: name, the bodies' own, which overrides their part material (component.material.set; Default \
+             removes it, and the body follows its part material again), looked up among the built-in materials (Steel, Aluminum, \
+             ABS Plastic, …), the design's own \
+             (material.create), then the grade library's stock grades (6061-T6, 304, PA12, …: material.list kind library_grade); \
+             acknowledge_reference?: true adds a library grade the design does not have yet as a design material named by its short grade, \
+             with its density, card, sources and processes (reference data, not certified), and assigns it, in one undo step; without it \
+             that first use is refused, and once the design has the material none is needed. With acknowledge_reference, a design \
+             material of a library grade's name and another density is refused (rename it), and one of its density with no grade \
+             takes the library grade (grade_source: library, its processes) → bodies, material, created (the material \
+             added to the design, or null)",
+        ),
     CommandSpec::new("appearance.assign", "Appearance", crate::checked!("appearance.assign", appearance))
         .at("SOLID", "MODIFY")
         .icon("appearance")
@@ -108,7 +119,13 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("material.list", "List Materials", material_list).icon("list")
         .noundo()
         .doc_only()
-        .params("→ built-in and design-owned materials (user: true, look, optional physical_card/physical_validation/density_comparison). Read-only; candidate engineering records do not certify sources or supply a solver"),
+        .params(
+            "→ materials: the built-in ones, then the design's own (user: true, look, optional physical_card/physical_validation/density_comparison; \
+             grade, grade_source (library|user), library and processes when it has a grade), then the grade library's stock grades \
+             (kind: library_grade; name: the short grade such as 6061-T6, density_g_cm3, designation, family, processes: the only \
+             processes it is made by, empty when any, sources); material.assign with acknowledge_reference: true uses one. Read-only; \
+             candidate engineering records do not certify sources or supply a solver",
+        ),
     CommandSpec::new("engine.commands", "List Commands", commands).icon("list").noundo(),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe))
         .icon("list")
@@ -207,20 +224,36 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(m, b)| m.unwrap_or_else(|| json!({"name": b.name, "error": "measuring this body failed"})))
         .collect();
     // Mass from each body's material; a body without one weighs as the session says (unknown,
-    // or at the default density).
+    // or at the default density). A body a bought part's declared mass covers, where it is placed
+    // in the design, weighs its share of that.
     let mut status = MassStatus::NotApplicable;
     let mut no_material: Vec<String> = Vec::new();
+    let declared = solidcraft_doc::declared_mass::Declarations::new(&s.doc, &definitions);
+    let paths: std::collections::HashMap<String, Vec<u64>> = if declared.is_empty() && declared.on_make().is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        s.doc.body_frames(&definitions).into_iter().map(|(name, _, path, _)| (name, path)).collect()
+    };
+    let mut notes = super::mass_properties::DeclaredNotes::default();
     for (b, body) in bodies.iter_mut().zip(selected) {
         let source = body.definition_name();
-        let weighing = super::mass_properties::weigh(&s.doc, source, s.unassigned_material_mass);
+        let chain = declared.chain(0, paths.get(&body.name).map(Vec::as_slice).unwrap_or_default());
+        notes.placement(&declared, &chain);
+        let cover = declared.cover(&chain, body);
+        notes.body(&s.doc, &cover, body);
+        let weighing = super::mass_properties::weigh_covered(&s.doc, &cover, body, s.unassigned_material_mass);
+        let uncovered = matches!(cover, solidcraft_doc::declared_mass::Cover::None);
         // Every body's material, measured or not: naming it takes no measuring.
         b["material"] = json!(weighing.material);
         if let Some(v) = b["volume_mm3"].as_f64() {
             b["density_g_cm3"] = json!(weighing.density);
             b["mass_g"] = json!(weighing.density.map(|rho| v * rho / 1000.0));
             b["mass_status"] = json!(weighing.status);
+            if !uncovered {
+                b["modelled_mass_g"] = json!(weighing.modelled.map(|rho| v * rho / 1000.0));
+            }
             status = status.max(weighing.status);
-            if weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
+            if uncovered && weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
                 no_material.push(body.name.clone());
             }
         } else if b.get("error").is_some() && encloses_volume(&body.body) {
@@ -252,8 +285,12 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let tm = (status != MassStatus::Unknown).then_some(known);
     let mut out = json!({"body_count": bodies.len(), "bodies": bodies, "total": {"open_bodies_skipped": skipped, "volume_mm3": tv, "area_mm2": ta,
         "mass_g": tm, "known_mass_g": known, "mass_status": status, "faces": tf, "edges": te, "vertices": tvx}});
-    if let Some(warning) = super::mass_properties::unassigned_warning(s.unassigned_material_mass.status(), &no_material) {
-        out["warnings"] = json!([warning]);
+    let warnings: Vec<String> = super::mass_properties::unassigned_warning(s.unassigned_material_mass.status(), &no_material)
+        .into_iter()
+        .chain(notes.warnings(&s.doc))
+        .collect();
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -563,11 +600,19 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.assign";
     let bodies = string_list(cmd, p, "bodies")?;
     let material = str_(p, "material").ok_or_else(|| bad(cmd, "`material` must be a material name"))?;
-    let canonical = s.doc.material_name(material).ok_or_else(|| bad(cmd, format!("unknown material `{material}` (see material.list)")))?;
+    let acknowledged = match p.get("acknowledge_reference") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(acknowledged)) => *acknowledged,
+        Some(_) => return Err(bad(cmd, "`acknowledge_reference` must be true or false")),
+    };
+    if !super::materials::known(s, cmd, material)? {
+        return Err(bad(cmd, format!("unknown material `{material}` (see material.list)")));
+    }
     let st = s.model.state();
     if bodies.is_empty() || bodies.iter().any(|b| st.body(b).is_none()) {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
+    let (canonical, created) = super::materials::for_assignment(s, cmd, material, acknowledged)?;
     for b in &bodies {
         if canonical == solidcraft_doc::DEFAULT_MATERIAL {
             s.doc_mut().materials.remove(b);
@@ -575,7 +620,7 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
             s.doc_mut().materials.insert(b.clone(), canonical.clone());
         }
     }
-    Ok(json!({"bodies": bodies, "material": canonical}))
+    Ok(json!({"bodies": bodies, "material": canonical, "created": created}))
 }
 
 /// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
@@ -933,7 +978,8 @@ fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
             Ok(out)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({"materials": built_in.chain(user).collect::<Vec<_>>()}))
+    let library = super::materials::library_list("material.list")?;
+    Ok(json!({"materials": built_in.chain(user).chain(library).collect::<Vec<_>>()}))
 }
 
 fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {
