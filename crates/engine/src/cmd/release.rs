@@ -5,9 +5,9 @@
 //! files in its `files`; and `manifest.json`: each file's SHA-256, size and row, the SHA-256 of
 //! the design file as saved (read back from it), every warning of the bill of materials, and
 //! whether the package is ready to send and why not. A bought part has no files. A package that
-//! is not ready is written all the same, less the files that can't be: a part with a mesh body has
-//! no STEP file, and a sheet metal body no flat pattern when another feature changed it or when it
-//! comes from a linked design.
+//! is not ready is written all the same, less the files that can't be: a part with a mesh body or
+//! an open surface has no STEP file, and a sheet metal body no flat pattern when another feature
+//! changed it or when it comes from a linked design.
 //!
 //! The folder changes all at once or not at all: every file is made first, then written into a
 //! new folder beside it, which takes its place in one rename ([`vfs::replace_folder`]). Refused,
@@ -15,21 +15,22 @@
 //! was. Only a package replaces a package: a folder that holds anything but an earlier package
 //! (its `manifest.json` and the files that lists) is refused, naming what.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use solidcraft_doc::{DesignLink, Mat, ModelState, is_identity, mat_mul};
+use solidcraft_doc::{BomType, DesignLink, Mat, ModelState, is_identity, mat_mul};
 use solidcraft_io::vfs::{self, FolderEntry};
 use solidcraft_kernel::ExportBody;
 
-use super::{BodyScope, Index, Options, Parts, build, encloses_volume, file_text, options, reach, stopped};
+use super::{BodyScope, Index, Options, Parts, build, definition, encloses_volume, file_text, options, reach, stopped};
 use crate::cmd::sheet::{DxfOptions, flat_dxf};
 use crate::params::bad;
 use crate::schema::bom::{
     BomConflict, BomRow, MakeOrBuy, MaterialStatus, Release, ReleaseDesign, ReleaseFile, ReleaseReason, ReleaseReasonCode, ReleaseSkipped,
 };
+use crate::schema::mass_properties::MassStatus;
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "file.export_release";
@@ -56,13 +57,14 @@ struct PackageFile {
 
 /// A made row's part before its files are named: the closed bodies it is made of, each by its
 /// index in the model with where it sits in the part's own frame, its mesh bodies by name (the
-/// open ones too), and its flat patterns.
+/// open ones too), its other bodies that are not closed by name, and its flat patterns.
 struct Plan {
     item: usize,
     /// Its files' stem before any `_item<n>`.
     base: String,
     bodies: Vec<(usize, Mat)>,
     meshes: Vec<String>,
+    surfaces: Vec<String>,
     flats: Vec<Flat>,
 }
 
@@ -120,6 +122,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             w.progress("release_files", i + 1, plans.len());
         }
     }
+    skipped.extend(unlisted(s, &ix, &state, &out.rows, &files));
     stopped(CMD)?;
     let mut by_row: HashMap<usize, Vec<String>> = HashMap::new();
     for f in &files {
@@ -239,7 +242,7 @@ fn inside(folder: &str, name: &str) -> String {
 /// What a made row's part is made of: the closed bodies its first component stands for (the
 /// bodies `assembly.bom` weighs the row by), each with where it sits in that component's own
 /// frame, its own offset into the component taken in; and the sheet metal bodies among them,
-/// the `linked` ones too. `None` for a bought row and for one without a closed body.
+/// the `linked` ones too. `None` for a bought row and for one with no body to make.
 fn plan(
     s: &Session,
     ix: &Index,
@@ -252,7 +255,7 @@ fn plan(
     let Some(&id) = row.components.first().filter(|_| row.make_or_buy == MakeOrBuy::Make) else { return Ok(None) };
     let (whole, apart) = reach(ix, o, id);
     let contents = parts.contents(id).ok_or_else(|| bad(CMD, "a part is placed deeper or more often than a bill of materials follows"))?;
-    let (mut bodies, mut meshes, mut flats) = (Vec::new(), Vec::new(), Vec::<Flat>::new());
+    let (mut bodies, mut meshes, mut surfaces, mut flats) = (Vec::new(), Vec::new(), Vec::new(), Vec::<Flat>::new());
     for (i, at, scope) in &contents.bodies {
         let counted = match scope {
             BodyScope::Own => true,
@@ -260,10 +263,13 @@ fn plan(
             BodyScope::Purchased => whole && !apart,
         };
         let Some(b) = state.bodies.get(*i).filter(|_| counted) else { continue };
+        let closed = encloses_volume(&b.body);
         if b.body.is_mesh() {
             meshes.push(b.name.clone());
+        } else if !closed {
+            surfaces.push(b.name.clone());
         }
-        if !encloses_volume(&b.body) {
+        if !closed {
             continue;
         }
         bodies.push((*i, s.doc.model_body_offset(b).map_or(*at, |offset| mat_mul(at, offset))));
@@ -276,21 +282,23 @@ fn plan(
             flats.push(Flat { body: body.to_string(), from });
         }
     }
-    if bodies.is_empty() {
+    if bodies.is_empty() && meshes.is_empty() && surfaces.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Plan { item: row.item, base: base(row), bodies, meshes, flats }))
+    Ok(Some(Plan { item: row.item, base: base(row), bodies, meshes, surfaces, flats }))
 }
 
 /// A part's files' stem: its part number, else its definition's name, then `_` and its revision
 /// when it has one, each made safe ([`clean`], [`tidy`]).
 fn base(row: &BomRow) -> String {
-    let base = [row.part_number.as_str(), row.definition.as_str()]
-        .into_iter()
-        .map(|text| tidy(clean(text)))
-        .find(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "part".to_string());
-    let revision = tidy(clean(&row.revision));
+    stem(&row.part_number, &row.definition, &row.revision)
+}
+
+/// [`base`] from the part's own words.
+fn stem(part_number: &str, definition: &str, revision: &str) -> String {
+    let base =
+        [part_number, definition].into_iter().map(|text| tidy(clean(text))).find(|stem| !stem.is_empty()).unwrap_or_else(|| "part".to_string());
+    let revision = tidy(clean(revision));
     if revision.is_empty() { base } else { tidy(format!("{base}_{revision}")) }
 }
 
@@ -404,28 +412,85 @@ fn names_of(plan: &Plan, item: &str) -> Named {
     Named { step, dxfs }
 }
 
+/// Why a part with mesh bodies (`meshes`) or open surfaces has no STEP file `file`; `None` when it
+/// has neither. A surface left from drawing or thickening the part is one too.
+fn no_step(file: &str, row: Option<usize>, meshes: &[String], surfaces: &[String]) -> Option<ReleaseSkipped> {
+    let (code, body, reason) = match (meshes.first(), surfaces.first()) {
+        (None, None) => return None,
+        (Some(first), _) => {
+            (ReleaseReasonCode::StepNotWritten, first, format!("a STEP file holds solid bodies only; mesh bodies of the part: {}", meshes.len()))
+        }
+        (None, Some(first)) => (
+            ReleaseReasonCode::BodyNotClosed,
+            first,
+            format!("a part is made from closed bodies; open surfaces in it: {} (remove one that only helped to draw it)", surfaces.len()),
+        ),
+    };
+    Some(ReleaseSkipped { code, file: file.to_string(), row, body: body.clone(), feature: None, design: None, reason })
+}
+
+/// The open bodies that would be made but that no row lists: the bill of materials gives the
+/// design itself, a subassembly or a phantom a row for closed bodies only. Each such part is one
+/// without a STEP file, whose reason names it as no row does, under a name none of `files` has.
+/// What a part with a row holds is read with the row ([`plan`]), and nothing in a bought or
+/// reference part is made.
+fn unlisted(s: &Session, ix: &Index, state: &ModelState, rows: &[BomRow], files: &[PackageFile]) -> Vec<ReleaseSkipped> {
+    let listed: BTreeSet<u64> = rows.iter().flat_map(|r| r.components.iter().copied()).collect();
+    // Each definition reached, with whether a row holds its own bodies: a phantom's are those of
+    // the part it is placed in.
+    let mut reached: BTreeSet<(u64, bool)> = BTreeSet::new();
+    let mut stack = vec![(0, listed.contains(&0))];
+    while let Some((id, held)) = stack.pop() {
+        if !reached.insert((id, held)) {
+            continue;
+        }
+        for child in ix.children.get(&id).into_iter().flatten() {
+            match ix.bom_type(*child) {
+                BomType::Phantom => stack.push((*child, held)),
+                BomType::Normal => stack.push((*child, listed.contains(child) || s.doc.parts.contains_key(child))),
+                // An inseparable part has a row, for all it holds that is made.
+                BomType::Purchased | BomType::Reference | BomType::Inseparable => {}
+            }
+        }
+    }
+    let mut open: BTreeMap<u64, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for (b, owner) in state.bodies.iter().zip(s.doc.model_body_components(state)) {
+        if reached.contains(&(owner, false)) && !encloses_volume(&b.body) {
+            let (meshes, surfaces) = open.entry(owner).or_default();
+            if b.body.is_mesh() { meshes.push(b.name.clone()) } else { surfaces.push(b.name.clone()) }
+        }
+    }
+    open.iter()
+        .filter_map(|(id, (meshes, surfaces))| {
+            let (name, metadata, _) = definition(s, *id)?;
+            let stem = stem(metadata.part_number().unwrap_or_default(), name, metadata.revision().unwrap_or_default());
+            let mut file = file_name(&stem, "step");
+            let mut again = 1usize;
+            while files.iter().any(|f| f.name.to_lowercase() == file.to_lowercase()) {
+                again += 1;
+                file = file_name(&format!("{stem}_{again}"), "step");
+            }
+            let why = no_step(&file, None, meshes, surfaces)?;
+            Some(ReleaseSkipped { reason: format!("`{name}`: {}", why.reason), ..why })
+        })
+        .collect()
+}
+
 /// A planned part's files: its STEP file, and the DXF of each sheet metal body whose flat
 /// pattern is here and still describes it. What can't be written goes to `skipped` with why: the
-/// STEP file of a part with a mesh body (without that body it would be another part), the flat
-/// pattern of a body another feature changed, and that of a body linked from another design.
+/// STEP file of a part with a mesh body or a surface (without that body it would be another
+/// part), the flat pattern of a body another feature changed, and that of a body linked from
+/// another design.
 fn make(s: &Session, state: &ModelState, plan: &Plan, named: &Named, files: &mut Vec<PackageFile>, skipped: &mut Vec<ReleaseSkipped>) -> Result<()> {
-    match plan.meshes.first() {
+    match no_step(&named.step, Some(plan.item), &plan.meshes, &plan.surfaces) {
         None => files.push(step_file(s, state, plan, named)?),
-        Some(first) => skipped.push(ReleaseSkipped {
-            code: ReleaseReasonCode::StepNotWritten,
-            file: named.step.clone(),
-            row: plan.item,
-            body: first.clone(),
-            feature: None,
-            design: None,
-            reason: format!("a STEP file holds solid bodies only; mesh bodies of the part: {}", plan.meshes.len()),
-        }),
+        Some(why) => skipped.push(why),
     }
     for (flat, name) in plan.flats.iter().zip(&named.dxfs) {
         let skip = |feature: Option<String>, design: Option<String>, reason: String| ReleaseSkipped {
             code: ReleaseReasonCode::FlatPatternNotWritten,
             file: name.clone(),
-            row: plan.item,
+            row: Some(plan.item),
             body: flat.body.clone(),
             feature,
             design,
@@ -518,8 +583,9 @@ fn design(s: &Session) -> (ReleaseDesign, Vec<ReleaseReason>) {
 
 /// Why the package is not ready, each reason once with its rows, in the order of its code: a
 /// part number on different parts; a made part whose material is not every body's grade (a part
-/// without bodies does not count), a STEP file or a flat pattern not written, a made part without
-/// a finish or a process; and the design's own (`design`).
+/// without bodies does not count), a STEP file or a flat pattern not written (for a mesh body, an
+/// open surface, a changed or linked sheet metal body), a made part without a finish or a process
+/// (nor does one without bodies count here); and the design's own (`design`).
 fn reasons(
     rows: &[BomRow],
     conflicts: &[BomConflict],
@@ -544,17 +610,19 @@ fn reasons(
     if !ungraded.is_empty() {
         found.push(reason(ReleaseReasonCode::MaterialNotGraded, ungraded, Vec::new(), Vec::new()));
     }
-    for code in [ReleaseReasonCode::StepNotWritten, ReleaseReasonCode::FlatPatternNotWritten] {
+    for code in [ReleaseReasonCode::StepNotWritten, ReleaseReasonCode::BodyNotClosed, ReleaseReasonCode::FlatPatternNotWritten] {
         let missing: Vec<&ReleaseSkipped> = skipped.iter().filter(|k| k.code == code).collect();
         if !missing.is_empty() {
-            let rows = missing.iter().map(|k| k.row).collect();
+            let rows = missing.iter().filter_map(|k| k.row).collect();
             let bodies = missing.iter().map(|k| k.body.clone()).collect();
             let details = missing.iter().map(|k| k.reason.clone()).collect();
             found.push(reason(code, rows, bodies, details));
         }
     }
-    let unfinished: BTreeSet<usize> = made().filter(|r| r.finish.trim().is_empty()).map(|r| r.item).collect();
-    let unprocessed: BTreeSet<usize> = made().filter(|r| r.process.trim().is_empty()).map(|r| r.item).collect();
+    // A line without any body is only listed: nothing is made for it.
+    let has_body = |r: &&BomRow| r.mass_status != MassStatus::NotApplicable || skipped.iter().any(|k| k.row == Some(r.item));
+    let unfinished: BTreeSet<usize> = made().filter(has_body).filter(|r| r.finish.trim().is_empty()).map(|r| r.item).collect();
+    let unprocessed: BTreeSet<usize> = made().filter(has_body).filter(|r| r.process.trim().is_empty()).map(|r| r.item).collect();
     for (code, missing) in [(ReleaseReasonCode::FinishMissing, unfinished), (ReleaseReasonCode::ProcessMissing, unprocessed)] {
         if !missing.is_empty() {
             found.push(reason(code, missing, Vec::new(), Vec::new()));

@@ -589,12 +589,15 @@ pub enum ReleaseReasonCode {
     /// A made part with a mesh body, which a STEP file can't hold, has no STEP file (see
     /// `not_written`).
     StepNotWritten,
+    /// A made part with a body that is not closed (an open surface), so it has no volume to make,
+    /// has no STEP file (see `not_written`). A part without any body does not count.
+    BodyNotClosed,
     /// A sheet metal body's flat pattern could not be written (see `not_written`; `details` says
     /// why, naming the feature that changed the body, or the linked design it comes from).
     FlatPatternNotWritten,
-    /// A made part without a finish.
+    /// A made part without a finish (a row without bodies does not count).
     FinishMissing,
-    /// A made part without a process.
+    /// A made part without a process (a row without bodies does not count).
     ProcessMissing,
     /// Features that fail, so parts may lack what they make (`details`: their names).
     FeatureFailed,
@@ -618,7 +621,8 @@ pub enum ReleaseReasonCode {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReleaseReason {
     pub code: ReleaseReasonCode,
-    /// The items of the rows it concerns; empty for the design's own reasons.
+    /// The items of the rows it concerns; empty for the design's own reasons, and without those of
+    /// open bodies no row lists (see `not_written`).
     pub rows: Vec<usize>,
     /// The bodies concerned, by name; empty when it concerns the rows as a whole.
     pub bodies: Vec<String>,
@@ -641,13 +645,14 @@ pub struct ReleaseFile {
 /// A made part's file that a release package could not write.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReleaseSkipped {
-    /// `step_not_written` or `flat_pattern_not_written`.
+    /// `step_not_written`, `body_not_closed` or `flat_pattern_not_written`.
     pub code: ReleaseReasonCode,
     /// The name it would have had.
     pub file: String,
-    /// The item of its row.
-    pub row: usize,
-    /// The sheet metal body, or the first mesh body.
+    /// The item of its row; `null` for a part without one: the design itself, a subassembly or a
+    /// phantom whose own bodies are all open.
+    pub row: Option<usize>,
+    /// The sheet metal body, or the first mesh body or open surface.
     pub body: String,
     /// The feature that is not sheet metal and changed the body (such as a fillet), when that is
     /// why.

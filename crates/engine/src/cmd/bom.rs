@@ -203,14 +203,16 @@ pub static COMMANDS: &[CommandSpec] = &[
              | ; ~, white space and control characters become _, leading and trailing dots go, a Windows device name gets a _, and \
              no two names differ only in case: rows that would share one get _item<item>, two flat patterns of one part _<n>. A \
              package that is not ready is written all the same: not_ready: [{code: part_number_conflict|material_not_graded (a made \
-             part's material_status is not grade)|step_not_written (a mesh body, which STEP can't hold)|flat_pattern_not_written (a feature \
-             that is not sheet metal changed the body, or it is in the linked design the body comes from)|finish_missing|\
+             part's material_status is not grade)|step_not_written (a mesh body, which STEP can't hold)|body_not_closed (an open \
+             surface in a made part, which gets no STEP file; a part without any body needs none, nor a finish or a process)|\
+             flat_pattern_not_written (a feature that is not sheet metal changed the body, or it is in the linked design the body comes from)|finish_missing|\
              process_missing|feature_failed|timeline_rolled_back|unsaved_changes|never_saved (no design digest)|\
              design_file_unreadable|design_file_changed (written again since this design was read or saved), rows: [item], bodies, \
              details?}]. The folder changes all at once or not at all: an earlier package in it (its manifest and the files \
              that lists) is replaced whole; a folder holding anything else is refused, naming it; a cancel or a failure leaves it \
              as it was. Any other key is refused at every check level. Opens no dialog → path, ready, not_ready, files: [names], \
-             not_written: [{code, file, row, body, feature, design, reason}], design, replaced: [names of the earlier package], \
+             not_written: [{code, file, row (null for open bodies of the design itself, a subassembly or a phantom, which have no \
+             row), body, feature, design, reason}], design, replaced: [names of the earlier package], \
              left_behind? (its folder, when it could not be removed), warnings",
         ),
 ];

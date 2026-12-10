@@ -3291,12 +3291,8 @@ fn linked_sheet_metal_is_known_after_a_neighbour_goes_and_in_copies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A part of a solid body and a mesh body with a hole in it (an STL that is not watertight) gets
-/// no STEP file either: without the mesh body it would be another part, and the bill of materials
-/// can't say more of an open mesh than that it is there.
-#[test]
-fn a_part_with_an_open_mesh_body_has_no_step_file() {
-    let dir = scratch("release-open-mesh");
+/// A 10 mm cube as an STL in `dir` with one triangle left out, so it is not watertight.
+fn open_mesh(dir: &std::path::Path) -> std::path::PathBuf {
     let mut cube = Session::default();
     run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Insert"}));
     let stl = dir.join("insert.stl");
@@ -3307,6 +3303,16 @@ fn a_part_with_an_open_mesh_body_has_no_step_file() {
     bytes.truncate(bytes.len() - 50);
     bytes[80..84].copy_from_slice(&(triangles - 1).to_le_bytes());
     std::fs::write(&stl, &bytes).unwrap();
+    stl
+}
+
+/// A part of a solid body and a mesh body with a hole in it (an STL that is not watertight) gets
+/// no STEP file either: without the mesh body it would be another part, and the bill of materials
+/// can't say more of an open mesh than that it is there.
+#[test]
+fn a_part_with_an_open_mesh_body_has_no_step_file() {
+    let dir = scratch("release-open-mesh");
+    let stl = open_mesh(&dir);
     let mut s = Session::default();
     let component = run(&mut s, "file.insert_mesh", json!({"path": stl, "name": "Knob"}))["component"].clone();
     run(&mut s, "component.activate", json!({"component": component}));
@@ -3318,6 +3324,149 @@ fn a_part_with_an_open_mesh_body_has_no_step_file() {
     assert!(not_ready(&r).contains(&"step_not_written".to_string()), "{r}");
     assert_eq!((r["not_written"][0]["file"].as_str(), r["ready"].as_bool()), (Some("KN-1.step"), Some(false)), "{r}");
     assert!(!names_in(&out).contains(&"KN-1.step".to_string()), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open surface in the active component.
+fn surface(s: &mut Session, body: &str) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Edge"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "Edge", "curves": ["l1"], "distance": 10, "body_name": body}));
+}
+
+/// A made part a shop can't make from what the package holds keeps it from being ready, with a
+/// reason that names the part's row and its body: a part that is only an open mesh or only a
+/// surface, and one of a solid and an open body (the STEP file without that body would be another
+/// part). Every other part's file is written. A line without any body (a label) needs no file and
+/// keeps nothing from being ready, though it has no process or finish, and neither does a bought
+/// part that is only a surface.
+#[test]
+fn a_made_part_with_an_open_body_is_not_ready() {
+    let dir = scratch("release-open-bodies");
+    let stl = open_mesh(&dir);
+    let solid = |s: &mut Session| drop(run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Core"})));
+    let cases = [
+        ("only an open mesh", Some("step_not_written"), Some("insert")),
+        ("an open mesh and a solid", Some("step_not_written"), Some("insert")),
+        ("only a surface", Some("body_not_closed"), Some("CapFace")),
+        ("a surface and a solid", Some("body_not_closed"), Some("CapFace")),
+        ("a bought surface", None, None),
+        ("no body", None, None),
+    ];
+    let mut made = Vec::new();
+    for (case, _, _) in cases {
+        let here = dir.join(case.replace(' ', "-"));
+        let mut s = shop_ready(None);
+        if case.contains("mesh") {
+            let component = run(&mut s, "file.insert_mesh", json!({"path": stl, "name": "Cap"}))["component"].clone();
+            run(&mut s, "component.activate", json!({"component": component}));
+        } else {
+            run(&mut s, "component.create", json!({"name": "Cap"}));
+        }
+        if case.contains("surface") {
+            surface(&mut s, "CapFace");
+        }
+        if case.contains("solid") {
+            solid(&mut s);
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let bom_type = if case.contains("bought") { "purchased" } else { "normal" };
+        run(&mut s, "component.metadata.set", json!({"component": "Cap", "part_number": "CP-1", "bom_type": bom_type}));
+        if case != "no body" {
+            run(&mut s, "component.metadata.set", json!({"component": "Cap", "process": "Moulding", "finish": "None"}));
+            run(&mut s, "component.material.set", json!({"component": "Cap", "material": "304", "acknowledge_reference": true}));
+        }
+        save_in(&mut s, &here);
+        let bom = run(&mut s, "assembly.bom", json!({}));
+        let item =
+            bom["rows"].as_array().unwrap().iter().find(|r| r["part_number"] == "CP-1").unwrap_or_else(|| panic!("{case}: {bom}"))["item"].clone();
+        let out = here.join("release");
+        let r = run(&mut s, "file.export_release", json!({"path": out}));
+        made.push((item, out, r));
+    }
+    let said: Vec<_> = cases.iter().zip(&made).map(|(c, (_, _, r))| (c.0, r["ready"].as_bool(), not_ready(r))).collect();
+    let want: Vec<_> = cases.iter().map(|(case, code, _)| (*case, Some(code.is_none()), code.iter().map(|c| c.to_string()).collect())).collect();
+    assert_eq!(said, want);
+    for ((case, code, body), (item, out, r)) in cases.into_iter().zip(made) {
+        let names = names_in(&out);
+        assert!(!names.contains(&"CP-1.step".to_string()) && names.contains(&"PL-100_B.step".to_string()), "{case}: {names:?}");
+        assert_eq!(names.len(), 8, "{case}: every other file: {names:?}");
+        assert_eq!(json_file(&out.join("manifest.json"))["not_ready"], r["not_ready"], "{case}");
+        let skipped = r["not_written"].as_array().unwrap();
+        assert_eq!(skipped.len(), usize::from(code.is_some()), "{case}: {r}");
+        if let Some(body) = body {
+            let reason = &r["not_ready"][0];
+            assert_eq!((&reason["rows"], &skipped[0]["row"]), (&json!([item]), &item), "{case}: {r}");
+            assert!(reason["bodies"][0].as_str().is_some_and(|b| b.starts_with(body)), "{case}: {r}");
+            assert_eq!((skipped[0]["file"].as_str(), &skipped[0]["code"]), (Some("CP-1.step"), &reason["code"]), "{case}: {r}");
+            assert_eq!(reason["details"], json!([skipped[0]["reason"]]), "{case}: {r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Open bodies the bill of materials has no row for keep a package from being ready too, named by
+/// their part and body: the design's own, alone or beside its parts, a subassembly's beside the
+/// bought part in it, and a phantom's where no part holds it. A reference's keep nothing.
+#[test]
+fn an_open_body_no_row_lists_keeps_a_package_from_being_ready() {
+    let dir = scratch("release-unlisted-bodies");
+    let stl = open_mesh(&dir);
+    let cases = [
+        ("the design alone", Some("body_not_closed"), "Face"),
+        ("the design beside its parts", Some("body_not_closed"), "Face"),
+        ("a mesh holding a bought part", Some("step_not_written"), "insert"),
+        ("a phantom", Some("body_not_closed"), "Face"),
+        ("a phantom named as another part's file", Some("body_not_closed"), "Face"),
+        ("a reference", None, ""),
+    ];
+    let mut made = Vec::new();
+    for (case, _, _) in cases {
+        let here = dir.join(case.replace(' ', "-"));
+        let mut s = if case == "the design alone" { Session::default() } else { shop_ready(None) };
+        if case.contains("mesh") {
+            let component = run(&mut s, "file.insert_mesh", json!({"path": stl, "name": "Cap"}))["component"].clone();
+            run(&mut s, "component.create", json!({"name": "Stud", "parent": component}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "StudBody"}));
+            run(&mut s, "component.metadata.set", json!({"component": "Stud", "bom_type": "purchased"}));
+        } else if case.contains("design") {
+            surface(&mut s, "Face");
+        } else {
+            let name = if case.contains("named") { "PL-100_B" } else { "Cap" };
+            run(&mut s, "component.create", json!({"name": name}));
+            surface(&mut s, "Face");
+            let bom_type = if case.contains("phantom") { "phantom" } else { "reference" };
+            run(&mut s, "component.metadata.set", json!({"component": name, "bom_type": bom_type}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        save_in(&mut s, &here);
+        let out = here.join("release");
+        let r = run(&mut s, "file.export_release", json!({"path": out}));
+        made.push((out, r));
+    }
+    let said: Vec<_> = cases.iter().zip(&made).map(|(c, (_, r))| (c.0, r["ready"].as_bool(), not_ready(r))).collect();
+    let want: Vec<_> = cases.iter().map(|(case, code, _)| (*case, Some(code.is_none()), code.iter().map(|c| c.to_string()).collect())).collect();
+    assert_eq!(said, want);
+    for ((case, code, body), (out, r)) in cases.into_iter().zip(made) {
+        assert_eq!(names_in(&out).len(), if case == "the design alone" { 3 } else { 8 }, "{case}: every other file");
+        assert_eq!(json_file(&out.join("manifest.json"))["not_ready"], r["not_ready"], "{case}");
+        let skipped = r["not_written"].as_array().unwrap();
+        assert_eq!(skipped.len(), usize::from(code.is_some()), "{case}: {r}");
+        if code.is_some() {
+            let reason = &r["not_ready"][0];
+            assert_eq!((&reason["rows"], &skipped[0]["row"]), (&json!([]), &Value::Null), "{case}: {r}");
+            assert!(reason["bodies"][0].as_str().is_some_and(|b| b.starts_with(body)), "{case}: {r}");
+            let (file, why) = (skipped[0]["file"].as_str().unwrap(), reason["details"][0].as_str().unwrap());
+            if case.contains("design") {
+                assert!(file.ends_with(".step") && why.starts_with('`'), "{case}: {r}");
+            } else {
+                let (wanted, part) = if case.contains("named") { ("PL-100_B_2.step", "`PL-100_B`: ") } else { ("Cap.step", "`Cap`: ") };
+                assert!(file == wanted && why.starts_with(part), "{case}: the reason names the part: {r}");
+            }
+            assert_eq!((&skipped[0]["code"], &json!([skipped[0]["reason"]])), (&reason["code"], &reason["details"]), "{case}: {r}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
