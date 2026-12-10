@@ -122,12 +122,12 @@ class PolicyTests(unittest.TestCase):
             "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1",
         })
         self.assertEqual({target: p["native-all"]["cases"] for target, p in policy["targets"].items()}, {
-            "x86_64-unknown-linux-gnu": 6756, "x86_64-pc-windows-msvc": 6696, "aarch64-apple-darwin": 6746,
+            "x86_64-unknown-linux-gnu": 6865, "x86_64-pc-windows-msvc": 6804, "aarch64-apple-darwin": 6855,
         })
         # Independent pin of the 12 identity digests and cardinalities derived
         # from the three verified inventory artifacts, not from a future run.
         self.assertEqual(inventory_digest(policy["targets"]),
-                         "773ce277c6afdb807a74d7eba66885017e38c088d12486e51404625fd204bbe0")
+                         "dabc28076fdc0ab9b5d3345d6ff2ec76b75ebb5b6ed0464d554fed676585f554")
         for target in policy["targets"]:
             with self.subTest(target=target):
                 rows = ignored_dispositions(policy, target)
