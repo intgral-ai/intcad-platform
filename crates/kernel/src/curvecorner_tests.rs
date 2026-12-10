@@ -252,6 +252,94 @@ fn one_then_the_other(first: Vec3, then: Vec3) {
     assert!((v - together).abs() < 5e-3, "{first:?} then {then:?}: {v} vs together {together} ({picks:?})");
 }
 
+/// What a round must leave as it was: the body's native encoding (its exact Rust record, number
+/// for number), the cached native body's own export (`Body::smlib`'s `OnceLock`, through
+/// `smlib_body`), its face, edge and vertex counts and its measured volume.
+fn fingerprint(b: &Body) -> (Vec<u8>, Vec<u8>, [usize; 3], f64) {
+    let cached = crate::smlib_body(b).unwrap();
+    (
+        crate::encode_native_body(b).unwrap(),
+        serde_json::to_vec(&cached.to_native().unwrap()).unwrap(),
+        [b.face_count(), b.edge_count(), b.vertex_count()],
+        crate::measure(b).unwrap().volume,
+    )
+}
+
+/// Full scale: the circle `arc_top`, then `BACK`, the arc's round ending in the back edge. On this
+/// pin the second round is refused inside the native session (status 1001, after the session has
+/// begun work). Platform's boundary is that the body it was handed is untouched and answers
+/// exactly as an independent control (the same first round on a second body from the same part)
+/// would. Outcome-neutral: on `Ok` the result is a valid closed solid that differs from the input;
+/// on `Err` the refusal is the expected native class; either way the input does not change.
+#[test]
+fn a_late_second_round_keeps_its_input_and_answers_the_same() {
+    let chained = |b: &Body, pts: &[Vec3]| crate::tangent_chain(b, pts).unwrap();
+    let first = |b: &Body| crate::fillet(b, &chained(b, &[arc_top()]), 2.0).unwrap();
+    // Both first rounds are made, on two bodies from the same part, before either second attempt:
+    // the control is independent and keeps the transient round bookkeeping a decoded copy does
+    // not (`Body.rounds`).
+    let used = first(&arc_part());
+    let control = first(&arc_part());
+    let before = fingerprint(&used);
+    let picks = chained(&used, &[BACK]);
+    let control_picks = chained(&control, &[BACK]);
+    let outcome = crate::fillet(&used, &picks, 2.0);
+    let expected = crate::fillet(&control, &control_picks, 2.0);
+    assert_eq!(fingerprint(&used), before, "the input is unchanged, whatever the round did");
+    match (&outcome, &expected) {
+        (Ok(a), Ok(b)) => {
+            assert_eq!(fingerprint(a), fingerprint(b), "the independent control gives the same body");
+            assert_ne!(fingerprint(a), before, "a round that builds changes the body");
+            assert!(a.validity().is_empty(), "{:?}", a.validity());
+        }
+        (Err(e), Err(f)) => {
+            assert_eq!(e, f, "the independent control gives the same refusal");
+            assert!(matches!(e, crate::KernelError::Failed(msg) if msg.contains("SMLib failed (status 1001)")), "the expected native refusal: {e:?}");
+        }
+        _ => panic!("identical inputs answered differently: {outcome:?}, {expected:?}"),
+    }
+    // A round that builds after the refusal gives the same body on the used input as on the
+    // control, which carries the same first-round bookkeeping.
+    let long = chained(&used, &[LONG]);
+    let later = crate::fillet(&used, &long, 2.0).unwrap_or_else(|e| panic!("the later round on the used input: {e}"));
+    let control_long = chained(&control, &[LONG]);
+    let from_control = crate::fillet(&control, &control_long, 2.0).unwrap_or_else(|e| panic!("the later round on the control: {e}"));
+    assert_eq!(fingerprint(&later), fingerprint(&from_control), "a later round sees the same body as the control");
+}
+
+/// At 0.01× (`corner_blends_hold_at_any_scale`'s arc-then-back case, raw picks): the second round
+/// is refused after native construction, by the wrapper's closed-solid check (`finish` in
+/// `core/blend.rs:632-639`, reached from `do_filleting`'s success at `:499-500`/`:985-992`),
+/// with `Error::NotSolid`. A post-construction refusal must leave the input untouched and answer
+/// exactly as the independent control does; outcome-neutral for a later fix.
+#[test]
+fn a_scaled_second_round_keeps_its_input_and_answers_the_same() {
+    let k = 0.01;
+    let first = |b: &Body| crate::fillet(b, &[arc_top() * k], 2.0 * k).unwrap();
+    let used = first(&scaled_arc_part(k));
+    let control = first(&scaled_arc_part(k));
+    let before = fingerprint(&used);
+    let picks = [BACK * k];
+    let outcome = crate::fillet(&used, &picks, 2.0 * k);
+    let expected = crate::fillet(&control, &picks, 2.0 * k);
+    assert_eq!(fingerprint(&used), before, "the input is unchanged, whatever the round did");
+    match (&outcome, &expected) {
+        (Ok(a), Ok(b)) => {
+            assert_eq!(fingerprint(a), fingerprint(b), "the independent control gives the same body");
+            assert_ne!(fingerprint(a), before, "a round that builds changes the body");
+            assert!(a.validity().is_empty(), "{:?}", a.validity());
+        }
+        (Err(e), Err(f)) => {
+            assert_eq!(e, f, "the independent control gives the same refusal");
+            assert!(
+                matches!(e, crate::KernelError::Failed(msg) if msg.contains("SMLib's result is not a closed solid")),
+                "the expected post-construction refusal: {e:?}"
+            );
+        }
+        _ => panic!("identical inputs answered differently: {outcome:?}, {expected:?}"),
+    }
+}
+
 /// Edges rounded together come out the same in any order: a round made first doesn't carry the
 /// next one on along its arc into edges nobody selected.
 #[test]

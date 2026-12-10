@@ -388,6 +388,77 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
+/// `b`'s native record, lossless: SMLib's export, number for number.
+fn native_bytes(b: &Brep) -> Vec<u8> {
+    serde_json::to_vec(&b.to_native().unwrap()).unwrap()
+}
+
+/// The #199 bar, 14 x 6 x 10, its four upright edges rounded past r 3 (where the rounds on each
+/// end would cross): solidcore refuses it with the largest radius that builds. This is a sizing
+/// refusal, not a failure after insertion into the target: the fit is recorded while solidcore
+/// builds the fillet's B-rep (`fillet_executive/p3.rs:3095-3116,3783-3794`) and the session exits
+/// before the target merge/topology insertion (`session/finish.rs:645-648`, before the merge at
+/// `:718-720,761-763`); `Error::TooLarge` carries the fit (`core/blend.rs` `blend_failure`). A
+/// sizing refusal must not leave the operand partly blended, and a later round must see the same
+/// body a fresh copy sees.
+#[test]
+fn a_sizing_refused_round_leaves_its_operand_as_it_was() {
+    let bar = Brep::make_box([14.0, 0.0, 0.0], [14.0, 6.0, 10.0]).unwrap();
+    let uprights = [[14.0, 0.0, 5.0], [28.0, 0.0, 5.0], [14.0, 6.0, 5.0], [28.0, 6.0, 5.0]];
+    let bytes = native_bytes(&bar);
+    let counts = bar.counts().unwrap();
+    let vol = volume(&bar);
+    // The control is taken before the first attempt, so neither its body nor its cache can be
+    // affected by it.
+    let fresh = bar.try_clone().unwrap();
+    let refused = |b: &Brep| b.fillet(&uprights, 1.0, 3.5).map(|_| ()).unwrap_err();
+    let e = refused(&bar);
+    // The refusal is solidcore's fit, not an argument check: it is `TooLarge` with the 3 mm fit.
+    match &e {
+        Error::TooLarge { size, .. } => assert!((*size - 3.0).abs() < 1e-9, "{e:?}"),
+        other => panic!("expected the sizing refusal, got {other:?}"),
+    }
+    assert_eq!(native_bytes(&bar), bytes, "the operand's record is unchanged");
+    assert_eq!(bar.counts().unwrap(), counts, "the operand's counts are unchanged");
+    assert_eq!(volume(&bar), vol, "the operand's volume is unchanged");
+    // The same refusal comes back from the same operand and from the independent fresh copy.
+    assert_eq!(refused(&bar), e);
+    assert_eq!(refused(&fresh), e);
+    // A round that builds gives the same body on the operand the refusal left as on the copy.
+    let built = bar.fillet(&[[14.0, 6.0, 5.0]], 1.0, 2.0).unwrap();
+    let copied = fresh.fillet(&[[14.0, 6.0, 5.0]], 1.0, 2.0).unwrap();
+    assert_eq!(native_bytes(&built), native_bytes(&copied), "the same result as on a fresh copy");
+    assert_eq!(built.counts().unwrap(), copied.counts().unwrap());
+    assert_eq!(volume(&built), volume(&copied));
+}
+
+/// PREFLIGHT cancellation: a stop token set before the call is refused at the call's first
+/// check (`core::run_on`), before anything is copied into SMLib, so the operand is untouched.
+/// The token can also reach solidcore's own checks mid-call through `Kernel::cancel`, but no
+/// public hook says when; only a pre-set stop is deterministic without a seam. The unstopped
+/// control, a second cube from the same constructor, shows the same round builds.
+#[test]
+fn a_preflight_cancelled_round_leaves_its_operand_as_it_was() {
+    let b = cube(10.0);
+    let edges = cube_edge_midpoints(10.0);
+    let bytes = native_bytes(&b);
+    let counts = b.counts().unwrap();
+    let vol = volume(&b);
+    let stop = crate::stop::Stop::new();
+    stop.stop();
+    let e = stop.within(|| b.fillet(&edges, 1.0, 2.0)).unwrap_err();
+    assert!(matches!(e, Error::Solidcore(ref why) if why.contains("cancelled")), "{e:?}");
+    assert_eq!(native_bytes(&b), bytes, "the operand's record is unchanged");
+    assert_eq!(b.counts().unwrap(), counts);
+    assert_eq!(volume(&b), vol);
+    // The known-good control: the same round, without the stop, builds.
+    let control = cube(10.0);
+    let control_vol = volume(&control);
+    let built = control.fillet(&edges, 1.0, 2.0).unwrap_or_else(|e| panic!("the unstopped control: {e}"));
+    assert!(built.counts().unwrap()[0] > 6, "the control made blend faces: {:?}", built.counts());
+    assert!(volume(&built) < control_vol, "the control's round took material off");
+}
+
 /// The corner of r5 rounds at (60, 40, 20) on a 60 x 40 x 20 box, set back 8 and left open: the
 /// box's six faces and the three rounds (9 faces, 30 edges, 22 vertices), a sheet SMLib's check
 /// passes, and one hole of twelve edges (each section and face curve in two), chained end to

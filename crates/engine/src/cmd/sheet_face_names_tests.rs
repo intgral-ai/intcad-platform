@@ -112,7 +112,7 @@ fn a_trays_faces_have_readable_sheet_names_that_follow_its_size() {
 fn on_planar_face(body: &solidcraft_kernel::Body, face: usize, p: Vec3) {
     use solidcore_record::brep::{Curve, Loop};
     let rounding = 1e-12 * body.size().max(1.0);
-    let surface = solidcraft_kernel::face_surface(body, face).unwrap();
+    let surface = solidcraft_kernel::face_surface_label(body, face).unwrap();
     let on = surface.nearest(p).unwrap();
     assert!(on.dist(p) <= rounding, "{p:?} is {} off face {face}'s surface", on.dist(p));
     let solidcraft_kernel::FaceSurface::Plane { normal, .. } = surface else { panic!("face {face} is not planar: {surface:?}") };

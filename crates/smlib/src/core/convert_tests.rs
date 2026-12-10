@@ -363,3 +363,226 @@ fn nurbs_weights_far_from_the_origin_compare_within_their_rounding() {
     w[1] += 1e-9;
     assert!(!super::convert::same_nurbs(s.gw_nurb().unwrap(), make(&w).gw_nurb().unwrap(), 0.01));
 }
+
+/// A full canonical torus net (R 10, r 3) as the record some importer may store, and the
+/// `BSplineSurface` the reader's own fit sees for it.
+fn canonical_torus_record_on(domain: (f64, f64)) -> (b::Surface, solidcore::nurbs::b_spline_surface::BSplineSurface) {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector3d::Point3;
+    use solidcore::geom::vector3d::Vec3;
+    use solidcore::surface::surface::Surface;
+    use solidcore::surface::torus::{Torus, TorusOptions};
+    let mut net = None;
+    super::run("canonical torus fixture", |k| {
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let domain = Extent2d::from_bounds(0.0, 0.0, domain.0, domain.1);
+        let torus =
+            Torus::create_canonical(k, &frame, 10.0, 3.0, TorusOptions { swap_uv: false, inside_out: false, circle_nurb: None }, Some(&domain))?;
+        let surface = Surface::from(torus);
+        net = match super::convert::bspline_surface_part(k, &surface) {
+            Ok(Some(s)) => s.gw_nurb().cloned(),
+            _ => None,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let net = net.expect("a canonical torus net");
+    let surface = b::Surface::RationalSpline {
+        u_knots: net.u_knots().to_vec(),
+        v_knots: net.v_knots().to_vec(),
+        homogeneous: net.cpts().iter().map(|row| row.iter().map(|p| [p.x, p.y, p.z, p.w]).collect()).collect(),
+    };
+    let nurbs = read_nurbs(&surface);
+    (surface, nurbs)
+}
+
+/// The `BSplineSurface` the reader builds from a stored rational spline: the same conversion
+/// `record_torus` uses before fitting.
+fn read_nurbs(surface: &b::Surface) -> solidcore::nurbs::b_spline_surface::BSplineSurface {
+    let b::Surface::RationalSpline { u_knots, v_knots, homogeneous } = surface else { panic!("a rational spline") };
+    let (nu, nv) = (homogeneous.len(), homogeneous[0].len());
+    let (ud, vd) = (u_knots.len() - nu - 1, v_knots.len() - nv - 1);
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    for row in homogeneous {
+        for h in row {
+            points.push(solidcore::geom::vector3d::Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
+            weights.push(h[3]);
+        }
+    }
+    super::convert::bspline_surface_from_arrays(&points, &weights, u_knots, v_knots, ud, vd).unwrap()
+}
+
+/// Whether SMLib's initial sampled-isocurve fit still calls the net a torus.
+fn fits(nurbs: &solidcore::nurbs::b_spline_surface::BSplineSurface) -> bool {
+    use solidcore::surface::torus::Torus;
+    let mut found = false;
+    super::run("torus fit diagnostic", |k| {
+        found = Torus::is_nurb_surface_torus(k, nurbs, 1.0)?.is_some();
+        Ok(())
+    })
+    .unwrap();
+    found
+}
+
+#[test]
+fn a_stored_canonical_torus_net_is_accepted() {
+    let (surface, nurbs) = canonical_torus_record_on((360.0, 360.0));
+    assert!(fits(&nurbs), "the fixture is a torus to the initial fit");
+    let found = crate::record_torus(&surface, 2e-5).unwrap().expect("canonical net matches");
+    assert!((found.major_radius - 10.0).abs() < 1e-9 && (found.minor_radius - 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_control_point_pair_at_one_body_tolerance() {
+    // One fixture and one body tolerance. The sampled fit is far tighter than the body
+    // tolerance at these coordinates, so a perturbation that still fits (1e-9) is accepted,
+    // and one just past the body tolerance (2.1e-5) is refused by the fit. The test that a
+    // control point the fit accepts is still refused by the comparison covers the verifier
+    // alone; the outer-knot test covers the check made before construction.
+    let tolerance = 2e-5;
+    let (mut inside, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { homogeneous, .. } = &mut inside else { panic!("the fixture is a rational spline") };
+    homogeneous[2][2][0] += 1e-9;
+    assert!(fits(&read_nurbs(&inside)), "inside perturbation keeps the fit");
+    assert!(crate::record_torus(&inside, tolerance).unwrap().is_some(), "inside the body's tolerance");
+    let (mut outside, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { homogeneous, .. } = &mut outside else { panic!("the fixture is a rational spline") };
+    homogeneous[2][2][0] += 2.1e-5;
+    assert!(!fits(&read_nurbs(&outside)), "outside is refused at the sampled-fit stage");
+    assert_eq!(crate::record_torus(&outside, tolerance).unwrap(), None, "outside the body's tolerance");
+}
+
+#[test]
+fn a_control_point_between_fit_and_verifier_tolerances_is_refused_by_the_verifier() {
+    // v2's direct CV-comparison case: 2e-9 mm is above the fixture body tolerance 1e-9 but still
+    // inside the sampled fit's position tolerance, so the fit accepts and the verifier refuses.
+    let (mut surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { homogeneous, .. } = &mut surface else { panic!("the fixture is a rational spline") };
+    homogeneous[2][2][0] += 2e-9;
+    let fitted = read_nurbs(&surface);
+    assert!(fits(&fitted), "the perturbed net still passes the initial torus fit");
+    assert_eq!(crate::record_torus(&surface, 1e-9).unwrap(), None, "the verifier refuses it");
+}
+
+#[test]
+fn a_one_ulp_homogeneous_difference_is_inside_the_reader_rule() {
+    // A one-ULP change in a homogeneous coordinate is not constructible as a refusal: after
+    // SameNurbs' existing divide-by-weight it is about 1e-15 in Cartesian coordinates, and the
+    // weight is unchanged, both far inside the body tolerance (2e-5) and the relative weight/
+    // knot thresholds. The raw comparand preserves the stored value exactly; the rule accepts it.
+    let (mut surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { homogeneous, .. } = &mut surface else { panic!("the fixture is a rational spline") };
+    let h = &mut homogeneous[2][2];
+    h[0] = f64::from_bits(h[0].to_bits() + 1);
+    assert!(fits(&read_nurbs(&surface)));
+    assert!(crate::record_torus(&surface, 2e-5).unwrap().is_some(), "one ULP is inside the rule");
+}
+
+#[test]
+fn an_altered_interior_knot_is_refused_by_the_raw_comparand() {
+    // One copy of the 1/4 interior knot is moved by 1.5e-12: below fixup's 2e-12 scaled zero,
+    // so the fit's spline merges it back (the sampled fit accepts), while the raw stored knot
+    // differs from the regenerated canonical net by more than SameNurbs' relative 1e-12.
+    let (mut surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { u_knots, .. } = &mut surface else { panic!("the fixture is a rational spline") };
+    u_knots[4] += 1.5e-12;
+    let stored = u_knots.clone();
+    let fitted = read_nurbs(&surface);
+    let fitted_nurbs = fitted.gw_nurb().expect("the fit spline has a NURB");
+    assert_ne!(fitted_nurbs.u_knots(), stored.as_slice(), "fixup changed the interior knots");
+    assert!(fits(&fitted), "the sampled fit accepts the tiny change");
+    assert_eq!(crate::record_torus(&surface, 2e-5).unwrap(), None, "raw stored knots do not match");
+}
+
+#[test]
+fn an_unclamped_outer_knot_is_refused_before_construction() {
+    // `[-1, 0, 0, ...]` is not a clamped quadratic start. The array conversion would clamp it
+    // (same control points) and the sampled fit would still accept; `record_torus` must refuse
+    // it without reaching construction.
+    let (mut surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { u_knots, .. } = &mut surface else { panic!("the fixture is a rational spline") };
+    u_knots[0] = -1.0;
+    assert!(fits(&read_nurbs(&surface)), "the clamped-away net still passes the sampled fit");
+    super::convert::CONSTRUCTIONS.with(|n| n.set(0));
+    assert_eq!(crate::record_torus(&surface, 2e-5).unwrap(), None);
+    assert_eq!(super::convert::CONSTRUCTIONS.with(std::cell::Cell::get), 0, "refused before construction");
+}
+
+#[test]
+fn wrong_weights_are_refused() {
+    let (mut surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { homogeneous, .. } = &mut surface else { panic!("the fixture is a rational spline") };
+    homogeneous[2][2][3] += 1e-10;
+    let nurbs = read_nurbs(&surface);
+    assert!(fits(&nurbs), "a tiny weight change keeps the sampled fit");
+    assert_eq!(crate::record_torus(&surface, 2e-5).unwrap(), None);
+}
+
+#[test]
+fn a_wrong_knot_is_refused() {
+    let (mut surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { u_knots, .. } = &mut surface else { panic!("the fixture is a rational spline") };
+    u_knots[3] += 1e-11;
+    let nurbs = read_nurbs(&surface);
+    assert!(fits(&nurbs), "a tiny knot change keeps the sampled fit");
+    assert_eq!(crate::record_torus(&surface, 2e-5).unwrap(), None);
+}
+
+#[test]
+fn oversized_or_non_quadratic_nets_are_refused_before_recognition() {
+    let (surface, _) = canonical_torus_record_on((360.0, 360.0));
+    let b::Surface::RationalSpline { u_knots, v_knots, homogeneous } = surface else { panic!("the fixture is a rational spline") };
+    let n = homogeneous.len();
+    let row = homogeneous[0].clone();
+    let clamped = |count: usize| {
+        let mut k = vec![0.0, 0.0, 0.0];
+        k.extend((1..=count - 3).map(|i| i as f64 / (count - 2) as f64));
+        k.extend([1.0, 1.0, 1.0]);
+        k
+    };
+    let grid =
+        |nu: usize, nv: usize| b::Surface::RationalSpline { u_knots: clamped(nu), v_knots: clamped(nv), homogeneous: vec![vec![row[0]; nv]; nu] };
+    // 17 x 241 = 4097: one past the cap, with valid clamped degree-2 knots in both axes.
+    let big = grid(17, 241);
+    super::convert::CONSTRUCTIONS.with(|n| n.set(0));
+    assert_eq!(crate::record_torus(&big, 2e-5).unwrap(), None);
+    assert_eq!(super::convert::CONSTRUCTIONS.with(std::cell::Cell::get), 0, "oversized net refused before construction");
+    // 16 x 256 = 4096: allowed past the cap, then refused later as not a torus (it reaches
+    // construction, pinning the boundary on the other side).
+    let edge = grid(16, 256);
+    super::convert::CONSTRUCTIONS.with(|n| n.set(0));
+    assert_eq!(crate::record_torus(&edge, 2e-5).unwrap(), None, "not a torus");
+    assert_eq!(super::convert::CONSTRUCTIONS.with(std::cell::Cell::get), 1, "4096 CVs pass the cap");
+    // Degree 3 in u: the same counts with one more knot in each span make a cubic net.
+    let mut cubic_knots: Vec<f64> = u_knots.to_vec();
+    cubic_knots.insert(1, 0.0);
+    let cubic = b::Surface::RationalSpline { u_knots: cubic_knots, v_knots, homogeneous: vec![homogeneous[0].clone(); n] };
+    assert_eq!(crate::record_torus(&cubic, 2e-5).unwrap(), None);
+}
+
+#[test]
+fn a_geometrically_equal_but_incompatible_parameterisation_is_refused() {
+    // A 90° minor arc has one v span (3 control points). Splitting it at its midpoint with
+    // rational de Casteljau gives the same geometry with two spans (5 control points): the
+    // sampled fit still sees the same torus, but the canonical net cannot be parameter-compatible.
+    let (surface, _) = canonical_torus_record_on((360.0, 90.0));
+    let b::Surface::RationalSpline { u_knots, v_knots, homogeneous } = surface else { panic!("the fixture is a rational spline") };
+    assert_eq!(v_knots.len(), 6);
+    let mut split = Vec::with_capacity(homogeneous.len());
+    for row in &homogeneous {
+        let (p0, p1, p2) = (row[0], row[1], row[2]);
+        let add = |a: [f64; 4], b: [f64; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let half = |a: [f64; 4], b: [f64; 4]| {
+            let s = add(a, b);
+            [s[0] / 2.0, s[1] / 2.0, s[2] / 2.0, s[3] / 2.0]
+        };
+        let mid = half(half(p0, p1), half(p1, p2));
+        split.push(vec![p0, half(p0, p1), mid, half(p1, p2), p2]);
+    }
+    let split = b::Surface::RationalSpline { u_knots, v_knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], homogeneous: split };
+    let nurbs = read_nurbs(&split);
+    assert!(fits(&nurbs), "the split net is the same torus geometry");
+    assert_eq!(crate::record_torus(&split, 2e-5).unwrap(), None);
+}

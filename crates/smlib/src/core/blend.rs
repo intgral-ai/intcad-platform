@@ -14,7 +14,9 @@
 //! What the capi asks of fork-only SMLib code that solidcore does not have is
 //! [`Error::Unsupported`], refused where the capi would first reach it, so every error before
 //! it is the C++ path's:
-//! - a variable radius whose law has a corner (`SplitFilletFacesAtRadiusCorners`, fork 6eecf04; solidcore#430, PR #1403).
+//! - a variable radius whose law has a corner on an edge whose curve is not an analytic line
+//!   (`SplitFilletFacesAtRadiusCorners`, fork 6eecf04; solidcore#430, PR #1403). Analytic
+//!   `CurveKind::Line` edges build exact law corners.
 //!
 //! solidcore's own refusals of code it has not ported (`SolidError::Unported`) are
 //! [`Error::Unsupported`] too.
@@ -32,7 +34,9 @@ use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+use solidcore::curve::curve::CurveKind;
 use solidcore::geom::attribute::{Attribute, AttributeHandlers, Behavior, ids as attribute_ids};
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::edge_length;
@@ -217,6 +221,45 @@ fn setbacks_fit(k: &Kernel, b: &Brep, setbacks: &[SetBack]) -> solidcore::Result
     Ok(true)
 }
 
+/// The picks, sizes and room check one setback request uses, shared by the base attempt and
+/// the fill-classification probe: both refuse the same request the same way, and the base
+/// refusal (`NoRoom`, a pick miss) settles precedence before the expensive certificate.
+struct PickedSetbacks {
+    picked: Vec<EdgeId>,
+    at: Vec<VertexId>,
+    first_corner: Vec<usize>,
+    each: Vec<f64>,
+    back: Vec<SetBack>,
+}
+
+fn pick_setbacks(
+    k: &Kernel,
+    b: &Brep,
+    points: &[[f64; 3]],
+    sizes: &[f64],
+    corners: &[[f64; 3]],
+    setbacks: &[f64],
+    tolerance: f64,
+) -> solidcore::Result<Out<PickedSetbacks>> {
+    let (picked, first) = match pick_edges(k, b, points, tolerance)? {
+        Ok(p) => p,
+        Err(m) => return Ok(Err(edge_miss(m))),
+    };
+    let one_size = sizes.len() == 1;
+    let each: Vec<f64> = first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
+    // Each corner point picks a vertex; a vertex picked twice takes the first point's setback.
+    let (at, first_corner) = match pick_vertices(b, corners, tolerance)? {
+        Ok(p) => p,
+        Err(m) => return Ok(Err(corner_miss(m))),
+    };
+    let back: Vec<SetBack> =
+        at.iter().zip(&first_corner).map(|(&vertex, &j)| SetBack { vertex, distance: setbacks.get(j).copied().unwrap_or(0.0) }).collect();
+    if !setbacks_fit(k, b, &back)? {
+        return Ok(Err(Error::NoRoom));
+    }
+    Ok(Ok(PickedSetbacks { picked, at, first_corner, each, back }))
+}
+
 /// The midpoint parameter of `e` (`GetInterval().Evaluate(0.5)`).
 fn mid(b: &Brep, e: EdgeId) -> solidcore::Result<f64> {
     Ok(b.edge(e)?.interval.evaluate(0.5))
@@ -258,7 +301,7 @@ enum Section<'a> {
     Chord,
     /// A chamfer, with each edge's offset of its second surface (`chamfer_offsets`' `second`;
     /// the sizes are the first's).
-    Chamfer(&'a [f64]),
+    Chamfer(&'a [f64], bool),
 }
 
 /// The faces of `b`, for `made_faces`: a face whose id is new after the operation was made by
@@ -290,8 +333,107 @@ fn face_set(b: &Brep) -> solidcore::Result<HashSet<FaceId>> {
 /// filled in by the caller from the edge returned with it ([`sized_on`]); a corner solidcore
 /// refuses as not supported (the mixed corner whose rails cross, solidcore#2256) is
 /// [`Error::Unported`] naming it.
+/// A positive `GetFitSetBack` on a `NoRoom` classification is solidcore's fill "too short"
+/// refusal: the certified-convex branch is the only positive writer
+/// (`crates/solidcore/src/blend/blend_corner/setback.rs:753`), noted at
+/// `crates/solidcore/src/blend/fillet_executive/session.rs:583`; the other set-back refusals
+/// write `None` (663, 872) or `Some(0.0)` (726).
+pub(super) fn too_short_setback(code: i32, fit: f64) -> Option<f64> {
+    (code == FilletErrorType::NoRoom as i32 && fit.is_finite() && fit > 0.0).then_some(fit)
+}
+
+/// The caller's corner point of the picked corner solidcore refused, resolved through the
+/// request's own dedup mapping: `picked` are the picked vertices' points and `first` the
+/// caller corner index that first picked each (as [`pick`] returns them), so a point the
+/// caller gave twice names the corner it picked first. `at` is solidcore's refused vertex
+/// point. Only a unique vertex within `tol` resolves; no location, no vertex in reach, or two
+/// vertices in reach answer `None` - never a default corner.
+pub(super) fn refused_corner_point(at: Option<[f64; 3]>, picked: &[[f64; 3]], first: &[usize], corners: &[[f64; 3]], tol: f64) -> Option<[f64; 3]> {
+    let at = p3(at?);
+    let mut found = None;
+    for (j, &point) in picked.iter().enumerate() {
+        if (p3(point) - at).length() <= tol {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(j);
+        }
+    }
+    corners.get(*first.get(found?)?).copied()
+}
+
+/// What the fill-classification probe found.
+pub(super) enum Probe {
+    /// The fill search certifies a least above the request: a confirmed typed refusal.
+    TooShort { least: f64, at: Option<[f64; 3]> },
+    /// No confirmed typed refusal (setup error, an unexpected native result, or a request
+    /// that fits): the caller builds the base route and maps its own failure.
+    Inconclusive,
+}
+
+/// Publish a classified candidate only if the work was not stopped while the fill was
+/// certified: cancellation is a cancelled error, never a geometric refusal. Native checks
+/// cancellation only between corners, so a one-corner certificate can finish after the stop.
+pub(super) fn publish_candidate(cancelled: bool, candidate: Option<(f64, Option<[f64; 3]>)>) -> Out<Probe> {
+    if cancelled {
+        return Err(Error::Solidcore("blend_setback_classify: cancelled".into()));
+    }
+    Ok(match candidate {
+        Some((least, at)) => Probe::TooShort { least, at },
+        None => Probe::Inconclusive,
+    })
+}
+
+/// Classify a filled explicit setback by asking solidcore's fill on a copy and running only
+/// corner creation and its vertices stage: a setback the fill search certifies too short is
+/// refused there (a `NoRoom` with a positive `GetFitSetBack`), before any fillet is built.
+/// The shared pick/room check runs first, so a request the base refuses with `NoRoom` never
+/// reaches the certificate. On success, a base refusal or any other outcome the caller uses
+/// the base route and its own diagnosis. The copy is dropped; no fillet is built here.
+fn classify_setback_fill(body: &Body, points: &[[f64; 3]], sizes: &[f64], corners: &[[f64; 3]], setbacks: &[f64], tolerance: f64) -> Result<Probe> {
+    super::run_on("blend_setback_classify", &[("brep", body)], |k| -> solidcore::Result<Out<Probe>> {
+        let mut w = brep_copy(k, &body.0.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let PickedSetbacks { picked, at, first_corner, each, back } = match pick_setbacks(k, &w, points, sizes, corners, setbacks, tolerance)? {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        let picked_points: Vec<[f64; 3]> = at.iter().map(|&v| vertex::point(&w, v).map(|p| [p.x, p.y, p.z])).collect::<solidcore::Result<_>>()?;
+        let Ok(mut s) = FilletSession::new(k, &mut w) else { return Ok(Ok(Probe::Inconclusive)) };
+        s.set_swept_turns(false);
+        s.set_overflow_first(false);
+        s.set_classify_only(false);
+        if s.prepare_per_edge_constant_radius(k, &picked, &each, &[FilletSurfaceGeneratorType::Circular], 1, 1.0).is_err() {
+            return Ok(Ok(Probe::Inconclusive));
+        }
+        for sb in &back {
+            s.add_set_back_vertex(sb.vertex);
+            s.set_set_back_fill(sb.vertex, sb.distance, 0.0, false);
+        }
+        if s.create_corners(k, None).is_err() {
+            let info = s.error_info();
+            if let Some(least) = too_short_setback(info.code, s.fit_setback()) {
+                let at = refused_corner_point(info.location.map(|p| [p.x, p.y, p.z]), &picked_points, &first_corner, corners, tolerance);
+                return Ok(publish_candidate(crate::stop::stopped(), Some((least, at))));
+            }
+            return Ok(Ok(Probe::Inconclusive));
+        }
+        if s.create_corner_vertices(k).is_err() {
+            let info = s.error_info();
+            if let Some(least) = too_short_setback(info.code, s.fit_setback()) {
+                let at = refused_corner_point(info.location.map(|p| [p.x, p.y, p.z]), &picked_points, &first_corner, corners, tolerance);
+                return Ok(publish_candidate(crate::stop::stopped(), Some((least, at))));
+            }
+            return Ok(Ok(Probe::Inconclusive));
+        }
+        Ok(Ok(Probe::Inconclusive))
+    })?
+}
+
 fn blend_failure(s: &FilletSession<'_>, e: SolidError, corner: bool) -> (Error, Option<EdgeId>) {
     let info = s.error_info();
+    if let Some(least) = too_short_setback(info.code, s.fit_setback()) {
+        return (Error::SetbackTooShort { least, at: info.location.map(|p| [p.x, p.y, p.z]) }, None);
+    }
     let (fit, reason) = match &e {
         SolidError::FilletRefused { fit, reason, .. } => (Some(*fit), reason.or(info.no_room_reason())),
         _ if info.code == FilletErrorType::NoRoom as i32 => (s.fit_size(), info.no_room_reason()),
@@ -379,7 +521,7 @@ fn blend_failure_unsized(info: &ErrorInfo<FilletObject>, e: SolidError, corner: 
 fn sized_on(k: &Kernel, b: &mut Brep, edge: Option<EdgeId>, section: Section<'_>, e: Error) -> solidcore::Result<Error> {
     let Error::TooLarge { size, kind, why, .. } = e else { return Ok(e) };
     let Some(edge) = edge else {
-        return Ok(if matches!(section, Section::Chamfer(_)) && kind == crate::FitKind::Radius { Error::NoRoom } else { e });
+        return Ok(if matches!(section, Section::Chamfer(..)) && kind == crate::FitKind::Radius { Error::NoRoom } else { e });
     };
     let at = match b.edge(edge) {
         Ok(rec) => match rec.curve.as_ref() {
@@ -388,7 +530,7 @@ fn sized_on(k: &Kernel, b: &mut Brep, edge: Option<EdgeId>, section: Section<'_>
         },
         Err(_) => None,
     };
-    if matches!(section, Section::Chamfer(_)) && kind == crate::FitKind::Radius {
+    if matches!(section, Section::Chamfer(..)) && kind == crate::FitKind::Radius {
         // The ball's radius is linear in the chamfer's distance along an edge.
         return Ok(match chamfer_radius(k, b, edge, 1.0)? {
             Some(per_mm) => Error::TooLarge { size: size / per_mm, kind: crate::FitKind::Distance, at, why },
@@ -471,14 +613,21 @@ fn blend_edges_stopping(
                 s.prepare_per_edge_constant_radius(k, edges, sizes, &[FilletSurfaceGeneratorType::BlendCurve], 2, GN_THUMBWEIGHT_EQUAL_AREA)
             }
             (Section::Chord, _) => s.prepare_per_edge_constant_distance(k, edges, sizes, &[FilletSurfaceGeneratorType::Circular], 1, 1.0),
-            (Section::Chamfer(second), _) => chamfer_parameters(k, &mut s, edges, sizes, second),
+            (Section::Chamfer(second, _), _) => chamfer_parameters(k, &mut s, edges, sizes, second),
         };
         // `AddSetBackVertex` for each set-back vertex, before the corners are made: a set-back
         // vertex is no Ball (`IsSetBackVertex`, read by `ClassifyBall`), so its corner is the one
         // the setback is set on.
-        if !matches!(section, Section::Chamfer(_)) {
+        if !matches!(section, Section::Chamfer(..)) {
             for sb in setbacks {
                 s.add_set_back_vertex(sb.vertex);
+                // An open corner asks the fill open: the N x N patch is kept and this call
+                // removes it afterwards (`open_corners`), its hole bounded by the rounds'
+                // spring curves. A filled explicit setback is built the base way, with no
+                // ask (the classification copy asks it only to learn whether it refuses).
+                if patches.is_some() {
+                    s.set_set_back_fill(sb.vertex, sb.distance, 0.0, true);
+                }
             }
         }
         let prepared_ok = prepared.is_ok();
@@ -499,6 +648,10 @@ fn blend_edges_stopping(
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
+                    if matches!(section, Section::Chamfer(_, true)) {
+                        let info = s.error_info();
+                        return Ok(Err(Err(chamfer_end_refusal(info.code, info.no_room_reason()))));
+                    }
                     if let Some(o) = overflow_first
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
@@ -516,6 +669,9 @@ fn blend_edges_stopping(
             Err(e) => match refused_turn {
                 Some(why) => Ok(Err(Err(why))),
                 None => {
+                    if matches!(section, Section::Chamfer(_, true)) {
+                        return Ok(Err(Err(Error::NoEffect)));
+                    }
                     let (why, edge) = blend_failure(&s, e, corner);
                     fit_edge = edge;
                     Ok(Err(Err(why)))
@@ -592,7 +748,7 @@ fn corners(
     setbacks: &[SetBack],
 ) -> solidcore::Result<std::result::Result<Vec<usize>, std::result::Result<usize, Error>>> {
     let ids = s.fillet_corners()?;
-    if matches!(section, Section::Chamfer(_)) {
+    if matches!(section, Section::Chamfer(..)) {
         for id in ids {
             s.set_corner_bevel(id, true)?;
         }
@@ -910,107 +1066,141 @@ fn blend_call(
     if !corners.is_empty() && kind == Blend::Chamfer {
         return Err(Error::Unsupported);
     }
-    let mut holes = Vec::new();
-    let made = on_copy("blend_call", body, |k, mut w| {
-        let (picked, first) = match pick_edges(k, &w, points, tolerance)? {
-            Ok(p) => p,
-            Err(m) => return Ok(Err(edge_miss(m))),
-        };
-        let each: Vec<f64> = first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
-        // Each corner point picks a vertex; a vertex picked twice takes the first point's setback.
-        let (at, first_corner) = match pick_vertices(&w, corners, tolerance)? {
-            Ok(p) => p,
-            Err(m) => return Ok(Err(corner_miss(m))),
-        };
-        let back: Vec<SetBack> =
-            at.iter().zip(&first_corner).map(|(&vertex, &j)| SetBack { vertex, distance: setbacks.get(j).copied().unwrap_or(0.0) }).collect();
-        if !setbacks_fit(k, &w, &back)? {
-            return Ok(Err(Error::NoRoom));
+    // A filled explicit setback: classify the fill first (corner creation and its vertices,
+    // on a copy), after the shared pick/room validation. Too short => refuse with the
+    // certified least; a base refusal keeps that diagnosis; anything inconclusive falls
+    // through to the one base build, so a setback at or above the least keeps the base
+    // geometry.
+    if kind == Blend::Round && open == Corners::Filled && !corners.is_empty() {
+        match classify_setback_fill(body, points, sizes, corners, setbacks, tolerance)? {
+            Probe::TooShort { least, at } => return Err(Error::SetbackTooShort { least, at }),
+            Probe::Inconclusive => {}
         }
-        let solid_in = brep_p2::is_manifold_solid(&w)?;
-        let section = match kind {
-            Blend::Round => Section::Round(turn),
-            // Every edge of one call takes the equal-area thumbweight of the first's wedge
-            // (solidcore#2250's comment 6563419897): edges of other wedges would take off another
-            // area than their own, so they are not built together.
-            Blend::Curvature if !one_wedge(k, &mut w, &picked)? => return Ok(Err(Error::Unported(CURVATURE_MIXED_WEDGES))),
-            Blend::Curvature => Section::Curvature,
-            Blend::Chord => Section::Chord,
-            // `chamfer_edges`: each edge's offsets from its setback at its midpoint.
-            Blend::Chamfer => {
-                let mut radii = Vec::with_capacity(picked.len());
-                for (&e, &d) in picked.iter().zip(&each) {
-                    match chamfer_radius(k, &mut w, e, d)? {
-                        Some(r) => radii.push(r),
-                        None => return Ok(Err(Error::Status(INVALID_INPUT))),
+    }
+    let mut holes = Vec::new();
+    let mut attempt = |legacy_end: bool, dropped: &mut [bool]| {
+        on_copy("blend_call", body, |k, mut w| {
+            let PickedSetbacks { picked, at, first_corner, each, back } = match pick_setbacks(k, &w, points, sizes, corners, setbacks, tolerance)? {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            let solid_in = brep_p2::is_manifold_solid(&w)?;
+            let section = match kind {
+                Blend::Round => Section::Round(turn),
+                // Every edge of one call takes the equal-area thumbweight of the first's wedge
+                // (solidcore#2250's comment 6563419897): edges of other wedges would take off another
+                // area than their own, so they are not built together.
+                Blend::Curvature if !one_wedge(k, &mut w, &picked)? => return Ok(Err(Error::Unported(CURVATURE_MIXED_WEDGES))),
+                Blend::Curvature => Section::Curvature,
+                Blend::Chord => Section::Chord,
+                // `chamfer_edges`: each edge's offsets from its setback at its midpoint.
+                Blend::Chamfer => {
+                    let mut radii = Vec::with_capacity(picked.len());
+                    for (&e, &d) in picked.iter().zip(&each) {
+                        match chamfer_radius(k, &mut w, e, d)? {
+                            Some(r) => radii.push(r),
+                            None => return Ok(Err(Error::Status(INVALID_INPUT))),
+                        }
                     }
+                    let previous = k.fixes.fillet_blend_corner;
+                    k.fixes.fillet_blend_corner = previous && !legacy_end;
+                    let result = blend_edges(k, &mut w, &picked, &radii, Section::Chamfer(&radii, legacy_end), None, &[], None);
+                    // The next call can reuse this kernel. A panic instead replaces it in call_on.
+                    k.fixes.fillet_blend_corner = previous;
+                    return Ok(match result? {
+                        Ok(()) => finish(w, solid_in)?,
+                        Err(Ok(_)) => Err(Error::Unsupported),
+                        Err(Err(e)) => Err(e),
+                    });
                 }
-                return Ok(match blend_edges(k, &mut w, &picked, &radii, Section::Chamfer(&radii), None, &[], None)? {
-                    Ok(()) => finish(w, solid_in)?,
-                    Err(Ok(_)) => Err(Error::Unsupported),
-                    Err(Err(e)) => Err(e),
+            };
+            // The corners' places, read now: filleting deletes the vertices.
+            let at_points = at.iter().map(|&v| vertex::point(&w, v)).collect::<solidcore::Result<Vec<Point3>>>()?;
+            let mut patches = Vec::new();
+            // An overflow goes first (rounds without corner setbacks): when some of the rounds
+            // overflow their faces across cliffs and others fit, the overflowing ones are built
+            // first, on a fresh copy, and the others then round what is left of their edges. An edge
+            // the overflow removes whole is gone (`dropped`); one it cuts keeps the rest.
+            let may_go_first = OVERFLOW_GOES_FIRST && back.is_empty() && open == Corners::Filled && picked.len() > 1;
+            let (mut stopped, mut mitred) = (None, Vec::new());
+            let first = may_go_first.then_some(OverflowFirst { classify_only: false, stopped: &mut stopped, mitred: Some(&mut mitred) });
+            let done = blend_edges_stopping(k, &mut w, &picked, &each, section, None, &back, (open == Corners::Open).then_some(&mut patches), first)?;
+            if stopped.is_some() {
+                return Ok(match overflow_first(k, body, points, tolerance, section, &picked, &mitred, &each, &mut w, dropped)? {
+                    Ok(fresh) => finish(fresh, solid_in)?,
+                    Err(e) => Err(e),
                 });
             }
-        };
-        // The corners' places, read now: filleting deletes the vertices.
-        let at_points = at.iter().map(|&v| vertex::point(&w, v)).collect::<solidcore::Result<Vec<Point3>>>()?;
-        let mut patches = Vec::new();
-        // An overflow goes first (rounds without corner setbacks): when some of the rounds
-        // overflow their faces across cliffs and others fit, the overflowing ones are built
-        // first, on a fresh copy, and the others then round what is left of their edges. An edge
-        // the overflow removes whole is gone (`dropped`); one it cuts keeps the rest.
-        let may_go_first = OVERFLOW_GOES_FIRST && back.is_empty() && open == Corners::Filled && picked.len() > 1;
-        let (mut stopped, mut mitred) = (None, Vec::new());
-        let first = may_go_first.then_some(OverflowFirst { classify_only: false, stopped: &mut stopped, mitred: Some(&mut mitred) });
-        let done = blend_edges_stopping(k, &mut w, &picked, &each, section, None, &back, (open == Corners::Open).then_some(&mut patches), first)?;
-        if stopped.is_some() {
-            return Ok(match overflow_first(k, body, points, tolerance, section, &picked, &mitred, &each, &mut w, dropped)? {
-                Ok(fresh) => finish(fresh, solid_in)?,
-                Err(e) => Err(e),
-            });
-        }
-        match done {
-            Ok(()) => {}
-            // A corner SMLib does not set back: the first of the caller's points that picked it.
-            Err(Ok(j)) => return Ok(Err(first_corner.get(j).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }))),
-            Err(Err(e)) => return Ok(Err(e)),
-        }
-        if open == Corners::Filled {
-            return finish(w, solid_in);
-        }
-        // Each corner opened: its patch removed, the edges round its hole in the result's
-        // orders, once per corner point (a vertex picked twice gives its hole twice).
-        if !brep_p2::is_manifold_solid(&w)? {
-            return Ok(Err(Error::NotSolid));
-        }
-        let rims = match open_corners(k, &mut w, &patches)? {
-            Ok(r) => r,
-            Err(e) => return Ok(Err(e)),
-        };
-        let edge_index: HashMap<EdgeId, usize> = brep_p1::edges(&w, None)?.into_iter().enumerate().map(|(i, e)| (e, i)).collect();
-        let face_index: HashMap<FaceId, usize> = brep_p1::faces(&w, None)?.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
-        for c in corners {
-            let p = Point3::new(c[0], c[1], c[2]);
-            let mut which = None;
-            let mut best = f64::INFINITY;
-            for (j, q) in at_points.iter().enumerate() {
-                let d = (*q - p).length();
-                if d < best {
-                    best = d;
-                    which = Some(j);
+            match done {
+                Ok(()) => {}
+                // A corner SMLib does not set back: the first of the caller's points that picked it.
+                Err(Ok(j)) => return Ok(Err(first_corner.get(j).map_or(Error::Unsupported, |&corner| Error::CornerRefused { corner }))),
+                Err(Err(e)) => return Ok(Err(e)),
+            }
+            if open == Corners::Filled {
+                return finish(w, solid_in);
+            }
+            // Each corner opened: its patch removed, the edges round its hole in the result's
+            // orders, once per corner point (a vertex picked twice gives its hole twice).
+            if !brep_p2::is_manifold_solid(&w)? {
+                return Ok(Err(Error::NotSolid));
+            }
+            let rims = match open_corners(k, &mut w, &patches)? {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(e)),
+            };
+            let edge_index: HashMap<EdgeId, usize> = brep_p1::edges(&w, None)?.into_iter().enumerate().map(|(i, e)| (e, i)).collect();
+            let face_index: HashMap<FaceId, usize> = brep_p1::faces(&w, None)?.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
+            for c in corners {
+                let p = Point3::new(c[0], c[1], c[2]);
+                let mut which = None;
+                let mut best = f64::INFINITY;
+                for (j, q) in at_points.iter().enumerate() {
+                    let d = (*q - p).length();
+                    if d < best {
+                        best = d;
+                        which = Some(j);
+                    }
                 }
+                let Some(rim) = which.and_then(|j| rims.get(j)) else { return Ok(Err(Error::Argument)) };
+                let mut edges = Vec::with_capacity(rim.len());
+                for h in rim {
+                    let (Some(&edge), Some(&face)) = (edge_index.get(&h.edge), face_index.get(&h.face)) else { return Ok(Err(Error::Unsupported)) };
+                    edges.push(HoleEdge { edge, face, forward: h.forward });
+                }
+                holes.push(Hole { edges });
             }
-            let Some(rim) = which.and_then(|j| rims.get(j)) else { return Ok(Err(Error::Argument)) };
-            let mut edges = Vec::with_capacity(rim.len());
-            for h in rim {
-                let (Some(&edge), Some(&face)) = (edge_index.get(&h.edge), face_index.get(&h.face)) else { return Ok(Err(Error::Unsupported)) };
-                edges.push(HoleEdge { edge, face, forward: h.forward });
-            }
-            holes.push(Hole { edges });
+            finish(w, false)
+        })
+    };
+    let made = match attempt(false, dropped) {
+        Err(Error::NoEffect) if kind == Blend::Chamfer && points.len() == 1 => {
+            // The original returned no geometry. Retry on a fresh copy for a native
+            // room diagnosis, never to accept geometry from the legacy construction.
+            return Err(retry_chamfer_end(|| attempt(true, &mut [])));
         }
-        finish(w, false)
-    })?;
+        result => result?,
+    };
     Ok((made, holes))
+}
+
+fn chamfer_end_refusal(code: i32, reason: Option<NoRoomReason>) -> Error {
+    if code == FilletErrorType::NoRoom as i32 && reason == Some(NoRoomReason::OverflowWithGlobalMerge) { Error::NoRoom } else { Error::NoEffect }
+}
+
+fn retry_chamfer_end<T>(retry: impl FnOnce() -> Result<T>) -> Error {
+    let cancelled = || Error::Solidcore("blend_call: cancelled".into());
+    if crate::stop::stopped() {
+        return cancelled();
+    }
+    let result = retry();
+    if crate::stop::stopped() {
+        return cancelled();
+    }
+    match result {
+        Err(e @ (Error::NoRoom | Error::Internal(_))) => e,
+        _ => Error::NoEffect,
+    }
 }
 
 /// One edge round an opened corner's hole (`HoleEdge`): the face beside it, and whether that
@@ -1229,7 +1419,7 @@ pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, di
                 None => return Ok(Err(Error::Status(INVALID_INPUT))),
             }
         }
-        Ok(match blend_edges(k, &mut w, &picked, &r0, Section::Chamfer(&r1), None, &[], None)? {
+        Ok(match blend_edges(k, &mut w, &picked, &r0, Section::Chamfer(&r1, false), None, &[], None)? {
             Ok(()) => finish(w, solid_in)?,
             Err(Ok(_)) => Err(Error::Unsupported),
             Err(Err(e)) => Err(e),
@@ -1294,12 +1484,12 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     false
 }
 
-/// Whether the law has a corner inside (0, 1) (`SmBSplineFilletLaw::GetCornerParameters`, fork
+/// Whether the raw law has a corner inside (0, 1) (`SmBSplineFilletLaw::GetCornerParameters`, fork
 /// 6eecf04): an interior knot where the radius' slope from the left and from the right differ by
-/// more than `SM_EFF_ZERO * (1 + |left| + |right|)`. The slope is the derivative B-spline's,
-/// `Q_i = p (r_{i+1} - r_i) / (u_{i+p+1} - u_{i+1})`; it jumps only at a knot repeated `m >= p`
-/// times, from `Q_{s-2}` to `Q_{s+m-1-p}` (`s` the knot's first index).
-fn law_has_corner(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
+/// more than `SM_EFF_ZERO * (1 + |left| + |right|)`. This is the legacy predicate kept for
+/// non-line refusal parity; the authoritative build decision on analytic lines is the native
+/// `FilletLaw::corner_parameters`.
+pub(super) fn law_has_corner(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     const EFF_ZERO: f64 = 1e-12;
     let p = degree;
     let q = |i: usize| -> Option<f64> {
@@ -1331,7 +1521,15 @@ fn law_has_corner(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// `law_along`: the radius law along `e`, the B-spline with the radius as its x and its own
 /// parameter as its y (control points at the Greville abscissae), reversed when `start` is
 /// nearer the end of the edge's interval than its start. `None` where the capi's is null.
-fn law_along(k: &Kernel, b: &Brep, e: EdgeId, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> solidcore::Result<Option<FilletLaw>> {
+pub(super) fn law_along(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> solidcore::Result<Option<FilletLaw>> {
     let edge = b.edge(e)?;
     let Some(curve) = edge.curve.as_ref() else { return Ok(None) };
     let ivl = edge.interval;
@@ -1400,10 +1598,34 @@ pub(crate) fn fillet_variable(
         let Some(law) = law_along(k, &w, e, start, degree, knots, radii)? else {
             return Ok(Err(Error::Status(INVALID_INPUT)));
         };
-        // A law with a corner splits the round's face there (`SplitFilletFacesAtRadiusCorners`,
-        // fork 6eecf04), which solidcore does not have.
-        if law_has_corner(degree, knots, radii) {
-            return Ok(Err(Error::Unsupported));
+        // Wrapper-gate parity holds for every input except:
+        // (i) a non-line edge whose law has a corner only in the canonical (native,
+        //     post-`law_along`-reversal) representation is now refused Unsupported
+        //     (stock proceeded to the native build);
+        // (ii) a raw-clear law whose canonical query errors now returns Status(1007)
+        //      before the native build (stock reached the native build).
+        // The approved analytic-line exception: on a CurveKind::Line edge neither predicate
+        // refuses, so the native corner construction decides. On every other edge keep the
+        // legacy raw predicate as well as the canonical query: removing the raw predicate
+        // changed decisions in both directions after `law_along`'s reversal/rounding.
+        let edge_is_line = w.edge(e)?.curve.as_ref().is_some_and(|curve| matches!(curve.kind(), CurveKind::Line(_)));
+        if !edge_is_line {
+            // The raw predicate is evaluated first, so an input the old wrapper refused
+            // keeps the same refusal without a new fallible query in front of it.
+            if law_has_corner(degree, knots, radii) {
+                return Ok(Err(Error::Unsupported));
+            }
+            let canonical_cornered = match law.corner_parameters(&Extent1d::from_min_max(0.0, 1.0), false) {
+                Ok(corners) => !corners.is_empty(),
+                // The canonical query is fallible. A raw-clear law did reach the stock
+                // build path; this class now returns the status `law_along` uses for a law
+                // it cannot construct (INVALID_INPUT, 1007), a conservative refusal before
+                // the native build (the documented delta (ii)).
+                Err(_) => return Ok(Err(Error::Status(INVALID_INPUT))),
+            };
+            if canonical_cornered {
+                return Ok(Err(Error::Unsupported));
+            }
         }
         // The round is the union of its balls (smlib#78, solidcore#2262 with
         // `fillet_gn_section_generator`): each ball touches it along the circle shifted
@@ -1422,6 +1644,35 @@ pub(crate) fn fillet_variable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chamfer_end_diagnosis_requires_the_specific_native_refusal() {
+        let code = FilletErrorType::NoRoom as i32;
+        assert_eq!(chamfer_end_refusal(code, Some(NoRoomReason::OverflowWithGlobalMerge)), Error::NoRoom);
+        assert_eq!(chamfer_end_refusal(code, Some(NoRoomReason::BallDoesNotFit)), Error::NoEffect);
+        assert_eq!(chamfer_end_refusal(code, None), Error::NoEffect);
+        assert_eq!(retry_chamfer_end(|| Ok(())), Error::NoEffect);
+        assert_eq!(retry_chamfer_end::<()>(|| Err(Error::Internal("retry panic".into()))), Error::Internal("retry panic".into()));
+    }
+
+    #[test]
+    fn stopped_chamfer_end_diagnosis_never_returns_a_room_error() {
+        let stop = crate::stop::Stop::new();
+        let before = stop.within(|| {
+            stop.stop();
+            retry_chamfer_end::<()>(|| panic!("a stopped retry must not start"))
+        });
+        let stop = crate::stop::Stop::new();
+        let during = stop.within(|| {
+            retry_chamfer_end::<()>(|| {
+                stop.stop();
+                Err(Error::NoRoom)
+            })
+        });
+        for error in [before, during] {
+            assert_eq!(error, Error::Solidcore("blend_call: cancelled".into()));
+        }
+    }
 
     #[test]
     fn laws_are_checked_as_the_capi_checks_them() {

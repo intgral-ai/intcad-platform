@@ -153,7 +153,7 @@ pub(crate) fn aligned_lines(boundary: &[[f64; 2]], q: &Quad, d: usize) -> Option
         return None;
     }
     let (lo, hi) = q.bbox.get(d).copied()?;
-    let eps = (hi - lo) * 1e-9;
+    let eps = parameter_tie(lo, hi);
     let mut lines = Vec::with_capacity(a.len());
     for (i, j) in a.iter().zip(b) {
         let (x, y) = (boundary.get(*i as usize)?[d], boundary.get(*j as usize)?[d]);
@@ -177,7 +177,8 @@ pub(crate) fn strip(boundary: &[[f64; 2]], q: &Quad, d: usize) -> Option<Vec<[u3
         return None;
     }
     let mut tris = Vec::new();
-    zip(boundary, q.sides.get(low)?, q.sides.get(high)?, d, d == 1, &mut tris)?;
+    let (lo, hi) = q.bbox.get(d).copied()?;
+    zip(boundary, q.sides.get(low)?, q.sides.get(high)?, d, parameter_tie(lo, hi), d == 1, &mut tris)?;
     for t in &tris {
         if !(signed_area(boundary, *t)? > 0.0) {
             return None;
@@ -229,7 +230,9 @@ pub(crate) fn structured(boundary: &[[f64; 2]], q: &Quad, us: &[f64], vs: &[f64]
         // The strip lies inside the box from its side: below the top and left of the right
         // side its triangles come out clockwise.
         let flip = matches!(side, Side::VMax | Side::UMin);
-        zip(&uv, outer, &inner, side.along(), flip, &mut tris)?;
+        let d = side.along();
+        let (lo, hi) = q.bbox.get(d).copied()?;
+        zip(&uv, outer, &inner, d, parameter_tie(lo, hi), flip, &mut tris)?;
     }
     // Every triangle counter-clockwise: one that is not has folded over.
     for t in &tris {
@@ -246,10 +249,15 @@ fn signed_area(uv: &[[f64; 2]], t: [u32; 3]) -> Option<f64> {
     Some((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]))
 }
 
+fn parameter_tie(lo: f64, hi: f64) -> f64 {
+    (hi - lo) * 1e-9
+}
+
 /// Join a side's outer chain (edge nodes) to the inner chain (grid line), both ordered along
 /// direction `d`: advance whichever chain's next node comes first along the side, so nodes at
-/// the same parameter on both chains are joined straight across.
-fn zip(uv: &[[f64; 2]], outer: &[u32], inner: &[u32], d: usize, flip: bool, tris: &mut Vec<[u32; 3]>) -> Option<()> {
+/// the same parameter on both chains are joined straight across. Take the outer node first
+/// on a tie so rounding from moving a copy does not change which diagonal splits the quad.
+fn zip(uv: &[[f64; 2]], outer: &[u32], inner: &[u32], d: usize, eps: f64, flip: bool, tris: &mut Vec<[u32; 3]>) -> Option<()> {
     let mut push = |a: u32, b: u32, c: u32| tris.push(if flip { [a, c, b] } else { [a, b, c] });
     let coord = |chain: &[u32], k: usize| chain.get(k).and_then(|i| uv.get(*i as usize)).map(|p| p[d]);
     let (mut a, mut b) = (0usize, 0usize);
@@ -259,7 +267,7 @@ fn zip(uv: &[[f64; 2]], outer: &[u32], inner: &[u32], d: usize, flip: bool, tris
         } else if b + 1 >= inner.len() {
             true
         } else {
-            coord(outer, a + 1)? <= coord(inner, b + 1)?
+            coord(outer, a + 1)? <= coord(inner, b + 1)? + eps
         };
         if advance_outer {
             push(*outer.get(a)?, *outer.get(a + 1)?, *inner.get(b)?);
@@ -348,6 +356,29 @@ mod tests {
         let Some(tris) = strip(&t, &q, 1) else { panic!("a strip") };
         assert!((area(&t, &tris) - 1.0).abs() < 1e-12);
         assert!(strip(&b, &q, 0).is_none() || strip(&t, &q, 0).is_none());
+    }
+
+    #[test]
+    fn a_strip_splits_its_quads_alike_when_its_nodes_are_off_by_rounding() {
+        // Opposite sides of a cylinder wall have the same parameters. A moved copy
+        // can change the last bits of otherwise equal interior parameters.
+        let k = 6;
+        let mut boundary: Vec<_> = (0..k).map(|i| [i as f64 / (k - 1) as f64, 0.0]).collect();
+        boundary.extend((0..k).rev().map(|i| [i as f64 / (k - 1) as f64, 1.0]));
+        let mesh = |boundary: &[[f64; 2]]| {
+            let Some(q) = quad(boundary) else { panic!("a quad") };
+            let Some(triangles) = strip(boundary, &q, 0) else { panic!("a strip") };
+            triangles
+        };
+        let exact = mesh(&boundary);
+        assert_eq!(exact.len(), 2 * (k - 1));
+        for delta in [-1e-14, 1e-14] {
+            let mut moved = boundary.clone();
+            for p in moved.iter_mut().skip(k + 1).take(k - 2) {
+                p[0] += delta;
+            }
+            assert_eq!(mesh(&moved), exact, "upper chain displaced by {delta}");
+        }
     }
 
     #[test]

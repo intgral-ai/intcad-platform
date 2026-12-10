@@ -95,6 +95,7 @@ plain!(
     ([f64; 3], [f64; 3]),
     Vec<u8>,
     Vec<[f64; 3]>,
+    Vec<(f64, [f64; 3])>,
     Brep,
     solidcore::geom::vector3d::Point3,
     crate::history::Raw,

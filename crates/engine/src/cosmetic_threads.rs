@@ -106,9 +106,10 @@ pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo
                 if !budget.spend((*face as usize).saturating_add(1)) {
                     return out;
                 }
-                let surface = solidcraft_kernel::guard("cosmetic thread surface", || Ok(solidcraft_kernel::face_surface(&body.body, *face as usize)))
-                    .ok()
-                    .flatten();
+                let surface =
+                    solidcraft_kernel::guard("cosmetic thread surface", || Ok(solidcraft_kernel::face_surface_label(&body.body, *face as usize)))
+                        .ok()
+                        .flatten();
                 let found = match surface {
                     Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
                         let offset = origin - t.axis_point;

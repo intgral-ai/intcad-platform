@@ -42,7 +42,7 @@ pub struct LibraryListParams {
     /// Which resources: `all`, `usable` (the app can use them now), `specification` (described,
     /// not usable) or `blocked`. Default: all.
     #[serde(default)]
-    #[schemars(schema_with = "availability_schema")]
+    #[schemars(schema_with = "availability_schema", default = "all_availability")]
     pub availability: Option<String>,
     /// How many matching resources to skip: at most 4096. Default: 0.
     #[serde(default)]
@@ -64,6 +64,10 @@ fn page() -> usize {
 
 fn list_kind_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": KINDS, "default": "surfaces"})
+}
+
+fn all_availability() -> &'static str {
+    "all"
 }
 
 fn availability_schema(_: &mut SchemaGenerator) -> Schema {

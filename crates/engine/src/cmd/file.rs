@@ -1243,13 +1243,16 @@ mod tests {
             assert_eq!(r["bytes"].as_u64(), Some(bytes.len() as u64), "{cmd}");
             assert!(bytes.starts_with(signature), "{cmd}");
         }
-        // The triangles `file.export` writes (the 80-byte header holds the file's name): a box is
-        // 12 triangles, 84 + 50 bytes each.
+        // A 20 × 10 × 5 box's diagonal is 22.9 mm. The mesher uses planar cells no larger
+        // than a fifth of that, giving 5 × 3 × 2 cells along the axes, with two triangles per cell.
         s.execute("file.export", &json!({"path": at("box.stl")})).unwrap();
-        assert_eq!(std::fs::read(at("StlBinary.txt")).unwrap()[80..], std::fs::read(at("box.stl")).unwrap()[80..]);
-        assert_eq!(std::fs::metadata(at("box.stl")).unwrap().len(), 84 + 50 * 12);
+        let stl = std::fs::read(at("box.stl")).unwrap();
+        assert_eq!(std::fs::read(at("StlBinary.txt")).unwrap()[80..], stl[80..]);
+        let triangles = 2 * 2 * (5 * 3 + 5 * 2 + 3 * 2);
+        assert_eq!(u32::from_le_bytes(stl[80..84].try_into().unwrap()), u32::try_from(triangles).unwrap());
+        assert_eq!(stl.len(), 84 + 50 * triangles);
         let obj = std::fs::read_to_string(at("Obj.txt")).unwrap();
-        assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 12, "{obj}");
+        assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), triangles, "{obj}");
         let r = s.execute("file.export_urdf", &json!({"path": at("robot.urdf")})).unwrap();
         assert_eq!(r["format"], "Urdf");
         assert!(std::fs::read_to_string(at("robot.urdf")).unwrap().contains("<robot"));

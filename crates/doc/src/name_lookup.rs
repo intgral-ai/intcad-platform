@@ -53,6 +53,16 @@ pub struct EdgeHit {
 /// between the faces it names exactly (see [`exactly`]). `Err` explains when there is none: no
 /// such edge, the named edge split into several, or a name saved before format 14.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_edge_impl(b, name, near, false)
+}
+
+/// Recover a renamed fillet or chamfer edge only at that reference's own pick.
+/// Other consumers can pass a point on a different edge and do not use this fallback.
+pub(crate) fn locate_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_edge_impl(b, name, near, true)
+}
+
+fn locate_edge_impl(b: &ModelBody, name: &str, near: Vec3, recover_renamed: bool) -> Result<EdgeHit, String> {
     if legacy_name(name).is_some() {
         return Err(format!("edge `{name}` was named by a build before format 14"));
     }
@@ -75,12 +85,25 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     // By the faces it separates: the best way any edge matches.
     let wanted = strip_edge_number(name);
     let mut best: Option<(Match, Vec<usize>)> = None;
+    let mut loose = false;
     for (i, fs) in m.edge_faces.iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
-        let Some(level) = edge_match(&faces, *fa as usize, *fb as usize, wanted).filter(|level| exactly(*level)) else { continue };
-        keep_best(&mut best, level, i);
+        let Some(level) = edge_match(&faces, *fa as usize, *fb as usize, wanted) else { continue };
+        if exactly(level) {
+            keep_best(&mut best, level, i);
+        } else {
+            loose = true;
+        }
     }
-    let (_, cands) = best.ok_or_else(|| format!("edge `{name}` no longer exists"))?;
+    let Some((_, cands)) = best else {
+        if recover_renamed
+            && !loose
+            && let Some(i) = renamed_blend_edge(b, &m, &faces, wanted, near)
+        {
+            return Ok(EdgeHit { edge: i, point: near, verified: false, on_point: true });
+        }
+        return Err(format!("edge `{name}` no longer exists"));
+    };
     match cands.as_slice() {
         [i] => exact(*i),
         _ => Err(format!("edge `{name}` is no longer one edge")),
@@ -95,10 +118,84 @@ fn exactly(level: Match) -> bool {
     matches!(level, Match::Exact | Match::Piece)
 }
 
+fn pick_reach(b: &ModelBody) -> f64 {
+    (b.body.size() * 2e-3).max(1e-3)
+}
+
 /// Whether the picked point `near` lies on edge `i` of body `b` (whose mesh is `m`): then a
 /// reference keeps it.
 fn edge_near(b: &ModelBody, m: &Mesh, i: usize, near: Vec3) -> bool {
-    m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < (b.body.size() * 2e-3).max(1e-3)))
+    m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < pick_reach(b)))
+}
+
+/// A renamed edge needs one exactly identified face and one absent piece name from a
+/// feature that still contributes to the body. The other face at the saved pick must
+/// come from the recorded neighbor's feature and touch that neighbor or one of its pieces.
+fn renamed_blend_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let made_by = crate::persistent_name::made_by;
+    let matches = |i, name: &str| crate::history_names::matches(faces, i, name);
+    let found = |name: &str| {
+        let mut hits = (0..faces.faces.len()).filter(|&i| matches(i, name).is_some_and(exactly));
+        hits.next().filter(|_| hits.next().is_none())
+    };
+    let lost = |name: &str| {
+        let (_, neighbors, tie) = crate::history_names::split_piece(name);
+        let [neighbor] = neighbors.as_slice() else { return None };
+        if tie.is_some() {
+            return None;
+        }
+        let id = made_by(name)
+            .filter(|id| faces.faces.iter().any(|f| made_by(f) == Some(*id)))
+            .filter(|_| (0..faces.faces.len()).all(|i| matches(i, name).is_none()))?;
+        let origin = made_by(neighbor)?;
+        (origin != id).then(|| (neighbor.clone(), origin))
+    };
+    let mut retained = Vec::new();
+    for (i, _) in wanted.match_indices('|') {
+        let (Some(x), Some(y)) = (wanted.get(..i), wanted.get(i + 1..)) else { continue };
+        for (x, y) in [(x, y), (y, x)] {
+            if let Some(pair) = found(x).zip(lost(y)).filter(|pair| !retained.contains(pair)) {
+                retained.push(pair);
+            }
+        }
+    }
+    let [(face, (neighbor, origin))] = retained.as_slice() else { return None };
+    let reach = pick_reach(b);
+    let (distance, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
+    let record = b.body.record();
+    let edge = record.edges.get(i)?;
+    let canonical = |mut indices: Vec<u32>| {
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    };
+    let same_faces = canonical(edge.uses.iter().map(|u| u.face).collect()) == canonical(m.edge_faces.get(i)?.clone());
+    let clear_of_ends = edge
+        .vertices
+        .iter()
+        .all(|v| record.vertices.get(*v as usize).is_some_and(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(near) > reach));
+    let [a, b_use] = edge.uses.as_slice() else { return None };
+    let other = match (a.face as usize, b_use.face as usize) {
+        (a, b) if a == *face && b != *face => b,
+        (a, b) if b == *face && a != *face => a,
+        _ => return None,
+    };
+    if faces.faces.get(other).and_then(|name| made_by(name)) != Some(*origin) {
+        return None;
+    }
+    let from_neighbor = |f| matches!(matches(f, neighbor), Some(Match::Exact | Match::Piece | Match::Stem));
+    let original_wall = !from_neighbor(other)
+        && record.edges.iter().any(|neighbor_edge| {
+            neighbor_edge.vertices.iter().any(|v| edge.vertices.contains(v))
+                && matches!(neighbor_edge.uses.as_slice(), [a, b] if
+                (a.face as usize == other && from_neighbor(b.face as usize))
+                || (b.face as usize == other && from_neighbor(a.face as usize)))
+        });
+    (distance <= reach && same_faces && clear_of_ends && original_wall && solidcraft_kernel::blend_pick_edge(&b.body, near).ok() == Some(i))
+        .then_some(i)
 }
 
 /// The point of face `face` of a mesh nearest `p`, and how far it is.

@@ -104,6 +104,11 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The B-rep edge a fillet or chamfer will pick at this point.
+pub fn blend_pick_edge(body: &Body, pick: Vec3) -> Result<usize> {
+    imp::resolve(body, &[pick])?.edges.into_iter().next().ok_or_else(|| crate::KernelError::Invalid("no edge at the blend pick".into()))
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     /// Constant-radius rounds, turning at side edges as the [`FilletTurn`] says.
@@ -479,6 +484,20 @@ mod imp {
                         kind => crate::blend::largest_fit_note(kind.word(), size),
                     };
                     KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}; {fits}"))
+                }
+                // The stock constant is kept byte for byte and labelled as the legacy
+                // compatibility field it is: the message's own statement is the least
+                // certified fill setback, which was not build-tested.
+                SmError::SetbackTooShort { least, at } => {
+                    let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                    KernelError::Invalid(format!(
+                        "the setback{at} of the {what} is too short for its corner's fill; the least certified fill \
+                         setback is {least} mm, from solidcore's fill search on the corner's model rounds with its \
+                         edge-room check (its grid is 0.001 of the scale it multiplies by the requested setback, not \
+                         0.001 mm); it was not build-tested and is not a proven global minimum; the legacy \
+                         compatibility field reads {}{least} mm",
+                        crate::blend::SETBACK_AT_LEAST
+                    ))
                 }
                 SmError::Unported(why) => KernelError::Invalid(format!("not supported yet: {why}")),
                 e => failed(what, "operation", e),

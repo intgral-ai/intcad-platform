@@ -340,7 +340,7 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
         }
         GeoRef::Face { at, name } => {
             let (b, fi, _) = face_of(st, *at, name)?;
-            match kernel::face_surface(&b.body, fi) {
+            match kernel::face_surface_label(&b.body, fi) {
                 Some(FaceSurface::Cylinder { origin, axis, .. }) => Ok((origin, *axis)),
                 Some(FaceSurface::Cone { apex, axis, .. }) => Ok((apex, *axis)),
                 Some(FaceSurface::Torus { center, axis, .. }) => Ok((center, *axis)),
@@ -406,7 +406,7 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
         GeoRef::Plane { plane } => ctx.doc.resolve_plane_in(ctx.vals, plane, ctx.depth + 1, Some(ctx.st)),
         GeoRef::Face { at, name } => {
             let (b, fi, q) = face_of(ctx.st, *at, name)?;
-            match kernel::face_surface(&b.body, fi) {
+            match kernel::face_surface_label(&b.body, fi) {
                 Some(FaceSurface::Plane { normal, point }) => {
                     let o = q - normal * (q - point).dot(normal);
                     Plane::from_normal(o, normal).ok_or_else(|| bad("degenerate face"))
@@ -431,7 +431,7 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
         }
         GeoRef::Face { at, name } => {
             let (b, fi, _) = face_of(ctx.st, *at, name)?;
-            match kernel::face_surface(&b.body, fi) {
+            match kernel::face_surface_label(&b.body, fi) {
                 Some(FaceSurface::Sphere { center, .. }) | Some(FaceSurface::Torus { center, .. }) => Ok(center),
                 _ => Err(bad("the face is not a sphere or torus")),
             }
@@ -581,7 +581,9 @@ fn face_surface_at(ctx: &Ctx, g: &GeoRef) -> Result<(FaceSurface, Vec3)> {
     match g {
         GeoRef::Face { at, name } => {
             let (b, fi, q) = face_of(ctx.st, *at, name)?;
-            kernel::face_surface(&b.body, fi).map(|s| (s, q)).ok_or_else(|| bad("the face's surface is not a plane, cylinder, cone, sphere or torus"))
+            kernel::face_surface_label(&b.body, fi)
+                .map(|s| (s, q))
+                .ok_or_else(|| bad("the face's surface is not a plane, cylinder, cone, sphere or torus"))
         }
         GeoRef::Plane { .. } => {
             let pl = plane(ctx, g)?;
