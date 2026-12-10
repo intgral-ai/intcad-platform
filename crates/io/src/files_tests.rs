@@ -1312,25 +1312,57 @@ fn an_in_place_edit_keeps_the_object_but_not_the_consented_entry() {
 }
 
 #[cfg(unix)]
+fn change_time(metadata: &fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.ctime(), metadata.ctime_nsec())
+}
+
+#[cfg(unix)]
+fn across_change_time_tick<T>(mut mutate: impl FnMut() -> Option<T>) -> T {
+    use std::time::{Duration, Instant};
+
+    // Several operations in one filesystem tick can have identical ctimes.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(value) = mutate() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "filesystem did not record a distinct ctime");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+fn edit_with_restored_mtime(file: &Path, before: &fs::Metadata) -> fs::Metadata {
+    let modified = before.modified().unwrap();
+    across_change_time_tick(|| {
+        fs::write(file, "abcdefghij").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = fs::metadata(file).unwrap();
+        (change_time(&after) != change_time(before)).then_some(after)
+    })
+}
+
+#[cfg(unix)]
 #[test]
 fn a_same_length_edit_with_the_old_mtime_restored_is_not_the_same_entry() {
-    use std::os::unix::fs::MetadataExt;
     let scratch = Scratch::new();
     let file = scratch.file("bracket.sc", "0123456789");
     let before = entry_witness(&file).expect("a plain file has a witness");
     let before_metadata = fs::metadata(&file).unwrap();
     let old_modified = before_metadata.modified().unwrap();
-    fs::write(&file, "abcdefghij").unwrap();
-    let edited = fs::OpenOptions::new().write(true).open(&file).unwrap();
-    edited.set_times(fs::FileTimes::new().set_modified(old_modified)).unwrap();
-    drop(edited);
+    let after_metadata = edit_with_restored_mtime(&file, &before_metadata);
     let after = entry_witness(&file).expect("the edited file has a witness");
-    let after_metadata = fs::metadata(&file).unwrap();
     assert_eq!(after_metadata.len(), before_metadata.len());
     assert_eq!(after_metadata.modified().unwrap(), old_modified);
     assert_ne!(
-        (after_metadata.ctime(), after_metadata.ctime_nsec()),
-        (before_metadata.ctime(), before_metadata.ctime_nsec()),
+        change_time(&after_metadata),
+        change_time(&before_metadata),
         "the edit changes ctime, which is the pre-displacement generation evidence"
     );
     assert!(same_object_alias(&before, &after), "the edit did not replace the object");
@@ -1386,15 +1418,23 @@ fn displaced_entry_matches_for_test(authorization: &ReplaceAuthorization, displa
 #[cfg(unix)]
 #[test]
 fn a_displaced_entry_matches_after_the_application_rename_but_an_edit_still_counts() {
-    use std::os::unix::fs::MetadataExt;
     let scratch = Scratch::new();
     let file = scratch.file("bracket.sc", "design");
-    let authorization = replace_authorization(&file).expect("a plain file can be authorized");
-    let before = fs::metadata(&file).unwrap();
     let displaced = scratch.path().join("displaced.sc");
-    fs::rename(&file, &displaced).unwrap();
-    let after = fs::metadata(&displaced).unwrap();
-    assert_ne!((after.ctime(), after.ctime_nsec()), (before.ctime(), before.ctime_nsec()), "the application's own rename changes ctime");
+    let mut authorization = replace_authorization(&file).expect("a plain file can be authorized");
+    let mut before = fs::metadata(&file).unwrap();
+    let after = across_change_time_tick(|| {
+        fs::rename(&file, &displaced).unwrap();
+        let after = fs::metadata(&displaced).unwrap();
+        if change_time(&after) != change_time(&before) {
+            return Some(after);
+        }
+        fs::rename(&displaced, &file).unwrap();
+        authorization = replace_authorization(&file).expect("a plain file can be authorized");
+        before = fs::metadata(&file).unwrap();
+        None
+    });
+    assert_ne!(change_time(&after), change_time(&before), "the application's own rename changes ctime");
     assert!(displaced_entry_matches_for_test(&authorization, &displaced));
     assert!(!authorization_matches(&authorization, &displaced), "the displaced name is not the named destination");
     fs::write(&displaced, "design plus an edit").unwrap();
@@ -1404,7 +1444,6 @@ fn a_displaced_entry_matches_after_the_application_rename_but_an_edit_still_coun
 #[cfg(unix)]
 #[test]
 fn a_displaced_match_cannot_detect_a_same_length_restored_mtime_edit_so_a_backup_must_remain() {
-    use std::os::unix::fs::MetadataExt;
     let scratch = Scratch::new();
     let file = scratch.file("bracket.sc", "0123456789");
     let authorization = replace_authorization(&file).expect("a plain file can be authorized");
@@ -1412,14 +1451,10 @@ fn a_displaced_match_cannot_detect_a_same_length_restored_mtime_edit_so_a_backup
     fs::rename(&file, &displaced).unwrap();
     let renamed = fs::metadata(&displaced).unwrap();
     let old_modified = renamed.modified().unwrap();
-    fs::write(&displaced, "abcdefghij").unwrap();
-    let edited = fs::OpenOptions::new().write(true).open(&displaced).unwrap();
-    edited.set_times(fs::FileTimes::new().set_modified(old_modified)).unwrap();
-    drop(edited);
-    let after = fs::metadata(&displaced).unwrap();
+    let after = edit_with_restored_mtime(&displaced, &renamed);
     assert_eq!(after.len(), renamed.len());
     assert_eq!(after.modified().unwrap(), old_modified);
-    assert_ne!((after.ctime(), after.ctime_nsec()), (renamed.ctime(), renamed.ctime_nsec()), "the post-rename edit still changes ctime");
+    assert_ne!(change_time(&after), change_time(&renamed), "the post-rename edit still changes ctime");
     assert!(
         displaced_entry_matches_for_test(&authorization, &displaced),
         "the test-only displaced helper ignores ctime, so this result can never justify deleting a backup"

@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "policyVersion": "platform-native-regression-v3",
+  "source": {
+    "revision": "e8c576e144d40e69d2875eac7c4b4da5d28adede",
+    "tree": "2efa85c766d2f8210b43e6c76f1912c423da881c",
+    "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1"
+  },
+  "requiredCases": [
+    {"suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups"},
+    {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::current_key_precedence_and_empty_fall_back"},
+    {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir"}
+  ],
+  "inventoryRun": {
+    "id": 47555050287,
+    "attempt": 1,
+    "controller": "744c1344058ff596fc44c728bc0ee8c1078b2ed4",
+    "artifacts": {
+      "aarch64-apple-darwin": 15948551617,
+      "x86_64-pc-windows-msvc": 15948609849,
+      "x86_64-unknown-linux-gnu": 15947893405
+    }
+  },
+  "dependencyContexts": {
+    "aarch64-apple-darwin": "d2e7037f9f867f447027824993ece0f9261237cf335ee0679db75eeedfcc8159",
+    "x86_64-pc-windows-msvc": "70ffdac84bae58e753b495657c7cfc3ef168ace48039312c3b155f38c43c6c37",
+    "x86_64-unknown-linux-gnu": "0bfb7e0e7a91aa9f651409156f989e4358170843f1862f114b50e156e7f3e162"
+  },
+  "targets": {
+    "aarch64-apple-darwin": {
+      "native-all": {"cases": 6746, "suites": 31, "sha256": "0eac47888674b3945a0966a97cc27a0c0e682f9057a2e0daa6c45accd2abee0e"},
+      "native-ignored": {"cases": 30, "suites": 31, "sha256": "bacc35fe2bf9dc3b463d67e2319643dcc5f45a9e09c342c7f65080539f638807"},
+      "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
+      "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
+    },
+    "x86_64-pc-windows-msvc": {
+      "native-all": {"cases": 6696, "suites": 31, "sha256": "3b37ce703bfd4a2252f8703666dae5a0d19bc3fb1d70ba390014bee5b420f531"},
+      "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
+      "doc-all": {"cases": 1, "suites": 12, "sha256": "fe99a655075928d197571b8eafcb30f27a1fda38fdb4ecbaf673382891c4f645"},
+      "doc-ignored": {"cases": 1, "suites": 12, "sha256": "fe99a655075928d197571b8eafcb30f27a1fda38fdb4ecbaf673382891c4f645"}
+    },
+    "x86_64-unknown-linux-gnu": {
+      "native-all": {"cases": 6756, "suites": 31, "sha256": "15f9ce0e2c9cd50a2aecb05a68a5b6ac0ec425fc4582b38ea2bdd01bd47ba456"},
+      "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
+      "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
+      "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
+    }
+  },
+  "selectionManifests": {
+    "aarch64-apple-darwin": {
+      "compile-native.log": {"units": 218, "buildScripts": 26, "rustdoc": 0, "sha256": "5ae62372ef5794d9a833e71448fdcf63104b7e8448f726c56eeb9e3910a85944"},
+      "doc-all.log": {"units": 187, "buildScripts": 26, "rustdoc": 12, "sha256": "a4a3a7d5eb8acb087cc92077d414b3794ea01a9301dc534faff014bf4663bec5"},
+      "compile-supplement-boolean.log": {"units": 64, "buildScripts": 14, "rustdoc": 0, "sha256": "7f77acbb9c04bf0ec32b2b318a0f5afd1d387d6beeab2e460023ad99f8c8d54a"},
+      "compile-supplement-bounds.log": {"units": 178, "buildScripts": 26, "rustdoc": 0, "sha256": "148e46350385e50195ac54314bc4ae608e788375a0247fcf76cfbc6242f08134"}
+    },
+    "x86_64-pc-windows-msvc": {
+      "compile-native.log": {"units": 211, "buildScripts": 22, "rustdoc": 0, "sha256": "8084139087ca2756cd27802c928123905e78848f013218c69702b6b061e5793f"},
+      "doc-all.log": {"units": 180, "buildScripts": 22, "rustdoc": 12, "sha256": "8d2b995e8c9c74a0b89c0daa9a2ecc0ed6f897dd895f529e95851e4a8789b998"},
+      "compile-supplement-boolean.log": {"units": 63, "buildScripts": 13, "rustdoc": 0, "sha256": "818c08a881dc5dd552209040e786402e780f846aaa166cf1dde7db3d555f5b11"},
+      "compile-supplement-bounds.log": {"units": 172, "buildScripts": 22, "rustdoc": 0, "sha256": "077aa4eb35a2e077001d35ef10ea5fee1ab0548ac6d55c5447d252e1ed8192af"}
+    },
+    "x86_64-unknown-linux-gnu": {
+      "compile-native.log": {"units": 209, "buildScripts": 23, "rustdoc": 0, "sha256": "881eece67c68f3f3ecf8a56cf0c63d7818ee399028f436114eff4918daae675a"},
+      "doc-all.log": {"units": 178, "buildScripts": 23, "rustdoc": 12, "sha256": "a21253eb1fb994e6084fdf6a996fad8d7b754e09cbc5d837f8666a89b70a0d6b"},
+      "compile-supplement-boolean.log": {"units": 65, "buildScripts": 14, "rustdoc": 0, "sha256": "644d649ac98caa3ce984c24a1fbbca9679a9b20ea68562ba44f7f10d92c5627d"},
+      "compile-supplement-bounds.log": {"units": 170, "buildScripts": 23, "rustdoc": 0, "sha256": "5752d5bd4e79a1c3cad96ac13f1b784bb2de361befd07c75dd845f7e7c7d9ba4"}
+    }
+  },
+  "ignored": [
+    {"stage": "native-ignored", "suite": "boolean_props [tests/boolean_props.rs]", "case": "crossing_cylinders_union_moved_far", "targets": "all", "disposition": "required-supplement", "reason": "Require Boolean translation invariance (#1649)."},
+    {"stage": "native-ignored", "suite": "solidcraft_doc [src/lib.rs]", "case": "config::certificates::tests::benchmark_prepared_extrude_sources", "targets": "all", "disposition": "manual-measurement", "reason": "Certification microbenchmark without a timing assertion."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::benchmark_native_cache_open", "targets": "all", "disposition": "manual-measurement", "reason": "Fresh-process cache-open benchmark."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::benchmark_native_cache_save", "targets": "all", "disposition": "manual-measurement", "reason": "Cache-save benchmark requiring a prepared design."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::benchmark_warm_design_save_with_preview", "targets": "all", "disposition": "manual-measurement", "reason": "Warm save and preview benchmark."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::joints::tests::joint_visibility_lookup_cost_by_hidden_joint_count", "targets": "all", "disposition": "manual-measurement", "reason": "Joint visibility scaling measurement."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::sheet::batch_cuts_tests::sheet_many_cuts_benchmark", "targets": "all", "disposition": "manual-measurement", "reason": "Sheet cut throughput benchmark."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::sketch_constraints::perf::sketch_drag_frame_perf", "targets": "all", "disposition": "manual-measurement", "reason": "Sketch drag frame timing."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::sketch_constraints::perf::sketch_perf", "targets": "all", "disposition": "manual-measurement", "reason": "Sketch solver timing."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "large_assembly_tests::bench_generated_assembly", "targets": "all", "disposition": "manual-measurement", "reason": "Generated assembly benchmark."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "measure_surface_tests::a_cylinders_bounding_box_is_its_exact_one", "targets": "all", "disposition": "required-supplement", "reason": "Require exact aggregate B-rep bounds."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "measure_surface_tests::a_cylinders_volume_is_its_exact_value", "targets": "all", "disposition": "known-limitation", "reason": "Selected-body mesh volume is not qualified as exact. Aggregate measurement remains in scope."},
+    {"stage": "native-ignored", "suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::isolated_adapter_probe", "targets": "all", "disposition": "child-of-required-case", "reason": "Require evidence of the subprocess fixture through the applicable parent tests."},
+    {"stage": "native-ignored", "suite": "solidcraft_geom [src/lib.rs]", "case": "simplify::tests::simplify_timing", "targets": "all", "disposition": "manual-measurement", "reason": "Opt-in STL timing fixture."},
+    {"stage": "native-ignored", "suite": "solidcraft_io [src/lib.rs]", "case": "design::tests::benchmark_design_storage", "targets": "all", "disposition": "manual-measurement", "reason": "Design storage performance measurement."},
+    {"stage": "native-ignored", "suite": "solidcraft_io [src/lib.rs]", "case": "design::tests::benchmark_step_storage", "targets": "all", "disposition": "manual-measurement", "reason": "STEP storage performance measurement."},
+    {"stage": "native-ignored", "suite": "solidcraft_io [src/lib.rs]", "case": "files::tests::the_trash_takes_awkward_names_and_links_as_they_are", "targets": ["aarch64-apple-darwin"], "disposition": "native-trash-lane", "reason": "Uses real macOS Trash; requires separate native acceptance if applicable."},
+    {"stage": "native-ignored", "suite": "solidcraft_io [src/lib.rs]", "case": "safe_write::tests::save_time_with_the_backup_linked_or_copied", "targets": "all", "disposition": "manual-measurement", "reason": "Backup implementation timing; functional atomic save and backup tests remain required."},
+    {"stage": "native-ignored", "suite": "solidcraft_kernel [src/lib.rs]", "case": "step_in::tests::benchmark_independent_step_solids", "targets": "all", "disposition": "manual-measurement", "reason": "Manual STEP import timing."},
+    {"stage": "native-ignored", "suite": "solidcraft_kernel [src/lib.rs]", "case": "tess::tests::render_wireframes", "targets": "all", "disposition": "manual-diagnostic", "reason": "Opt-in wireframe artifact generator."},
+    {"stage": "native-ignored", "suite": "solidcraft_kernel [src/lib.rs]", "case": "tests::perf_measure_5000_faces", "targets": "all", "disposition": "manual-measurement", "reason": "Machine-sensitive performance budget."},
+    {"stage": "native-ignored", "suite": "solidcraft_kernel [src/lib.rs]", "case": "thread_display_tests::write_thread_step", "targets": "all", "disposition": "manual-diagnostic", "reason": "Opt-in STEP artifact generator."},
+    {"stage": "native-ignored", "suite": "solidcraft_render [src/lib.rs]", "case": "curve_display::tests::sampler_cost_against_the_reference", "targets": "all", "disposition": "manual-measurement", "reason": "Manual sampler comparison timing."},
+    {"stage": "native-ignored", "suite": "solidcraft_sketch [src/lib.rs]", "case": "construct_rounds_tests::rounds_and_tangents_without_the_seed", "targets": "all", "disposition": "manual-diagnostic", "reason": "Seed-off comparison outside the ordinary solver correctness cases."},
+    {"stage": "native-ignored", "suite": "solidcraft_sketch [src/lib.rs]", "case": "continuation_tests::linkage_family_counter", "targets": "all", "disposition": "manual-diagnostic", "reason": "Expanded solver counter; the normal functional counterpart remains required."},
+    {"stage": "native-ignored", "suite": "solidcraft_sketch [src/lib.rs]", "case": "decompose::tests::gap_counter", "targets": "all", "disposition": "manual-diagnostic", "reason": "Expanded solver outcome tally."},
+    {"stage": "native-ignored", "suite": "solidcraft_smlib [src/lib.rs]", "case": "tests::solidcore_refuses_an_ascii_file_of_junk", "targets": "all", "disposition": "known-limitation", "reason": "Rejection of malformed direct ASCII SMB input is not qualified. Binary rejection is not equivalent."},
+    {"stage": "native-ignored", "suite": "solidcraft_step [src/lib.rs]", "case": "geom_tests::corpus_geometry_reads_and_round_trips", "targets": "all", "disposition": "external-corpus", "reason": "Requires an external STEP corpus."},
+    {"stage": "native-ignored", "suite": "solidcraft_step [src/lib.rs]", "case": "topology::tests::corpus_solids_read_into_schema_4", "targets": "all", "disposition": "external-corpus", "reason": "Requires an external STEP corpus."},
+    {"stage": "native-ignored", "suite": "ssi_corpus [tests/ssi_corpus.rs]", "case": "parity_with_python_scorer", "targets": "all", "disposition": "external-corpus", "reason": "Requires external runner output and Python scores; ordinary SSI assertions remain required."},
+    {"stage": "doc-ignored", "suite": "solidcraft_engine", "case": "crates/engine/src/schema/types.rs - schema::types::FeatureCommon (line 1252)", "targets": "all", "disposition": "documentation-only", "reason": "Field declaration fragment, not a runnable example."}
+  ]
+}
