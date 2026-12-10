@@ -5,6 +5,11 @@
 //! more than once becomes one component with an occurrence per placement, its later instances
 //! not built again by the Import feature (`skip`). The contents of an imported assembly are held
 //! together by rigid joints, so the import moves as one; `component.unlock` releases them.
+//!
+//! A product an occurrence can't hold (placed mirrored or scaled, nested too deep, past the most
+//! components one import makes) is built in place in the component above it, its whole branch
+//! with it, while the rest of the tree keeps its components; the reply lists each such product
+//! in `flattened` and says so in a warning.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -44,6 +49,77 @@ struct Plan {
     bodies: Vec<(usize, usize, Mat)>,
     /// Bodies not built: later instances.
     skip: Vec<u64>,
+    /// Products built in place in the component above them, in the order of the file's tree.
+    flattened: Vec<Flattened>,
+}
+
+/// A product of a STEP file built in place in the component above it (its bodies, and its whole
+/// branch's, where the file puts them) instead of becoming a component.
+pub(crate) struct Flattened {
+    /// Product names from the file's root to it, joined by '/'.
+    pub path: String,
+    pub reason: Unkept,
+}
+
+/// Why a product does not become a component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unkept {
+    /// Placed by a reflection: its axes turn the other way round.
+    Mirrored,
+    /// Placed scaled: its axes square to each other but are not of unit length.
+    Scaled,
+    /// Placed by any other transform that is not a rotation and a move (a shear, a move too far).
+    NotRigid,
+    /// Nested deeper than an import makes components ([`MAX_DEPTH`]).
+    TooDeep,
+    /// The import already made the most components it makes ([`MAX_COMPONENTS`]).
+    TooMany,
+}
+
+impl Unkept {
+    /// The reply's word for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Unkept::Mirrored => "mirrored",
+            Unkept::Scaled => "scaled",
+            Unkept::NotRigid => "not rigid",
+            Unkept::TooDeep => "too deep",
+            Unkept::TooMany => "too many",
+        }
+    }
+
+    /// Why placement `m`, which is not [`rigid`], can't be an occurrence's.
+    fn of_placement(m: &Mat) -> Unkept {
+        let axis = |i: usize| [m[i][0], m[i][1], m[i][2]];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (x, y, z) = (axis(0), axis(1), axis(2));
+        let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() <= 1e-6 * (dot(a, a) * dot(b, b)).sqrt();
+        if !m.iter().flatten().all(|v| v.is_finite()) || !(square(x, y) && square(y, z) && square(z, x)) {
+            return Unkept::NotRigid;
+        }
+        let unit = [x, y, z].iter().all(|v| (dot(*v, *v) - 1.0).abs() < 1e-6);
+        let det = x[0] * (y[1] * z[2] - y[2] * z[1]) - y[0] * (x[1] * z[2] - x[2] * z[1]) + z[0] * (x[1] * y[2] - x[2] * y[1]);
+        match (unit, det < 0.0) {
+            (false, _) => Unkept::Scaled,
+            (true, true) => Unkept::Mirrored,
+            (true, false) => Unkept::NotRigid,
+        }
+    }
+}
+
+impl Flattened {
+    /// The warning that says so.
+    fn warning(&self) -> String {
+        let placed = "which a component's placement can't be";
+        let why = match self.reason {
+            Unkept::Mirrored => format!("is placed mirrored, {placed}"),
+            Unkept::Scaled => format!("is placed scaled, {placed}"),
+            Unkept::NotRigid => format!("is placed by a transform that is not a rotation and a move, {placed}"),
+            Unkept::TooDeep => format!("is nested more than {MAX_DEPTH} levels deep, deeper than an import makes components"),
+            Unkept::TooMany => format!("comes after the first {MAX_COMPONENTS} components, the most an import makes"),
+        };
+        format!("'{}' {why}: its bodies are built in place in the component above it", self.path)
+    }
 }
 
 /// A placement STEP assemblies can carry over as an occurrence: finite, rigid, not mirrored.
@@ -89,36 +165,63 @@ impl Plan {
         }
         let slots = plan.slots.iter().take(made).map(|n| Slot { name: n.clone() }).collect();
         let bodies = plan.bodies.iter().enumerate().filter_map(|(b, slot)| slot.map(|s| (b, s, IDENTITY))).collect();
-        Some(Plan { slots, places, bodies, skip: Vec::new() })
+        Some(Plan { slots, places, bodies, skip: Vec::new(), flattened: Vec::new() })
     }
 
     fn of(imp: &StepImport) -> Plan {
         let mut plan = Plan::default();
         // One root product is the import's own component; several are components under it.
-        let nodes: Vec<&StepNode> = match imp.tree.as_slice() {
-            [root] => root.children.iter().collect(),
-            roots => roots.iter().collect(),
+        let (root, nodes): (&str, Vec<&StepNode>) = match imp.tree.as_slice() {
+            [root] => (root.name.trim(), root.children.iter().collect()),
+            roots => ("", roots.iter().collect()),
         };
         let mut seen: HashMap<u64, usize> = HashMap::new();
         for n in nodes {
-            plan.walk(imp, n, None, &IDENTITY, &mut seen, 0);
+            plan.walk(imp, n, None, &IDENTITY, root, &mut seen, 0);
         }
         plan.skip.sort_unstable();
         plan.skip.dedup();
         plan
     }
 
-    fn walk(&mut self, imp: &StepImport, node: &StepNode, parent: Option<usize>, parent_world: &Mat, seen: &mut HashMap<u64, usize>, depth: usize) {
+    /// Plan `node`, placed in the slot `parent` (`None`: the import's own component), whose
+    /// frame is `parent_world` in the import's and whose path from the file's root is
+    /// `parent_path`.
+    fn walk(
+        &mut self,
+        imp: &StepImport,
+        node: &StepNode,
+        parent: Option<usize>,
+        parent_world: &Mat,
+        parent_path: &str,
+        seen: &mut HashMap<u64, usize>,
+        depth: usize,
+    ) {
         if !has_bodies(node, 0) {
             return;
         }
+        let path = if parent_path.is_empty() { node.name.trim().to_string() } else { format!("{parent_path}/{}", node.name.trim()) };
         let world = solidcraft_doc::mat_mul(parent_world, &node.transform);
-        let inverse = solidcraft_doc::mat_inverse(&world);
         // Too deep, too many, or placed in a way an occurrence can't be: the bodies stay where
-        // the parent is (they are built in place, so nothing moves).
-        let (Some(inverse), true, true, true) = (inverse, depth < MAX_DEPTH, self.slots.len() < MAX_COMPONENTS, subtree_rigid(node, depth)) else {
-            self.flatten(node, parent, parent_world);
-            return;
+        // the parent is (they are built in place, so nothing moves), and the reply says so. Only
+        // this node's branch is built in place: a rigid node keeps its component whatever its
+        // children's placements.
+        let unkept = if depth >= MAX_DEPTH {
+            Some(Unkept::TooDeep)
+        } else if self.slots.len() >= MAX_COMPONENTS {
+            Some(Unkept::TooMany)
+        } else if !rigid(&node.transform) {
+            Some(Unkept::of_placement(&node.transform))
+        } else {
+            None
+        };
+        let inverse = match (unkept, solidcraft_doc::mat_inverse(&world)) {
+            (None, Some(inverse)) => inverse,
+            (unkept, _) => {
+                self.flatten(node, parent, parent_world);
+                self.flattened.push(Flattened { path, reason: unkept.unwrap_or(Unkept::NotRigid) });
+                return;
+            }
         };
         let key = node_key(imp, node, 0);
         if let Some(&slot) = seen.get(&key) {
@@ -136,7 +239,7 @@ impl Plan {
             self.bodies.push((*b, slot, inverse));
         }
         for c in &node.children {
-            self.walk(imp, c, Some(slot), &world, seen, depth + 1);
+            self.walk(imp, c, Some(slot), &world, &path, seen, depth + 1);
         }
     }
 
@@ -152,10 +255,6 @@ impl Plan {
 
 fn has_bodies(node: &StepNode, depth: usize) -> bool {
     !node.bodies.is_empty() || (depth < 64 && node.children.iter().any(|c| has_bodies(c, depth + 1)))
-}
-
-fn subtree_rigid(node: &StepNode, depth: usize) -> bool {
-    rigid(&node.transform) && (depth >= 64 || node.children.iter().all(|c| subtree_rigid(c, depth + 1)))
 }
 
 fn collect_bodies(node: &StepNode, out: &mut Vec<u64>, depth: usize) {
@@ -196,6 +295,8 @@ pub(crate) struct Placed {
     pub components: usize,
     /// Rigid joints holding its contents together.
     pub joints: Vec<u64>,
+    /// Products of the file built in place in the component above them.
+    pub flattened: Vec<Flattened>,
 }
 
 impl Placed {
@@ -207,6 +308,26 @@ impl Placed {
             out["subcomponents"] = json!(self.components);
             out["rigid_joints"] = json!(self.joints.len());
         }
+        if !self.flattened.is_empty() {
+            out["flattened"] = self.flattened.iter().map(|f| json!({"path": f.path, "reason": f.reason.name()})).collect();
+        }
+    }
+
+    /// The warnings that say which products were built in place: one each, but one for all
+    /// those past the most components an import makes.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.flattened.iter().filter(|f| f.reason != Unkept::TooMany).map(Flattened::warning).collect();
+        let mut many = self.flattened.iter().filter(|f| f.reason == Unkept::TooMany);
+        if let Some(first) = many.next() {
+            out.push(match many.count() {
+                0 => first.warning(),
+                more => format!(
+                    "'{}' and {more} more products come after the first {MAX_COMPONENTS} components, the most an import makes: their bodies are built in place in the components above them",
+                    first.path
+                ),
+            });
+        }
+        out
     }
 }
 
@@ -317,7 +438,7 @@ pub(crate) fn add_in_component(
         }
     }
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), joints: joint_ids }))
+    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), joints: joint_ids, flattened: plan.flattened }))
 }
 
 /// Record that body `names[b]` lives in component `c`, placed by `offset`.
