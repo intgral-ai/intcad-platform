@@ -93,6 +93,21 @@ root-instructions-only change, check the diff and referenced paths; no Rust
 build or workflow dispatch is needed. Use a separate Cargo target directory
 for concurrent builds.
 
+The [full-workspace gate](.github/workflows/workspace-full.yml) is separate
+from manual save/reopen qualification. It runs by manual dispatch, or when a
+same-repository pull request carrying `full-workspace` is labeled, updated,
+or reopened. It runs on Linux x86_64, Windows x86_64, and macOS arm64. Each
+target runs the locked, offline, unfiltered
+`cargo test --locked --offline --profile ci --workspace --no-fail-fast`
+(the workflow adds `--target` for the host). `tests/KNOWN_FAILING_TESTS` is
+an enforced ledger: every listed test must still run and fail on every
+target, and the complement run must be clean. The gate runs each listed
+test alone and requires a normal test failure. An unlisted failure, a listed
+test that passes, or a crash fails the gate. Remove a ledger entry in the
+same change that makes its test pass. The bind job records the three
+results for one head SHA and run attempt; the macOS crash-report artifact
+is diagnostic only.
+
 ## Shared: Review and handoff
 
 Open a scoped PR from a short-lived branch to `main` for maintainer review.

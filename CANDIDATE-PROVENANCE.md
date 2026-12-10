@@ -95,6 +95,34 @@ not claimed.
 
 ## Ported upstream #16717 code sources (v4)
 
+### Current state (v4–v9)
+
+The native pin is `6254c36fd5736af1bc002504caa7a8b6e5a81b45` on public
+`intgral-ai/solidcore`, branch `intcad/v0.1.4-8ddce9`. Over the r1 stack it
+adds `7b6538b49dbc220b98b68e7716d66943bc694eec`, the seam-image subset of
+public SolidCore `82e654550212518b6c1ca6075dda691583f180c4` (upstream #3005
+part 1); `25477b16d01352a27a16363e3ed60f46fab33ced`, the Intgral strict
+curve-on-face classifier; and the composed notices.
+
+Donor commits at full length: SolidCraft #16717
+`6d37495a1be5290f518562f8b89548de5969ddff`; SolidCraft
+`cb91ccbf434804e59b900ed9726a60414bc57a95`, which changes the bundled
+SolidCore `face_line_hits` query; SolidCore
+`7074cf76ad01dd144ad89c2b4f1fe2d08f991050`, the cap-plane and curve-on-face
+predicate source of the native #16717 subset (its strict classifier is
+Intgral hardening, not upstream); and SolidCraft
+`74e135a12e2abb90c9fe404ce2cf19c8217cafcf`, the `height_at` direction-rule
+reference.
+
+The r2 assembly was tested with locked dependencies and no path override.
+Its local full-workspace run had four ledger failures and one unlisted edit-insert failure.
+The r3 follow-ups ran targeted checks; the full-workspace gate was not rerun.
+
+### History
+
+The v4–v9 notes below record earlier review rounds, a proposed pin and
+temporary path overrides. They are history, not the current state.
+
 - SolidCraft `6d37495a1be5290f518562f8b89548de5969ddff` (2026-11-14, public
   `https://github.com/tangency-labs/solidcraft`, MIT OR Apache-2.0): the
   `crates/doc/src/eval.rs` hunk and the three engine tests were carried
