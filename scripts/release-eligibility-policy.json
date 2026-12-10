@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "policyVersion": "platform-native-regression-v3",
   "source": {
-    "revision": "bf8988db47105666e33d29a5fad32d4d95d857db",
-    "tree": "deec47961f6b3a7411ac508d4926ddf6be096fa2",
-    "lockSha256": "c70683b9fc8614bbefe38149b2047ee2aae4b49ec9493dfdcd12f8e60253d941"
+    "revision": "e8c576e144d40e69d2875eac7c4b4da5d28adede",
+    "tree": "2efa85c766d2f8210b43e6c76f1912c423da881c",
+    "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1"
   },
   "requiredCases": [
     {"suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups"},

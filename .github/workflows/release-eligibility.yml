@@ -52,7 +52,7 @@ jobs:
           GIT_CONFIG_VALUE_0: 'false'
         with:
           path: platform-source
-          ref: bf8988db47105666e33d29a5fad32d4d95d857db
+          ref: e8c576e144d40e69d2875eac7c4b4da5d28adede
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.99.1 --profile minimal
