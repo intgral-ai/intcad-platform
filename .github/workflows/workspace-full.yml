@@ -407,115 +407,43 @@ jobs:
           target_dir="${CARGO_TARGET_DIR:-$work_dir/target}"
           target_dir="${target_dir%/}"
           index="$crash_dir/index.txt"
-          copied="$crash_dir/.copied.$$"
-          list="$crash_dir/.find.$$"
+          published="$crash_dir/.published.$$"
           records="$crash_dir/.records.$$"
+          record_names="$crash_dir/.record-names.$$"
+          candidates="$crash_dir/.candidates.$$"
+          sorted="$crash_dir/.sorted.$$"
+          list="$crash_dir/.find.$$"
+          pending_list="$crash_dir/.pending.$$"
           mkdir -p "$crash_dir" || true
           : > "$index" || true
-          : > "$copied" || true
-          found=0
-          skipped=0
-          partials=0
-          normalize_path() {
-            value="$1"
-            while :; do
-              case "$value" in
-                /private/*) value=${value#/private} ;;
-                /private) value=/ ;;
-                *) break ;;
-              esac
-            done
-            printf '%s\n' "$value"
-          }
-          json_unescape_path() {
-            printf '%s\n' "$1" | sed -e 's|\\/|/|g' -e 's|\\\\|\\|g'
-          }
-          proc_path_ips_python() {
-            file="$1"
-            "$python_bin" -B - "$file" 2>/dev/null <<'PY'
-          import json
-          import sys
-
-          try:
-              with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-                  handle.readline()
-                  body = json.loads(handle.read())
-          except Exception:
-              sys.exit(1)
-          proc = body.get("procPath")
-          if not isinstance(proc, str) or not proc:
-              sys.exit(1)
-          print(proc)
-          PY
-          }
-          proc_path() {
-            file="$1"
-            case "$file" in
-              *.ips)
-                value=""
-                if [ -n "$python_bin" ]; then
-                  value=$(proc_path_ips_python "$file")
-                fi
-                if [ -n "$value" ]; then
-                  printf '%s\n' "$value"
-                  return 0
-                fi
-                value=$(sed -n 's/.*"procPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1)
-                [ -n "$value" ] || return 0
-                json_unescape_path "$value"
-                ;;
-              *.crash)
-                sed -n 's/^Path:[[:space:]]*//p' "$file" 2>/dev/null | head -n 1
-                ;;
-            esac
-          }
-          proc_name_ips_python() {
-            file="$1"
-            "$python_bin" -B - "$file" 2>/dev/null <<'PY'
-          import json
-          import sys
-
-          try:
-              with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-                  handle.readline()
-                  body = json.loads(handle.read())
-          except Exception:
-              sys.exit(1)
-          proc = body.get("procName")
-          if not isinstance(proc, str) or not proc:
-              sys.exit(1)
-          print(proc)
-          PY
-          }
-          proc_name() {
-            file="$1"
-            value=""
-            if [ -n "$python_bin" ]; then
-              value=$(proc_name_ips_python "$file")
-            fi
-            if [ -z "$value" ]; then
-              printf '%s\n' unknown
-              return 0
-            fi
-            base=${value##*/}
-            case "$base" in
-              ""|*[!A-Za-z0-9._+-]*)
-                printf '%s\n' unknown
-                return 0
-                ;;
-            esac
-            if [ "${#base}" -gt 64 ]; then
-              printf '%s\n' unknown
-              return 0
-            fi
-            printf '%s\n' "$base"
-          }
-          have_records=0
           python_bin=python3
-          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
           command -v "$python_bin" >/dev/null 2>&1 || python_bin=
-          if [ -n "$python_bin" ]; then
-            paths_text=$("$python_bin" -B - "$inventory" "$tests_list" 2>/dev/null <<'PY'
+          if [ -z "$python_bin" ]; then
+            printf 'no-python\n' > "$index" 2>/dev/null || true
+            printf 'unexpected 0\n' >> "$index" 2>/dev/null || true
+            printf 'partial 0\n' >> "$index" 2>/dev/null || true
+            printf 'expected-crash-test-children 0\n' >> "$index" 2>/dev/null || true
+            printf 'unmatched 0\n' >> "$index" 2>/dev/null || true
+            printf 'unclassified 0\n' >> "$index" 2>/dev/null || true
+            printf 'omitted-by-cap 0\n' >> "$index" 2>/dev/null || true
+            printf 'copy-failures 0\n' >> "$index" 2>/dev/null || true
+            exit 0
+          fi
+          : > "$published" || true
+          : > "$record_names" || true
+          : > "$candidates" || true
+          : > "$sorted" || true
+          : > "$pending_list" || true
+          published_total=0
+          unexpected_count=0
+          partial_count=0
+          expected_count=0
+          unmatched_count=0
+          unclassified_count=0
+          omitted_count=0
+          copy_failures=0
+          temp_seq=0
+          paths_text=$("$python_bin" -B - "$inventory" "$tests_list" 2>/dev/null <<'PY'
           import json
           import sys
 
@@ -557,163 +485,445 @@ jobs:
               print(value)
           PY
           )
-            paths_rc=$?
-            if [ "$paths_rc" -eq 0 ] && [ -n "$paths_text" ]; then
-              printf '%s\n' "$paths_text" > "$records" 2>/dev/null || true
-              if [ -s "$records" ]; then
-                have_records=1
-              fi
+          paths_rc=$?
+          if [ "$paths_rc" -eq 0 ] && [ -n "$paths_text" ]; then
+            printf '%s\n' "$paths_text" > "$records" 2>/dev/null || true
+            if [ -s "$records" ]; then
+              while IFS= read -r record_path; do
+                printf '%s\n' "${record_path##*/}" >> "$record_names" 2>/dev/null || true
+              done < "$records"
             fi
           fi
-          matches_report() {
-            src="$1"
-            raw=$(proc_path "$src")
-            [ -n "$raw" ] || return 1
-            value=$(normalize_path "$raw")
-            [ -n "$value" ] || return 1
-            if [ "$have_records" -eq 1 ]; then
-              if grep -F -xq -- "$value" "$records" 2>/dev/null; then
-                return 0
-              fi
-            fi
-            target_norm=$(normalize_path "$target_dir")
-            [ -n "$target_norm" ] || return 1
-            if [ "${value#"$target_norm/"}" != "$value" ]; then
-              return 0
-            fi
-            return 1
-          }
-          validate_ips_python() {
-            snapshot="$1"
-            "$python_bin" -B - "$snapshot" 2>/dev/null <<'PY'
-          import json
-          import sys
-
-          try:
-              with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-                  header = handle.readline()
-                  body = handle.read()
-              header_doc = json.loads(header)
-              body_doc = json.loads(body)
-          except Exception:
-              sys.exit(1)
-          if not isinstance(header_doc, dict) or not isinstance(body_doc, dict):
-              sys.exit(1)
-          proc = body_doc.get("procPath")
-          if not isinstance(proc, str) or not proc:
-              sys.exit(1)
-          if "threads" not in body_doc and "exception" not in body_doc:
-              sys.exit(1)
-          sys.exit(0)
-          PY
-          }
-          # Only a parsed .ips snapshot counts as complete; everything else stays partial.
-          validate_ips() {
-            snapshot="$1"
-            if [ -n "$python_bin" ]; then
-              validate_ips_python "$snapshot"
-            else
-              return 1
-            fi
-          }
-          validate_snapshot() {
-            snapshot="$1"
-            case "$snapshot" in
-              *.ips) validate_ips "$snapshot" ;;
-              *) return 1 ;;
+          sanitize_file_base() {
+            value=$(printf '%s' "$1" | tr -d '\r\n')
+            case "$value" in
+              ""|*[!A-Za-z0-9._+-]*)
+                printf '%s\n' report
+                ;;
+              *)
+                if [ "${#value}" -gt 128 ]; then
+                  printf '%s\n' report
+                else
+                  printf '%s\n' "$value"
+                fi
+                ;;
             esac
           }
-          process_report() {
-            src="$1"
-            tag="$2"
-            allow_partial="${3:-0}"
-            if grep -F -xq -- "$src" "$copied" 2>/dev/null; then
+          unique_dest() {
+            tag="$1"
+            base="$2"
+            suffix="$3"
+            dest="$crash_dir/$tag-$base$suffix"
+            if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+              printf '%s\n' "$dest"
               return 0
             fi
-            matches_report "$src" || return 1
-            base=${src##*/}
-            temp="$crash_dir/.tmp.$$.$tag-$base"
-            rm -f "$temp" 2>/dev/null || true
-            if ! cp "$src" "$temp" 2>/dev/null; then
-              rm -f "$temp" 2>/dev/null || true
-              return 2
-            fi
-            if validate_snapshot "$temp"; then
-              dest="$crash_dir/$tag-$base"
-              suffix=1
-              while [ -e "$dest" ]; do
-                dest="$crash_dir/$tag-$base.$suffix"
-                suffix=$((suffix + 1))
-              done
-              if mv "$temp" "$dest" 2>/dev/null; then
-                bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
-                printf '%s %s\n' "${dest##*/}" "${bytes:-0}" >> "$index" 2>/dev/null || true
-                printf '%s\n' "$src" >> "$copied" 2>/dev/null || true
-                found=$((found + 1))
+            n=1
+            while [ "$n" -le 99 ]; do
+              dest="$crash_dir/$tag-$base.$n$suffix"
+              if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+                printf '%s\n' "$dest"
                 return 0
               fi
-              rm -f "$temp" 2>/dev/null || true
-              return 2
-            fi
-            if [ "$allow_partial" -eq 1 ]; then
-              dest="$crash_dir/$tag-$base.partial"
-              suffix=1
-              while [ -e "$dest" ]; do
-                dest="$crash_dir/$tag-$base.$suffix.partial"
-                suffix=$((suffix + 1))
-              done
-              if mv "$temp" "$dest" 2>/dev/null; then
-                bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
-                printf '%s %s partial\n' "${dest##*/}" "${bytes:-0}" >> "$index" 2>/dev/null || true
-                partials=$((partials + 1))
-                return 3
-              fi
-            fi
-            rm -f "$temp" 2>/dev/null || true
-            return 2
+              n=$((n + 1))
+            done
+            return 1
           }
-          collect_dir() {
-            dir="$1"
-            tag="$2"
-            [ -d "$dir" ] || return 0
-            [ -e "$marker" ] || return 0
-            find "$dir" -type f -newer "$marker" \
-              \( -name '*.ips' -o -name '*.crash' \) -print \
-              > "$list" 2>/dev/null || true
+          publish_complete() {
+            snapshot="$1"
+            src="$2"
+            tag="$3"
+            thread="$4"
+            base=$(sanitize_file_base "${src##*/}")
+            dest=$(unique_dest "$tag" "$base" "")
+            if [ -z "$dest" ]; then
+              rm -f "$snapshot" 2>/dev/null || true
+              return 1
+            fi
+            if mv "$snapshot" "$dest" 2>/dev/null; then
+              bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+              if ! printf '%s %s thread=%s\n' "${dest##*/}" "${bytes:-0}" "$thread" >> "$index" 2>/dev/null; then
+                rm -f "$dest" 2>/dev/null || true
+                return 1
+              fi
+              printf '%s\n' "$src" >> "$published" 2>/dev/null || true
+              published_total=$((published_total + 1))
+              unexpected_count=$((unexpected_count + 1))
+              return 0
+            fi
+            rm -f "$snapshot" 2>/dev/null || true
+            return 1
+          }
+          publish_partial() {
+            snapshot="$1"
+            src="$2"
+            tag="$3"
+            thread="$4"
+            base=$(sanitize_file_base "${src##*/}")
+            dest=$(unique_dest "$tag" "$base" ".partial")
+            if [ -z "$dest" ]; then
+              rm -f "$snapshot" 2>/dev/null || true
+              return 1
+            fi
+            if mv "$snapshot" "$dest" 2>/dev/null; then
+              bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+              if ! printf '%s %s partial thread=%s\n' "${dest##*/}" "${bytes:-0}" "$thread" >> "$index" 2>/dev/null; then
+                rm -f "$dest" 2>/dev/null || true
+                return 1
+              fi
+              printf '%s\n' "$src" >> "$published" 2>/dev/null || true
+              published_total=$((published_total + 1))
+              partial_count=$((partial_count + 1))
+              return 0
+            fi
+            rm -f "$snapshot" 2>/dev/null || true
+            return 1
+          }
+          copy_snapshot() {
+            src="$1"
+            temp_seq=$((temp_seq + 1))
+            snapshot="$crash_dir/.tmp.$$.$temp_seq"
+            rm -f "$snapshot" 2>/dev/null || true
+            if cp "$src" "$snapshot" 2>/dev/null; then
+              return 0
+            fi
+            rm -f "$snapshot" 2>/dev/null || true
+            return 1
+          }
+          classify_snapshot() {
+            snapshot="$1"
+            src="$2"
+            "$python_bin" -B - "$snapshot" "$src" "$record_names" "$records" "$target_dir" 2>/dev/null <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          thread_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:.+-"
+          exec_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-"
+
+          def norm(path):
+              value = path
+              while value.startswith("/private/") or value == "/private":
+                  if value == "/private":
+                      return "/"
+                  value = value[len("/private"):]
+              return value
+
+          def read_lines(name):
+              try:
+                  with open(name, encoding="utf-8") as handle:
+                      return [line.rstrip("\n") for line in handle if line.strip()]
+              except Exception:
+                  return []
+
+          def sanitize(value, limit, allowed):
+              if isinstance(value, str) and 1 <= len(value) <= limit and all(character in allowed for character in value):
+                  return value
+              return "unknown"
+
+          def executable_exists(root, name):
+              root = norm(root)
+              if not os.path.isdir(root) or os.path.islink(root):
+                  return False
+              # Directory depth 0 is the target dir; files are checked only
+              # in directories at depth <= 6 (a file in six nested dirs is
+              # the deepest match).
+              stack = [(root, 0)]
+              while stack:
+                  directory, depth = stack.pop()
+                  if depth > 6:
+                      continue
+                  try:
+                      entries = os.listdir(directory)
+                  except OSError:
+                      continue
+                  for entry in entries:
+                      candidate = os.path.join(directory, entry)
+                      if os.path.islink(candidate):
+                          continue
+                      if os.path.isdir(candidate):
+                          stack.append((candidate, depth + 1))
+                      elif entry == name and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                          return True
+              return False
+
+          snapshot, source, names_path, records_path, target = sys.argv[1:6]
+          try:
+              with open(snapshot, encoding="utf-8", errors="replace") as handle:
+                  text = handle.read()
+          except Exception:
+              print("unclassified")
+              print("unknown")
+              print("unknown")
+              sys.exit(0)
+
+          if source.endswith(".crash"):
+              print("unmatched")
+              print("unknown")
+              print("unknown")
+              sys.exit(0)
+
+          header_text = ""
+          rest = ""
+          try:
+              header_text, rest = text.split("\n", 1)
+          except Exception:
+              header_text = text
+              rest = ""
+          header = None
+          try:
+              header = json.loads(header_text)
+          except Exception:
+              header = None
+          if not isinstance(header, dict):
+              print("unclassified")
+              print("unknown")
+              print("unknown")
+              sys.exit(0)
+
+          body = None
+          try:
+              parsed = json.loads(rest)
+              if isinstance(parsed, dict):
+                  body = parsed
+          except Exception:
+              body = None
+
+          parsed_path = None
+          identity = None
+          if body is not None:
+              value = body.get("procPath")
+              if isinstance(value, str) and value:
+                  parsed_path = norm(value)
+                  identity = parsed_path
+              value = body.get("procName")
+              if identity is None and isinstance(value, str) and value:
+                  identity = value
+          else:
+              value = header.get("app_name")
+              if isinstance(value, str) and value:
+                  identity = value
+              value = header.get("name")
+              if identity is None and isinstance(value, str) and value:
+                  identity = value
+
+          name = ""
+          exec_name = "unknown"
+          if isinstance(identity, str) and identity:
+              if parsed_path is not None:
+                  name = parsed_path.rsplit("/", 1)[-1]
+              else:
+                  name = identity
+              exec_name = sanitize(name, 64, exec_allowed)
+
+          record_names = read_lines(names_path)
+          record_paths = [norm(item) for item in read_lines(records_path)]
+          matched = False
+          if name:
+              if record_names:
+                  if name in record_names:
+                      matched = True
+                  elif parsed_path is not None and parsed_path in record_paths:
+                      matched = True
+                  else:
+                      target_norm = norm(target).rstrip("/")
+                      if parsed_path is not None and target_norm and parsed_path.startswith(target_norm + "/"):
+                          matched = True
+              elif re.fullmatch(r"[A-Za-z0-9_]+-[0-9a-f]{16}", name):
+                  matched = executable_exists(target, name)
+          if not matched:
+              print("unmatched")
+              print("unknown")
+              print(exec_name)
+              sys.exit(0)
+
+          sanitized_thread = "unknown"
+          raw_thread_name = None
+          thread = None
+          if body is not None:
+              index = body.get("faultingThread")
+              threads = body.get("threads")
+              if isinstance(index, int) and isinstance(threads, list) and 0 <= index < len(threads):
+                  candidate = threads[index]
+                  if isinstance(candidate, dict):
+                      thread = candidate
+                      value = candidate.get("name")
+                      if isinstance(value, str):
+                          raw_thread_name = value
+                          sanitized_thread = sanitize(value, 96, thread_allowed)
+
+          complete = False
+          if body is not None:
+              proc_path = body.get("procPath")
+              proc_name = body.get("procName")
+              identity_ok = (isinstance(proc_path, str) and proc_path) or (
+                  (proc_path is None or proc_path == "")
+                  and isinstance(proc_name, str) and proc_name
+              )
+              complete = bool(identity_ok) and ("threads" in body or "exception" in body)
+          if not complete:
+              print("pending")
+              print(sanitized_thread)
+              print(exec_name)
+              sys.exit(0)
+
+          deliberate = False
+          if thread is not None:
+              exception = body.get("exception")
+              signal = exception.get("signal") if isinstance(exception, dict) else None
+              frames = thread.get("frames")
+              abort = False
+              if isinstance(frames, list):
+                  for frame in frames:
+                      if isinstance(frame, dict):
+                          symbol = frame.get("symbol")
+                          if isinstance(symbol, str) and ("process5abort" in symbol or "abort_internal" in symbol):
+                              abort = True
+                              break
+              if raw_thread_name == "crash::tests::child" and signal == "SIGABRT" and abort:
+                  deliberate = True
+          print("deliberate" if deliberate else "unexpected")
+          print(sanitized_thread)
+          print(exec_name)
+          PY
+          }
+          published_contains() {
+            grep -F -xq -- "$1" "$published" 2>/dev/null
+          }
+          path_tag() {
+            case "$1" in
+              "${HOME:-}/Library/Logs/DiagnosticReports"/*) printf '%s\n' home ;;
+              /Library/Logs/DiagnosticReports/*) printf '%s\n' system ;;
+              *) printf '%s\n' report ;;
+            esac
+          }
+          mtime_of() {
+            value=""
+            if value=$(stat -f %m "$1" 2>/dev/null); then
+              printf '%s\n' "$value"
+              return 0
+            fi
+            value=$(stat -c %Y "$1" 2>/dev/null)
+            printf '%s\n' "${value:-0}"
+          }
+          build_candidates() {
+            : > "$candidates" || true
+            : > "$list" || true
+            for dir in "${HOME:-}/Library/Logs/DiagnosticReports" "/Library/Logs/DiagnosticReports"; do
+              [ -d "$dir" ] || continue
+              [ -e "$marker" ] || continue
+              find "$dir" -type f -newer "$marker" \
+                \( -name '*.ips' -o -name '*.crash' \) -print \
+                >> "$list" 2>/dev/null || true
+            done
             while IFS= read -r src; do
               [ -n "$src" ] || continue
-              process_report "$src" "$tag" 0
+              mtime=$(mtime_of "$src")
+              printf '%s\t%s\n' "$mtime" "$src" >> "$candidates" 2>/dev/null || true
             done < "$list"
+            sort -rn "$candidates" > "$sorted" 2>/dev/null || true
             rm -f "$list" 2>/dev/null || true
           }
-          scan_once() {
-            collect_dir "${HOME:-}/Library/Logs/DiagnosticReports" home
-            collect_dir "/Library/Logs/DiagnosticReports" system
-          }
-          count_dir() {
-            dir="$1"
-            tag="$2"
-            [ -d "$dir" ] || return 0
-            [ -e "$marker" ] || return 0
-            find "$dir" -type f -newer "$marker" \
-              \( -name '*.ips' -o -name '*.crash' \) -print \
-              > "$list" 2>/dev/null || true
-            while IFS= read -r src; do
+          scan_publish() {
+            build_candidates
+            while IFS=$'\t' read -r mtime src; do
               [ -n "$src" ] || continue
-              process_report "$src" "$tag" 1
-              report_rc=$?
-              if [ "$report_rc" -eq 0 ] || [ "$report_rc" -eq 3 ]; then
+              if published_contains "$src"; then
                 continue
               fi
-              name=$(proc_name "$src")
-              name=$(printf '%s' "$name" | tr -d '\r\n')
-              [ -n "$name" ] || name=unknown
-              printf 'skipped %s\n' "$name" >> "$index" 2>/dev/null || true
-              skipped=$((skipped + 1))
-            done < "$list"
-            rm -f "$list" 2>/dev/null || true
+              if ! copy_snapshot "$src"; then
+                continue
+              fi
+              classification=$(classify_snapshot "$snapshot" "$src")
+              classify_rc=$?
+              token=$(printf '%s\n' "$classification" | sed -n '1p')
+              thread=$(printf '%s\n' "$classification" | sed -n '2p')
+              exec_name=$(printf '%s\n' "$classification" | sed -n '3p')
+              if [ "$classify_rc" -ne 0 ]; then
+                token=unclassified
+              fi
+              case "$token" in
+                unmatched|deliberate|pending) ;;
+                unexpected) ;;
+                *) token=unclassified ;;
+              esac
+              if [ "$token" = "unexpected" ] && [ "$published_total" -lt 40 ]; then
+                tag=$(path_tag "$src")
+                publish_complete "$snapshot" "$src" "$tag" "${thread:-unknown}" || true
+              else
+                rm -f "$snapshot" 2>/dev/null || true
+              fi
+            done < "$sorted"
           }
-          scan_once
+          finalize() {
+            build_candidates
+            : > "$pending_list" || true
+            while IFS=$'\t' read -r mtime src; do
+              [ -n "$src" ] || continue
+              if published_contains "$src"; then
+                continue
+              fi
+              if ! copy_snapshot "$src"; then
+                copy_failures=$((copy_failures + 1))
+                continue
+              fi
+              classification=$(classify_snapshot "$snapshot" "$src")
+              classify_rc=$?
+              token=$(printf '%s\n' "$classification" | sed -n '1p')
+              thread=$(printf '%s\n' "$classification" | sed -n '2p')
+              exec_name=$(printf '%s\n' "$classification" | sed -n '3p')
+              if [ "$classify_rc" -ne 0 ]; then
+                token=unclassified
+              fi
+              case "$token" in
+                unmatched)
+                  [ -n "$exec_name" ] || exec_name=unknown
+                  printf 'skipped %s\n' "$exec_name" >> "$index" 2>/dev/null || true
+                  unmatched_count=$((unmatched_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+                deliberate)
+                  expected_count=$((expected_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+                unclassified)
+                  unclassified_count=$((unclassified_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+                unexpected)
+                  if [ "$published_total" -lt 40 ]; then
+                    tag=$(path_tag "$src")
+                    if ! publish_complete "$snapshot" "$src" "$tag" "${thread:-unknown}"; then
+                      copy_failures=$((copy_failures + 1))
+                    fi
+                  else
+                    omitted_count=$((omitted_count + 1))
+                    rm -f "$snapshot" 2>/dev/null || true
+                  fi
+                  ;;
+                pending)
+                  printf '%s\t%s\t%s\t%s\n' "$snapshot" "$src" "$(path_tag "$src")" "${thread:-unknown}" >> "$pending_list" 2>/dev/null || true
+                  ;;
+                *)
+                  unclassified_count=$((unclassified_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+              esac
+            done < "$sorted"
+            while IFS=$'\t' read -r snapshot src tag thread; do
+              [ -n "$snapshot" ] || continue
+              if [ "$published_total" -lt 40 ]; then
+                if ! publish_partial "$snapshot" "$src" "$tag" "${thread:-unknown}"; then
+                  copy_failures=$((copy_failures + 1))
+                fi
+              else
+                omitted_count=$((omitted_count + 1))
+                rm -f "$snapshot" 2>/dev/null || true
+              fi
+            done < "$pending_list"
+          }
+          scan_publish
           crash_seen=0
           for log in "$work_dir/workspace-full.log" "$work_dir/complement.log" "$work_dir"/failures/*.log; do
             [ -f "$log" ] || continue
@@ -729,19 +939,24 @@ jobs:
             esac
           done
           attempts=0
-          while [ "$crash_seen" -eq 1 ] && [ "$found" -eq 0 ] && [ "$attempts" -lt 6 ]; do
+          while [ "$crash_seen" -eq 1 ] && [ "$unexpected_count" -eq 0 ] && [ "$attempts" -lt 6 ]; do
             attempts=$((attempts + 1))
             sleep "${CRASH_RESCAN_SLEEP:-10}"
-            scan_once
+            scan_publish
           done
-          count_dir "${HOME:-}/Library/Logs/DiagnosticReports" home
-          count_dir "/Library/Logs/DiagnosticReports" system
-          if [ "$found" -eq 0 ] && [ "$partials" -eq 0 ]; then
+          finalize
+          if [ "$published_total" -eq 0 ]; then
             printf 'none\n' >> "$index" 2>/dev/null || true
           fi
-          printf 'skipped-newer %s\n' "$skipped" >> "$index" 2>/dev/null || true
-          echo "collected $found crash report(s), partial $partials, skipped $skipped newer non-matching report(s) into $crash_dir"
-          rm -f "$copied" "$list" "$records" 2>/dev/null || true
+          printf 'unexpected %s\n' "$unexpected_count" >> "$index" 2>/dev/null || true
+          printf 'partial %s\n' "$partial_count" >> "$index" 2>/dev/null || true
+          printf 'expected-crash-test-children %s\n' "$expected_count" >> "$index" 2>/dev/null || true
+          printf 'unmatched %s\n' "$unmatched_count" >> "$index" 2>/dev/null || true
+          printf 'unclassified %s\n' "$unclassified_count" >> "$index" 2>/dev/null || true
+          printf 'omitted-by-cap %s\n' "$omitted_count" >> "$index" 2>/dev/null || true
+          printf 'copy-failures %s\n' "$copy_failures" >> "$index" 2>/dev/null || true
+          echo "published $published_total report(s): unexpected $unexpected_count, partial $partial_count, deliberate $expected_count, unmatched $unmatched_count, unclassified $unclassified_count, omitted-by-cap $omitted_count, copy-failures $copy_failures"
+          rm -f "$published" "$records" "$record_names" "$candidates" "$sorted" "$list" "$pending_list" 2>/dev/null || true
           rm -f "$crash_dir"/.tmp.$$.* 2>/dev/null || true
           exit 0
       - name: Upload OS crash reports
