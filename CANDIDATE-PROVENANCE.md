@@ -97,12 +97,17 @@ not claimed.
 
 ### Current state (v4–v9)
 
-The native pin is `6254c36fd5736af1bc002504caa7a8b6e5a81b45` on public
+The native pin is `8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5` on public
 `intgral-ai/solidcore`, branch `intcad/v0.1.4-8ddce9`. Over the r1 stack it
 adds `7b6538b49dbc220b98b68e7716d66943bc694eec`, the seam-image subset of
 public SolidCore `82e654550212518b6c1ca6075dda691583f180c4` (upstream #3005
 part 1); `25477b16d01352a27a16363e3ed60f46fab33ced`, the Intgral strict
-curve-on-face classifier; and the composed notices.
+curve-on-face classifier; `6e1cffb802dac5eb041ca2e6e82ed029149cc092`, the
+verbatim subset of public SolidCore
+`676f5e2c9ceeadce399100c4b743357c07e6e8a2` (#15010), the edge-leader cut in
+`CircularCrossSectionFsg::definition_surface`; `a36be71bc67cddb5eb57e1e031baa39489299c66`,
+the Intgral station-range correction (the leader is left uncut when the
+stations are wholly disjoint from it); and the composed notices.
 
 Donor commits at full length: SolidCraft #16717
 `6d37495a1be5290f518562f8b89548de5969ddff`; SolidCraft
@@ -114,9 +119,14 @@ Intgral hardening, not upstream); and SolidCraft
 `74e135a12e2abb90c9fe404ce2cf19c8217cafcf`, the `height_at` direction-rule
 reference.
 
-The r2 assembly was tested with locked dependencies and no path override.
-Its local full-workspace run had four ledger failures and one unlisted edit-insert failure.
-The r3 follow-ups ran targeted checks; the full-workspace gate was not rerun.
+The final assembly was verified with the locked dependency graph and no path
+override: `cargo tree -i solidcore` reports the pinned git source at
+`8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5`. The full-workspace gate,
+`PROPTEST_CASES=0 cargo test --locked --offline --profile ci --workspace --no-fail-fast`,
+passed 6832 tests, ignored 30, and failed 4; the only failures were the four
+tests in `tests/KNOWN_FAILING_TESTS`. The gate sets `PROPTEST_CASES=0` (no
+random property inputs). With those four skipped, the complement exited 0 with
+0 failed.
 
 ### History
 
