@@ -179,6 +179,78 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_section_round_keeps_its_fit_if_refitting_would_break_an_arc_joint() {
+        use solidcore_record::Vec2;
+        use solidcraft_sketch::LinkGeom;
+
+        let exact: Vec<_> =
+            (0..=8).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4 / 4.0).map(|t| Vec2::new(8.0 + 2.0 * t.cos(), 8.0 + 2.0 * t.sin())).collect();
+        for shift in [5e-5, 5e-4] {
+            let c = Vec2::new(8.0, 8.0 + shift);
+            let joint = Vec2::new(8.0, 10.0 + shift);
+            let side = Vec2::new(8.0, 20.0 + shift);
+            let start = side + Vec2::new(-10f64.to_radians().sin(), -10f64.to_radians().cos()) * 10.0;
+            let fitted = vec![LinkGeom::Arc { c, a: Vec2::new(10.0, c.y), b: joint }, LinkGeom::Arc { c: side, a: start, b: joint }];
+            let out = super::super::refine_rounds(fitted, &exact, 200f64.sqrt());
+            let [LinkGeom::Arc { c: center, b: end, .. }, LinkGeom::Arc { b: other_end, .. }] = out.as_slice() else { panic!("{out:?}") };
+            let expected = if shift <= solidcraft_sketch::ENDPOINT_JOIN_TOL { Vec2::new(8.0, 8.0) } else { c };
+            assert!(center.dist(expected) < 1e-9, "shift {shift}: {out:?}");
+            assert!(end.dist(*other_end) <= solidcraft_sketch::ENDPOINT_JOIN_TOL, "shift {shift}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_section_line_end_follows_only_its_original_arc_in_either_order() {
+        use solidcore_record::Vec2;
+        use solidcraft_sketch::LinkGeom;
+
+        let exact: Vec<_> =
+            (0..=16).map(|i| f64::from(i) * std::f64::consts::PI / 16.0).map(|t| Vec2::new(8.0 + 2.0 * t.cos(), 8.0 + 2.0 * t.sin())).collect();
+        let shift = 5e-4;
+        let joint = Vec2::new(8.0, 10.0 + shift);
+        let top = Vec2::new(8.0, 10.0);
+        let far = Vec2::new(8.0, 11.0);
+        let owner = LinkGeom::Arc { c: Vec2::new(8.0, 8.0 + shift), a: Vec2::new(10.0, 8.0 + shift), b: joint };
+        // This arc's fitted start is where the owner will move the line end, not where it is now.
+        let neighbor = LinkGeom::Arc { c: Vec2::new(8.0 - shift, 8.0), a: top, b: Vec2::new(6.0, 8.0) };
+        for (i, arcs) in [[owner.clone(), neighbor.clone()], [neighbor, owner]].into_iter().enumerate() {
+            let [first, second] = arcs;
+            let out = super::super::refine_rounds(vec![first, second, LinkGeom::Line(far, joint)], &exact, 200f64.sqrt());
+            let [LinkGeom::Arc { c: c0, .. }, LinkGeom::Arc { c: c1, .. }, LinkGeom::Line(start, end)] = out.as_slice() else { panic!("{out:?}") };
+            let center = Vec2::new(8.0, 8.0);
+            assert!(c0.dist(center) < 1e-9 && c1.dist(center) < 1e-9, "both arcs refit: {out:?}");
+            let Some(LinkGeom::Arc { b: owner_end, .. }) = out.get(i) else { panic!("{out:?}") };
+            assert_eq!(start, &far);
+            assert!(end.dist(*owner_end) < 1e-9 && end.dist(top) < 1e-9, "the original owner keeps its line end: {out:?}");
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_section_line_end_rolls_back_its_arcs_and_their_dependent_joints() {
+        use solidcore_record::Vec2;
+        use solidcraft_sketch::LinkGeom;
+
+        let exact: Vec<_> =
+            (-8..=16).map(|i| f64::from(i) * std::f64::consts::PI / 16.0).map(|t| Vec2::new(8.0 + 2.0 * t.cos(), 8.0 + 2.0 * t.sin())).collect();
+        let c = Vec2::new(8.0, 8.0005);
+        let (top, right) = (c + Vec2::Y * 2.0, c + Vec2::X * 2.0);
+        let first = LinkGeom::Arc { c, a: right, b: top };
+        let second = LinkGeom::Arc { c, a: top, b: c - Vec2::X * 2.0 };
+        // This arc doesn't match the line end, but would tear its joint with the first arc.
+        let third = LinkGeom::Arc { c, a: c - Vec2::Y * 2.0, b: right };
+        let far = Vec2::new(8.0, 11.0);
+        for [a, b] in [[first.clone(), second.clone()], [second, first]] {
+            let out = super::super::refine_rounds(vec![a, b, third.clone(), LinkGeom::Line(top, far)], &exact, 200f64.sqrt());
+            let [LinkGeom::Arc { c: c0, .. }, LinkGeom::Arc { c: c1, .. }, LinkGeom::Arc { c: c2, .. }, LinkGeom::Line(start, end)] = out.as_slice()
+            else {
+                panic!("{out:?}");
+            };
+            assert_eq!([*c0, *c1, *c2], [c; 3], "{out:?}");
+            assert_eq!((*start, *end), (top, far), "{out:?}");
+        }
+    }
+
     /// A cube's outline from above is its four sides whatever normals its mesh carries: none, too
     /// few, zero or not numbers fall back to each triangle's own normal, and so do normals
     /// averaged across its creases, as an imported mesh may have them.

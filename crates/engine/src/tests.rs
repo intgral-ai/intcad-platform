@@ -632,11 +632,12 @@ fn fillet_as_wide_as_a_face_rounds_it_off() {
 
 /// The owner's ruling of 2026-10-30: two edges of a 20 mm box rounded r2 in one fillet (they
 /// meet in a mitre at the corner (20, 0, 20), the upright edge there sharp), then the upright edge
-/// r3 in a second fillet, whose tangent chain takes the mitre's seam with it. The corner is the
-/// one solidcore 8ddce9016 builds for three rounds of different radii there: one patch, 10
-/// faces, 7928.743041456134 mm³ (the fork's setback corner, 15 faces and 7928.142563938, waits
-/// for solidcore#2310). The r2 rounds keep their names, and the r3 round and the corner's patch
-/// are the second fillet's.
+/// r3 in a second fillet, whose tangent chain takes the mitre's seam with it. The corner is
+/// solidcore's setback corner for three rounds of different radii there: 15 faces and
+/// 7928.142563938 mm³ (the fork's setback corner; solidcore#2310 landed with #2369 at this pin).
+/// The r2 rounds keep their names, and the r3 round and the corner's six patches are the second
+/// fillet's. Upstream later returned this two-equal-radii corner to a 10-face exact ring torus
+/// (solidcraft#27633), which this pin does not carry.
 #[test]
 fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let mut s = Session::default();
@@ -658,17 +659,17 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let second = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 3}))["feature"].as_u64().unwrap();
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let v = volume(&mut s);
-    assert!((v - 7928.743041456134).abs() < 1e-6, "{v}");
+    assert!((v - 7928.142563938).abs() < 1e-6, "{v}");
     let faces = run(&mut s, "model.faces", json!({"body": "Box"}))["faces"].as_array().cloned().unwrap_or_default();
-    assert_eq!(faces.len(), 10);
+    assert_eq!(faces.len(), 15);
     let after: Vec<String> = rounds.iter().map(|p| named(&mut s, *p)).collect();
     assert_eq!(after, before);
     // The r3 round (halfway up, at 45°) and the corner's patches: the faces the second fillet made.
     let k3 = 3.0 - 4.5_f64.sqrt();
     assert!(named(&mut s, solidcore_record::Vec3::new(20.0 - k3, k3, 10.0)).starts_with(&format!("F{second}:blend:")));
     let made = faces.iter().filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with(&format!("F{second}:")))).count();
-    // the r3 round and the corner's patch
-    assert_eq!(made, 2, "{faces:?}");
+    // the r3 round and the corner's six patches
+    assert_eq!(made, 7, "{faces:?}");
 }
 
 #[test]
@@ -5947,4 +5948,114 @@ fn model_state_keeps_sheet_bodies_alongside_occurrences() {
 
     let world = s.world_state().expect("the world state places the occurrence");
     assert!(world.sheets.is_empty(), "world_state omits sheets once occurrences exist; the handoff must not use it");
+}
+
+/// Golden regressions for explicit corner setbacks: the success rows keep the base's exact
+/// geometry (the fill is asked only on a discarded classification copy, so the built route is
+/// the base's), and a request below the fill search's certified least refuses naming it, with
+/// that value rebuilding a valid body.
+#[test]
+fn explicit_setbacks_keep_the_base_geometry_and_refuse_below_the_certificate() {
+    const SINGLE_8: &[&str] = &[
+        "F1:+x",
+        "F1:+y",
+        "F1:+z",
+        "F1:-x",
+        "F1:-y",
+        "F1:-z",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F1:+y,F1:-z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F2:blend:F1:+x|F1:+z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+y,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F1:+z,F1:-y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+z,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F1:+z,F1:-x]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+y|F1:+z#[F1:+z,F2:blend:F1:+x|F1:+z]",
+    ];
+    const MULTI_8_8: &[&str] = &[
+        "F1:+x",
+        "F1:+y",
+        "F1:+z",
+        "F1:-x",
+        "F1:-y",
+        "F1:-z",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F1:+y,F1:-z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+x,F2:blend:F1:+x|F1:+z]",
+        "F2:blend:F1:+x|F1:+y#[F1:+y,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F1:+z,F1:-y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+x,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+x|F1:+z#[F1:+z,F2:blend:F1:+y|F1:+z]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F1:+z,F1:-x]",
+        "F2:blend:F1:+y|F1:+z#[F1:+y,F2:blend:F1:+x|F1:+y]",
+        "F2:blend:F1:+y|F1:+z#[F1:+z,F2:blend:F1:+x|F1:+z]",
+        "F2:blend:F1:-x|F1:-y#[F1:+z,F1:-x,F1:-y]",
+        "F2:blend:F1:-x|F1:-y#[F1:-x,F2:blend:F1:-x|F1:-z]",
+        "F2:blend:F1:-x|F1:-y#[F1:-y,F2:blend:F1:-y|F1:-z]",
+        "F2:blend:F1:-x|F1:-z#[F1:+y,F1:-x,F1:-z]",
+        "F2:blend:F1:-x|F1:-z#[F1:-x,F2:blend:F1:-x|F1:-y]",
+        "F2:blend:F1:-x|F1:-z#[F1:-z,F2:blend:F1:-y|F1:-z]",
+        "F2:blend:F1:-y|F1:-z#[F1:+x,F1:-y,F1:-z]",
+        "F2:blend:F1:-y|F1:-z#[F1:-y,F2:blend:F1:-x|F1:-y]",
+        "F2:blend:F1:-y|F1:-z#[F1:-z,F2:blend:F1:-x|F1:-z]",
+    ];
+
+    let single = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
+    let second = [[30.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 10.0]];
+    let a = [60.0, 40.0, 20.0];
+    let b = [0.0, 0.0, 0.0];
+    let measure = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}))["total"].clone();
+        let names: Vec<String> = run(s, "model.faces", json!({"body": "Base"}))["faces"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        (m, names)
+    };
+    let rows: [(&str, Vec<[f64; 3]>, &[&str], (usize, usize, usize), f64); 2] = [
+        ("single-8", single.to_vec(), SINGLE_8, (15, 36, 23), 47325.53167672539),
+        ("multi-8-8", single.iter().chain(second.iter()).copied().collect(), MULTI_8_8, (24, 60, 38), 46651.0633538086),
+    ];
+    for (label, edges, names, counts, volume) in rows {
+        let corners: Vec<[f64; 3]> = if label == "multi-8-8" { vec![a, b] } else { vec![a] };
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+        let corners: Vec<Value> = corners.iter().map(|&[x, y, z]| json!({"vertex": [x, y, z], "distance": "8"})).collect();
+        s.execute("solid.fillet", &json!({"edges": edges, "radius": 5, "setbacks": corners, "name": "Setback"}))
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (m, actual_names) = measure(&mut s);
+        let actual_counts = (m["faces"].as_u64().unwrap() as usize, m["edges"].as_u64().unwrap() as usize, m["vertices"].as_u64().unwrap() as usize);
+        assert_eq!(actual_counts, counts, "{label}");
+        assert!((m["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6, "{label}: {}", m["volume_mm3"]);
+        let mut sorted = actual_names.clone();
+        sorted.sort();
+        let mut expected = names.to_vec();
+        expected.sort_unstable();
+        assert_eq!(sorted, expected, "{label} face names");
+        assert!(s.model.state().bodies[0].body.validity().is_empty(), "{label}");
+    }
+
+    // A request below the fill search's certified least refuses naming it; the named value
+    // (single corner, 5.5 asked) is in (5.5, 2 * 5.5] and rebuilds a valid 15-face patch.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+    let error = s
+        .execute("solid.fillet", &json!({"edges": single, "radius": 5, "setbacks": [{"vertex": a, "distance": "5.5"}], "name": "Setback"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(crate::kernel::SETBACK_AT_LEAST), "{error}");
+    let least: f64 = error
+        .split_once(crate::kernel::SETBACK_AT_LEAST)
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no least named: {error}"));
+    assert!(least > 5.5 && least <= 11.0, "{least}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Base", "name": "Base"}));
+    let corners = vec![json!({"vertex": a, "distance": format!("{least}")})];
+    let out = s.execute("solid.fillet", &json!({"edges": single, "radius": 5, "setbacks": corners, "name": "Setback"}));
+    assert!(out.is_ok(), "{out:?}");
+    let (m, _) = measure(&mut s);
+    assert_eq!((m["faces"].as_u64().unwrap(), m["edges"].as_u64().unwrap(), m["vertices"].as_u64().unwrap()), (15, 36, 23));
+    assert!(s.model.state().bodies[0].body.validity().is_empty());
 }

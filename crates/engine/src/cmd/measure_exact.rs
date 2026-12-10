@@ -16,7 +16,7 @@ use solidcraft_kernel::{Body, FaceSurface};
 /// them: a cylinder's band, or a sphere. `None` where the surface does not give one, and
 /// the caller keeps the measure of the mesh.
 pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
-    match solidcraft_kernel::face_surface(body, *patch.first()?)? {
+    match solidcraft_kernel::face_surface_label(body, *patch.first()?)? {
         FaceSurface::Cylinder { origin, axis, radius } => cylinder_band(body, mesh, patch, origin, axis, radius),
         FaceSurface::Sphere { radius, .. } => sphere(body, patch, radius),
         _ => None,
@@ -58,7 +58,7 @@ fn cylinder_band(body: &Body, mesh: &Mesh, patch: &[usize], origin: Vec3, axis: 
     let tol = radius * 1e-6;
     // The whole patch lies on one cylinder.
     for f in patch {
-        match solidcraft_kernel::face_surface(body, *f)? {
+        match solidcraft_kernel::face_surface_label(body, *f)? {
             FaceSurface::Cylinder { origin: o, axis: a, radius: r } => {
                 if (r - radius).abs() > tol || o.dist(origin) > tol || a.vec().dot(axis.vec()).abs() < 1.0 - 1e-9 {
                     return None;
@@ -117,7 +117,7 @@ fn sphere(body: &Body, patch: &[usize], radius: f64) -> Option<f64> {
     }
     // The whole patch lies on one sphere.
     for f in patch {
-        match solidcraft_kernel::face_surface(body, *f)? {
+        match solidcraft_kernel::face_surface_label(body, *f)? {
             FaceSurface::Sphere { radius: r, .. } if (r - radius).abs() <= radius * 1e-6 => {}
             _ => return None,
         }
@@ -127,7 +127,7 @@ fn sphere(body: &Body, patch: &[usize], radius: f64) -> Option<f64> {
     // the sphere, whose area this does not work out: the measure of the mesh stands in
     // for it.
     for f in 0..body.record().faces.len() {
-        match solidcraft_kernel::face_surface(body, f)? {
+        match solidcraft_kernel::face_surface_label(body, f)? {
             FaceSurface::Sphere { radius: r, .. } if (r - radius).abs() <= radius * 1e-6 => {}
             _ => return None,
         }
