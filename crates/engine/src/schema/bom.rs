@@ -308,9 +308,9 @@ pub enum BomWarningCode {
     MassUnknown,
     /// A body has no material, so the row's mass is assumed at the default density.
     MassAssumed,
-    /// A linked design declares a standard size at another value than this design does: the
-    /// bodies it covers have no mass anyone can trust, so the row's mass is unknown. `details`
-    /// names the size and both values.
+    /// A linked design declares a standard size at another value than this design, or another
+    /// linked design it came through, does: the bodies it covers have no mass anyone can trust,
+    /// so the row's mass is unknown. `details` names the size, both values and their designs.
     MassDeclaredMismatch,
     /// A definition keeps a declared mass but is made (not purchased): the value is not used.
     MassDeclaredOnMake,

@@ -15,7 +15,8 @@
 //!
 //! A bought part with a declared mass weighs that mass, spread over the closed bodies below it at
 //! one density (`declared`; see `solidcraft_doc::declared_mass`); one without a closed body is
-//! listed in `not_in_dynamics` and left out.
+//! listed in `not_in_dynamics` and left out. A body whose declared mass two linked designs
+//! disagree on has no known mass and is left out too.
 //!
 //! Rigid groups are the occurrences that move as one body: those an unsuppressed rigid joint
 //! ties together, and a nested occurrence that no joint places with the occurrence it sits in
@@ -62,7 +63,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          mass, in world and frame axes)} or null when massless. Read-only; pending moves count; each body at its material's \
          density. A closed body without a material is weighed at the default material's density, listed in \
          assumed_material and warned about; mass_status: measured, assumed (holds such a body), declared, not_applicable (no \
-         closed body), or unknown (only for a declared mass that cannot be spread, below). A bought part with a declared mass \
+         closed body), or unknown (a declared mass that cannot be spread, below, or one that this design or a design it links \
+         declares at another value for the same standard size: the body is left out and warned about). A bought part with a declared mass \
          (component.mass.set) weighs that: its bodies at the declared mass over the closed volume below it, mass_status \
          declared, not assumed; one without a closed body is listed in not_in_dynamics (with a warning) and left out, and one \
          whose declared mass cannot be spread over its closed bodies leaves their mass unknown (mass_kg null, mass_status \
@@ -264,8 +266,8 @@ pub(crate) fn weigh(doc: &Document, body: &ModelBody, unassigned: UnassignedMate
 /// How `body` is weighed where `cover` says a declared mass covers it
 /// ([`Declarations::cover`]): at the declared density (`declared`), with what its own material
 /// would make it weigh; not at all (`unknown`) when the declared mass has no density to spread at
-/// (no closed volume it knows of) or a linked design declares its standard size at another value
-/// than this design, never at its material's density instead; else by its material, as [`weigh`].
+/// (no closed volume it knows of) or two of the designs it comes through declare its standard size
+/// at different values, never at its material's density instead; else by its material, as [`weigh`].
 pub(crate) fn weigh_covered(doc: &Document, cover: &Cover<'_>, body: &ModelBody, unassigned: UnassignedMaterialMass) -> Weighing {
     match cover {
         Cover::None => weigh(doc, body, unassigned),
@@ -282,8 +284,8 @@ pub(crate) fn weigh_covered(doc: &Document, cover: &Cover<'_>, body: &ModelBody,
 }
 
 /// What a reader says of the declared masses it met: inner declarations not used, linked
-/// declarations this design contradicts, and kept values not used as their parts are made (each
-/// a line starting with its code).
+/// declarations that are contradicted, and kept values not used as their parts are made (each a
+/// line starting with its code).
 #[derive(Default)]
 pub(crate) struct DeclaredNotes {
     nested: std::collections::BTreeSet<u64>,
@@ -304,8 +306,8 @@ impl DeclaredNotes {
 
     /// Note what `cover` says of `body`.
     pub(crate) fn body(&mut self, doc: &Document, cover: &Cover<'_>, body: &ModelBody) {
-        if let Cover::Mismatch { link, carried, here } = cover {
-            let text = format!("body `{}`: {}", body.name, mismatch_text(carried, *here, doc.links.get(link).map(|l| l.path.as_str())));
+        if let Cover::Mismatch { link, carried, other } = cover {
+            let text = format!("body `{}`: {}", body.name, mismatch_text(carried, *other, doc.links.get(link).map(|l| l.path.as_str())));
             if !self.mismatch.contains(&text) {
                 self.mismatch.push(text);
             }
@@ -483,14 +485,10 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
             let Some(s) = shape.get(&k) else { continue };
             let cover = declared.cover(&chain, body);
             notes.body(doc, &cover, body);
-            // A dynamics model needs a mass: without a material, the default material's density;
-            // a linked declaration this design contradicts is left for the material. A declared
-            // mass that cannot be spread leaves the body's mass unknown: it is left out, never
-            // weighed at its material's density instead.
-            let weighing = match cover {
-                Cover::Mismatch { .. } => weigh(doc, body, UnassignedMaterialMass::DefaultDensity),
-                _ => weigh_covered(doc, &cover, body, UnassignedMaterialMass::DefaultDensity),
-            };
+            // A dynamics model needs a mass: without a material, the default material's density.
+            // A declared mass that cannot be spread, or that linked designs disagree on, leaves the
+            // body's mass unknown: it is left out, never weighed at its material's density instead.
+            let weighing = weigh_covered(doc, &cover, body, UnassignedMaterialMass::DefaultDensity);
             let weighs_at = if weighing.status == MassStatus::Unknown { None } else { Some(weighing.density.unwrap_or(DEFAULT_DENSITY)) };
             let mut entry = BodyMassEntry {
                 name: body.name.clone(),
@@ -525,7 +523,8 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
                     }
                     parts.push(part);
                     entry.mass_kg = Some(mass);
-                } else {
+                } else if !matches!(cover, Cover::Mismatch { .. }) {
+                    // A contradicted one's own warning says why.
                     warnings.push(format!(
                         "body `{}`: the declared mass that covers it cannot be spread over it, so its mass is unknown: it is left out",
                         body.name

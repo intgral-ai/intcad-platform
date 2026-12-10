@@ -891,3 +891,204 @@ fn a_linked_body_removed_here_leaves_the_others_their_own_properties() {
     assert_eq!(s.doc.materials.get("HeavyBody").map(String::as_str), Some("Steel"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The placement of the component `Linked` in an `assembly.mass_properties` reply.
+fn linked(r: &Value) -> Value {
+    let placed = r["occurrences"].as_array().unwrap().iter().find(|o| o["name"].as_str().is_some_and(|n| n.starts_with("Linked")));
+    placed.unwrap_or_else(|| panic!("no linked placement: {r}")).clone()
+}
+
+/// What a URDF's links weigh, in grams: those with a mass of their own, not the token a simulator
+/// needs of one without.
+fn link_masses(p: &solidcraft_io::UrdfPackage) -> Vec<f64> {
+    p.model.links.iter().filter_map(|l| l.inertial.map(|i| i.mass * 1000.0)).filter(|grams| *grams > 0.01).collect()
+}
+
+/// Two designs that declare one standard size at different masses disagree for every design above
+/// them, however many links up: the screw's mass is unknown there too, in the bill of materials,
+/// the properties, the assembly's mass properties and the URDF, each naming both values and the
+/// designs they are from, though the screw has a material that could weigh it. When the two agree
+/// (before, and again after Update Links) every design weighs both screws as declared, with no
+/// warning. A design that buys the part between them weighs that part's own declared mass.
+#[test]
+fn a_disagreement_between_linked_designs_is_known_in_every_design_above_them() {
+    let dir = folder("declared-mass-above");
+    let screw = |s: &mut Session, x: i32, mass: f64| {
+        let r = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [x, 0, 0]}));
+        run(s, "component.mass.set", json!({"component": r["component"], "mass_g": mass, "source": "catalogue"}));
+        r["component"].clone()
+    };
+    let mut child = Session::default();
+    let theirs = screw(&mut child, 0, 3.0);
+    run(&mut child, "component.material.set", json!({"component": theirs, "material": "Steel"}));
+    run(&mut child, "file.save", json!({"path": dir.join("child.solidcraft")}));
+    let mut middle = Session::default();
+    run(&mut middle, "component.insert_design", json!({"path": dir.join("child.solidcraft"), "name": "Linked"}));
+    let own = screw(&mut middle, 100, 3.0);
+    run(&mut middle, "component.mass.set", json!({"component": "root", "mass_g": 40, "source": "module datasheet"}));
+    run(&mut middle, "file.save", json!({"path": dir.join("middle.solidcraft")}));
+    // Each design above links the one below it and nothing else.
+    let mut above: Vec<(&str, Session)> = Vec::new();
+    for (name, below) in [("top", "middle"), ("over", "top")] {
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": dir.join(format!("{below}.solidcraft")), "name": "Linked"}));
+        run(&mut s, "file.save", json!({"path": dir.join(format!("{name}.solidcraft"))}));
+        above.push((name, s));
+    }
+    let coded = |list: &Value| -> Vec<String> {
+        let list = list.as_array().cloned().unwrap_or_default();
+        list.iter().filter_map(Value::as_str).filter(|w| w.starts_with("mass_")).map(str::to_string).collect()
+    };
+    for (step, mass) in [("agree", 3.0), ("disagree", 3.1), ("agree again", 3.0)] {
+        run(&mut middle, "component.mass.set", json!({"component": own, "mass_g": mass, "source": "catalogue"}));
+        run(&mut middle, "file.save", json!({}));
+        for (name, s) in &mut above {
+            let at = format!("{step}, {name}");
+            run(s, "component.update_links", json!({}));
+            run(s, "file.save", json!({}));
+            let mut cold = Session::default();
+            run(&mut cold, "doc.open", json!({"path": dir.join(format!("{name}.solidcraft"))}));
+            for s in [s, &mut cold] {
+                let bom = run(s, "assembly.bom", json!({}));
+                let properties = run(s, "component.properties", json!({"component": "root"}));
+                let dynamics = run(s, "assembly.mass_properties", json!({}));
+                let placed = linked(&dynamics);
+                let options = solidcraft_io::urdf::UrdfOptions::default();
+                let urdf = solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+                let carried: f64 = link_masses(&urdf).iter().sum();
+                let row = &bom["rows"][0];
+                let codes: Vec<&str> =
+                    bom["warnings"].as_array().unwrap().iter().filter_map(|w| w["code"].as_str()).filter(|c| c.starts_with("mass_")).collect();
+                let said = [coded(&properties["warnings"]), coded(&dynamics["warnings"]), coded(&json!(urdf.warnings))];
+                if step == "disagree" {
+                    assert_eq!(
+                        (&row["mass_g"], &row["mass_status"], &bom["total_mass_g"]),
+                        (&Value::Null, &json!("unknown"), &Value::Null),
+                        "{at}: {bom}"
+                    );
+                    assert_eq!(codes, ["mass_declared_mismatch"], "{at}: {bom}");
+                    let detail =
+                        bom["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "mass_declared_mismatch").unwrap()["details"].to_string();
+                    assert_eq!(
+                        (&properties["total"]["mass_g"], &properties["total"]["mass_status"]),
+                        (&Value::Null, &json!("unknown")),
+                        "{at}: {properties}"
+                    );
+                    assert_eq!(placed["mass_status"], "unknown", "{at}: {dynamics}");
+                    let bodies = placed["bodies"].as_array().unwrap();
+                    assert_eq!(bodies.iter().filter(|b| b["mass_kg"].is_null() && b["mass_status"] == "unknown").count(), 1, "{at}: {dynamics}");
+                    assert!((carried - 3.1).abs() < 1e-6, "{at}: the links carry {carried} g, the middle design's own screw's 3.1 g only");
+                    for text in said.iter().map(|w| w.join("\n")).chain([detail]) {
+                        for words in ["M5", "at 3 g", "at 3.1 g", "child.solidcraft", "middle.solidcraft"] {
+                            assert!(text.contains(words), "{at}: `{words}` in {text}");
+                        }
+                        assert!(!text.contains(" here"), "{at}: this design declares neither: {text}");
+                    }
+                    assert!(said.iter().all(|w| w.len() == 1), "{at}: once each: {said:?}");
+                } else {
+                    assert!((row["mass_g"].as_f64().unwrap_or(f64::NAN) - 6.0).abs() < 1e-6 && row["mass_status"] == "declared", "{at}: {bom}");
+                    assert!((properties["total"]["mass_g"].as_f64().unwrap_or(f64::NAN) - 6.0).abs() < 1e-6, "{at}: {properties}");
+                    assert!((placed["mass"]["mass_kg"].as_f64().unwrap_or(f64::NAN) - 0.006).abs() < 1e-9, "{at}: {dynamics}");
+                    assert!((carried - 6.0).abs() < 1e-6, "{at}: the links carry {carried} g");
+                    assert!(codes.is_empty() && said.iter().all(Vec::is_empty), "{at}: {codes:?} {said:?}");
+                }
+            }
+        }
+        if step == "disagree" {
+            let (_, top) = &mut above[0];
+            run(top, "component.metadata.set", json!({"component": "Linked", "bom_type": "purchased"}));
+            let bom = run(top, "assembly.bom", json!({}));
+            assert_eq!((bom["rows"][0]["mass_g"].as_f64(), &bom["rows"][0]["mass_status"]), (Some(40.0), &json!("declared")), "{bom}");
+            assert!(!bom.to_string().contains("mass_declared_mismatch"), "{bom}");
+            run(top, "edit.undo", json!({}));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design that declares nothing itself hands on what it links as it is: each placement of the
+/// linked part weighs its declared mass in every design above, and where a design further up
+/// declares the size at another value, the warnings there and above name the design the first value
+/// is declared in, not the one it came through.
+#[test]
+fn a_silent_design_between_hands_on_each_placements_mass_and_where_it_is_declared() {
+    let dir = folder("declared-mass-between");
+    let screw = |s: &mut Session, mass: f64| {
+        let r = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20}));
+        run(s, "component.mass.set", json!({"component": r["component"], "mass_g": mass, "source": "catalogue"}));
+    };
+    let mut child = Session::default();
+    screw(&mut child, 3.0);
+    // A bought kit of two bodies, one three times the other, declared at 2 g together.
+    let kit = run(&mut child, "component.create", json!({"name": "Kit"}))["component"].clone();
+    for (x, height) in [(100, 5), (120, 15)] {
+        run(&mut child, "solid.box", json!({"length": 10, "width": 10, "height": height, "corner": [x, 0, 0]}));
+    }
+    run(&mut child, "component.activate", json!({"component": 0}));
+    run(&mut child, "component.metadata.set", json!({"component": kit, "bom_type": "purchased"}));
+    run(&mut child, "component.mass.set", json!({"component": kit, "mass_g": 2, "source": "weighed"}));
+    run(&mut child, "file.save", json!({"path": dir.join("child.solidcraft")}));
+    let mut designs: Vec<Session> = Vec::new();
+    for (name, below) in [("quiet", "child"), ("top", "quiet"), ("over", "top")] {
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": dir.join(format!("{below}.solidcraft")), "name": "Linked"}));
+        if name == "quiet" {
+            run(&mut s, "occurrence.copy", json!({"component": "Linked", "translate": [50, 0, 0]}));
+        }
+        run(&mut s, "file.save", json!({"path": dir.join(format!("{name}.solidcraft"))}));
+        let bom = run(&mut s, "assembly.bom", json!({}));
+        assert_eq!((bom["total_mass_g"].as_f64().map(f64::round), &bom["rows"][0]["mass_status"]), (Some(10.0), &json!("declared")), "{name}: {bom}");
+        let dynamics = run(&mut s, "assembly.mass_properties", json!({}));
+        let bodies = dynamics["occurrences"].as_array().unwrap().iter().flat_map(|o| o["bodies"].as_array().unwrap());
+        let mut grams: Vec<f64> = bodies.map(|b| b["mass_kg"].as_f64().unwrap_or(f64::NAN) * 1000.0).collect();
+        grams.sort_by(f64::total_cmp);
+        let each = [0.5, 0.5, 1.5, 1.5, 3.0, 3.0];
+        assert!(grams.len() == each.len() && grams.iter().zip(each).all(|(g, e)| (g - e).abs() < 1e-6), "{name}: {grams:?}");
+        designs.push(s);
+    }
+    let [_, top, over] = designs.as_mut_slice() else { panic!("three designs") };
+    screw(top, 3.1);
+    run(top, "file.save", json!({}));
+    run(over, "component.update_links", json!({}));
+    for (s, theirs) in [(top, "at 3.1 g here"), (over, "at 3.1 g in `top.solidcraft`")] {
+        let bom = run(s, "assembly.bom", json!({}));
+        let warning = bom["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "mass_declared_mismatch");
+        let details = warning.unwrap_or_else(|| panic!("no mismatch: {bom}"))["details"].to_string();
+        assert!(details.contains("at 3 g in `child.solidcraft`") && details.contains(theirs) && !details.contains("quiet"), "{details}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Where this design itself contradicts a linked design's declared mass, the screw's mass is
+/// unknown in the assembly's mass properties and the URDF as in the bill of materials: it is left
+/// out, never weighed by its material beside a warning that says its mass is unknown.
+#[test]
+fn a_contradicted_declared_mass_is_left_out_of_dynamics() {
+    let dir = folder("declared-mass-dynamics");
+    let insert = |s: &mut Session, mass: i32| {
+        let r = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20}));
+        run(s, "component.mass.set", json!({"component": r["component"], "mass_g": mass, "source": "catalogue"}));
+        r["component"].clone()
+    };
+    let mut sub = Session::default();
+    let theirs = insert(&mut sub, 4);
+    run(&mut sub, "component.material.set", json!({"component": theirs, "material": "Steel"}));
+    run(&mut sub, "file.save", json!({"path": dir.join("sub.solidcraft")}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": dir.join("sub.solidcraft"), "name": "Linked"}));
+    insert(&mut s, 5);
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let linked = linked(&r);
+    assert_eq!((&linked["mass"], &linked["mass_status"]), (&Value::Null, &json!("unknown")), "{r}");
+    assert_eq!((&linked["bodies"][0]["mass_kg"], &linked["bodies"][0]["mass_status"]), (&Value::Null, &json!("unknown")), "{r}");
+    assert_eq!((&r["assumed_material"], &r["not_in_dynamics"]), (&json!([]), &json!([])), "{r}");
+    let about: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("unknown")).collect();
+    assert!(about.len() == 1 && about[0].starts_with("mass_declared_mismatch") && about[0].contains("at 5 g here"), "once, with why: {r}");
+    let options = solidcraft_io::urdf::UrdfOptions::default();
+    let urdf = solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    let carried = link_masses(&urdf);
+    assert!(carried.len() == 1 && (carried[0] - 5.0).abs() < 1e-6, "only this design's own screw has a mass: {carried:?}");
+    let about: Vec<&String> = urdf.warnings.iter().filter(|w| w.contains("unknown")).collect();
+    assert!(about.len() == 1 && about[0].starts_with("mass_declared_mismatch"), "once, with why: {:?}", urdf.warnings);
+    let _ = std::fs::remove_dir_all(dir);
+}
