@@ -40,6 +40,10 @@
 //! everything below it, so a declared value inside it is not counted again
 //! (`mass_declared_nested`). Two bought parts with one part number are one part only with equal
 //! declared masses.
+//!
+//! `file.export_release` (`release.rs`) writes a release package from these rows: a folder with
+//! each made part's STEP file and flat patterns, the lists with each row's `files`, and a
+//! manifest, so a shop can quote every made part without opening the design.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -60,7 +64,7 @@ use super::mass_properties::weigh_covered;
 use crate::params::{bad, str_};
 use crate::schema::bom::{
     AdoptPropertyParams, Bom, BomChild, BomConflict, BomParams, BomRow, BomWarning, BomWarningCode, DeclaredMassParams, DeclaredMassReply, MakeOrBuy,
-    MaterialStatus, PartMaterial, PartMaterialParams,
+    MaterialStatus, PartMaterial, PartMaterialParams, Release, ReleaseParams,
 };
 use crate::schema::mass_properties::MassStatus;
 use crate::schema::{TypedContract, output_schema_for};
@@ -70,11 +74,14 @@ use crate::{EngineError, Result, Session};
 mod declared_mass;
 #[path = "part_material.rs"]
 mod part_material;
+#[path = "release.rs"]
+mod release;
 
 const BOM_CONTRACT: TypedContract<BomParams> = TypedContract::new();
 const DECLARED_MASS_CONTRACT: TypedContract<DeclaredMassParams> = TypedContract::new();
 const PART_MATERIAL_CONTRACT: TypedContract<PartMaterialParams> = TypedContract::new();
 const ADOPT_PROPERTY_CONTRACT: TypedContract<AdoptPropertyParams> = TypedContract::new();
+const RELEASE_CONTRACT: TypedContract<ReleaseParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.metadata", "Part Properties", read).icon("settings").noundo().doc_only().params(
@@ -162,7 +169,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          thickness_mm (sheet metal, `; ` between), finish (process and finish: the part property, else a free property of that \
          name), mass_g (one unit; null when unknown or no closed body), mass_status (measured|declared: a bought part's declared \
          mass, which covers everything below it|assumed|unknown|not_applicable), mass_source (where its declared masses came from; \
-         JSON only, not a CSV column), bom_type, files (empty), components, \
+         JSON only, not a CSV column), bom_type, files (empty here; a release package's files, see file.export_release), components, \
          properties, children?: [{…, unit, make_or_buy}]}] sorted by part number with digits read as numbers (PN-2 before PN-10), \
          total_occurrences (children included), total_mass_g (rows' mass × count; null when a row is unknown), known_mass_g, \
          unknown_mass_rows: [item], conflicts: [{part_number, rows: [item], children?: [item], components, differs: \
@@ -180,6 +187,34 @@ pub static COMMANDS: &[CommandSpec] = &[
          declared masses (else differs has mass). A row that stands for a subassembly (top level, folded, purchased or inseparable) weighs every body below it, \
          known as its least known body. The CSV starts with a UTF-8 byte order mark and has every column, today's six first, then \
          prop:<name> per free property; a field that starts with =, +, -, @, a tab or a carriage return is written after a '",
+        ),
+    CommandSpec::new("file.export_release", "Export Release Package", crate::checked!("file.export_release", release::export))
+        .icon("export")
+        .noundo()
+        .contract(&RELEASE_CONTRACT)
+        .output(output_schema_for::<Release>)
+        .params(
+            "path: the folder to write (made when missing; the folder above it must exist). Writes a release package, what a shop \
+             quotes every made part from without opening the design: one STEP file per made part with the part in its own frame \
+             wherever it is placed (<part number>[_<revision>].step; the definition's name without a part number), one flat pattern \
+             DXF per sheet metal body of a made part as sheet.export_dxf writes it (<part number>[_<revision>]_<body>.dxf), bom.csv and \
+             bom.json as assembly.bom writes them with each row's files in files, and manifest.json (format release_package, \
+             version, ready, not_ready, design: {file, sha256 of the saved file read back}, files: [{name, sha256, bytes, row}], \
+             not_written, warnings: every warning of the bill of materials). Bought parts get no files. In names / \\ : * ? \" < > \
+             | ; ~, white space and control characters become _, leading and trailing dots go, a Windows device name gets a _, and \
+             no two names differ only in case: rows that would share one get _item<item>, two flat patterns of one part _<n>. A \
+             package that is not ready is written all the same: not_ready: [{code: part_number_conflict|material_not_graded (a made \
+             part's material_status is not grade)|step_not_written (a mesh body, which STEP can't hold)|body_not_closed (an open \
+             surface in a made part, which gets no STEP file; a part without any body needs none, nor a finish or a process)|\
+             flat_pattern_not_written (a feature that is not sheet metal changed the body, or it is in the linked design the body comes from)|finish_missing|\
+             process_missing|feature_failed|timeline_rolled_back|unsaved_changes|never_saved (no design digest)|\
+             design_file_unreadable|design_file_changed (written again since this design was read or saved), rows: [item], bodies, \
+             details?}]. The folder changes all at once or not at all: an earlier package in it (its manifest and the files \
+             that lists) is replaced whole; a folder holding anything else is refused, naming it; a cancel or a failure leaves it \
+             as it was. Any other key is refused at every check level. Opens no dialog → path, ready, not_ready, files: [names], \
+             not_written: [{code, file, row (null for open bodies of the design itself, a subassembly or a phantom, which have no \
+             row), body, feature, design, reason}], design, replaced: [names of the earlier package], \
+             left_behind? (its folder, when it could not be removed), warnings",
         ),
 ];
 
@@ -1518,7 +1553,41 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let root = if p.get("component").is_some_and(|v| !v.is_null()) { component_id(s, p, cmd)? } else { 0 };
     let o = options(p, cmd)?;
     let ix = Index::new(s);
-    let mut counts = counts(&ix, root, o.levels, o.fold, Walk::Listed, cmd)?;
+    let (mut out, _) = build(s, &ix, root, o, cmd)?;
+    if let Some(path) = str_(p, "path") {
+        let format = match str_(p, "format").map(str::to_ascii_lowercase) {
+            Some(f) => f,
+            None if path.to_ascii_lowercase().ends_with(".json") => "json".into(),
+            None if path.to_ascii_lowercase().ends_with(".csv") => "csv".into(),
+            None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
+        };
+        let text = file_text(&out, &format, cmd)?;
+        stopped(cmd)?;
+        solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        out.path = Some(path.to_string());
+        out.format = Some(format);
+    }
+    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The bill of materials as a file's text: `csv` or `json` (the reply's rows, totals, conflicts
+/// and warnings).
+fn file_text(out: &Bom, format: &str, cmd: &str) -> Result<String> {
+    let rows = out.rows.iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<Value>>>()?;
+    match format {
+        "csv" => Ok(csv(&rows, &out.conflicts)),
+        "json" => serde_json::to_string_pretty(&json!({"rows": rows, "total_occurrences": out.total_occurrences, "total_mass_g": out.total_mass_g,
+            "known_mass_g": out.known_mass_g, "unknown_mass_rows": out.unknown_mass_rows, "conflicts": out.conflicts,
+            "warnings": out.warnings}))
+        .map_err(|e| bad(cmd, e.to_string())),
+        other => Err(bad(cmd, format!("unknown format `{other}` (csv or json)"))),
+    }
+}
+
+/// The bill of materials of `root` as `o` asks, with the parts it was worked out from (what each
+/// row's definitions hold, for a release package's files).
+fn build<'a>(s: &'a Session, ix: &'a Index, root: u64, o: Options, cmd: &str) -> Result<(Bom, Parts<'a>)> {
+    let mut counts = counts(ix, root, o.levels, o.fold, Walk::Listed, cmd)?;
     // The design's own bodies are a part too: one row, from the design's properties (#20).
     if root == 0 && ix.owners.contains(&0) {
         counts.insert(0, 1);
@@ -1533,22 +1602,22 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
                 BomType::Inseparable => Walk::Purchased,
                 _ => continue,
             };
-            let kit = self::counts(&ix, *id, Levels::Flat, false, walk, cmd)?;
+            let kit = self::counts(ix, *id, Levels::Flat, false, walk, cmd)?;
             if !kit.is_empty() {
                 kits.insert(*id, kit);
             }
         }
     }
     stopped(cmd)?;
-    let mut parts = Parts::new(s, &ix);
+    let mut parts = Parts::new(s, ix);
     // One part wherever it is: the rows' definitions and their kits' parts with a part number, each
     // by the definition that stands for its part.
     let same = parts.identify(counts.keys().copied().chain(kits.values().flat_map(|k| k.keys().copied())));
     stopped(cmd)?;
-    let alike = alike(&mut parts, &ix, &kits, &same);
+    let alike = alike(&mut parts, ix, &kits, &same);
     stopped(cmd)?;
     let mut total: u64 = 0;
-    let found_rows = rows(s, &ix, &counts, o.group, &kits, &same, &alike);
+    let found_rows = rows(s, ix, &counts, o.group, &kits, &same, &alike);
     let mut rows: Vec<BomRow> = Vec::with_capacity(found_rows.len());
     let mut kit_keys: Vec<String> = Vec::with_capacity(found_rows.len());
     let mut kit_parts: Vec<KitPart> = Vec::new();
@@ -1562,11 +1631,11 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
         stopped(cmd)?;
         let item = i + 1;
         total += r.count;
-        kit_keys.push(kit_key(s, &ix, &r.kit, &same, &alike));
+        kit_keys.push(kit_key(s, ix, &r.kit, &same, &alike));
         let children = if r.kit.is_empty() {
             None
         } else {
-            let kit = self::rows(s, &ix, &r.kit, Group::PartNumber, &BTreeMap::new(), &same, &alike);
+            let kit = self::rows(s, ix, &r.kit, Group::PartNumber, &BTreeMap::new(), &same, &alike);
             let mut children = Vec::with_capacity(kit.len());
             for (j, c) in kit.into_iter().enumerate() {
                 let count = c.count.saturating_mul(r.count);
@@ -1594,7 +1663,7 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(children)
         };
-        let made = parts.made(&ix, o, &r.components, cmd)?;
+        let made = parts.made(ix, o, &r.components, cmd)?;
         let make_or_buy = make_or_buy(s, r.bom_type, &r.components);
         let mut note = |code: BomWarningCode, bodies: Vec<String>| {
             let (w, named) = found.entry(code).or_insert_with(|| {
@@ -1751,7 +1820,7 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     if !known.is_finite() {
         return Err(bad(cmd, "the total mass exceeds the supported numeric range"));
     }
-    let mut out = Bom {
+    let out = Bom {
         component: root,
         levels: if o.levels == Levels::Top { "top" } else { "flat" }.to_string(),
         group_by: vec![if o.group == Group::Definition { "definition" } else { "part_number" }.to_string()],
@@ -1767,28 +1836,7 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     };
-    if let Some(path) = str_(p, "path") {
-        let format = match str_(p, "format").map(str::to_ascii_lowercase) {
-            Some(f) => f,
-            None if path.to_ascii_lowercase().ends_with(".json") => "json".into(),
-            None if path.to_ascii_lowercase().ends_with(".csv") => "csv".into(),
-            None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
-        };
-        let rows = out.rows.iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<Value>>>()?;
-        let text = match format.as_str() {
-            "csv" => csv(&rows, &out.conflicts),
-            "json" => serde_json::to_string_pretty(&json!({"rows": rows, "total_occurrences": total, "total_mass_g": out.total_mass_g,
-                "known_mass_g": out.known_mass_g, "unknown_mass_rows": out.unknown_mass_rows, "conflicts": out.conflicts,
-                "warnings": out.warnings}))
-            .map_err(|e| bad(cmd, e.to_string()))?,
-            other => return Err(bad(cmd, format!("unknown format `{other}` (csv or json)"))),
-        };
-        stopped(cmd)?;
-        solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-        out.path = Some(path.to_string());
-        out.format = Some(format);
-    }
-    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+    Ok((out, parts))
 }
 
 /// Every row counts pieces.

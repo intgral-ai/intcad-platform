@@ -108,6 +108,8 @@ struct SourceProperties {
     declared: Option<CarriedMass>,
     /// The source design's own declared mass (the same for every body).
     root: Option<DeclaredMass>,
+    /// The body is sheet metal there, or in a design that design links.
+    sheet_metal: bool,
 }
 
 /// Which linked bodies share one declared mass: those below one placement of the declaring
@@ -330,6 +332,8 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
     // bodies follow them as they do inside the design (#3330).
     let faces = solidcraft_doc::naming::carried_face_names(&world, &feature.import.bodies);
     let masses = carried_masses(part, &world, shown);
+    let state = part.model.state();
+    let linked_sheets = part.doc.linked_sheet_bodies(&part.model);
     let root = part.doc.declared_mass.clone().filter(DeclaredMass::usable);
     let properties = feature
         .import
@@ -376,7 +380,9 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
                 .filter_map(|(index, look)| names.get(index).map(|name| (name.clone(), look)))
                 .collect();
             let faces = carried.iter().enumerate().filter_map(|(index, name)| authored.get(name).map(|look| (index, look.clone()))).collect();
-            Ok(SourceProperties { material, definition, appearance, faces, declared: masses.get(&source.name).cloned(), root: root.clone() })
+            let sheet_metal = state.sheets.iter().any(|sheet| sheet.body == key) || linked_sheets.contains_key(key);
+            let declared = masses.get(&source.name).cloned();
+            Ok(SourceProperties { material, definition, appearance, faces, declared, root: root.clone(), sheet_metal })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((name, feature, faces, part.doc.metadata.clone(), properties))
@@ -574,6 +580,11 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         if let Some(snapshot) = inherited.get_mut(*slot) {
             *snapshot = next;
         }
+    }
+    // Every body's, one removed here too: a copy made of it may still be.
+    for (snapshot, source) in inherited.iter_mut().zip(sources) {
+        changed |= snapshot.sheet_metal != source.sheet_metal;
+        snapshot.sheet_metal = source.sheet_metal;
     }
     // The source design's own declared mass: what the linked part weighs while it is bought here.
     let root = sources.first().and_then(|p| p.root.clone());

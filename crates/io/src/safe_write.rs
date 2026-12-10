@@ -123,7 +123,7 @@ fn explain_refusal(error: std::io::Error, windows: bool, read_only: bool) -> std
     std::io::Error::new(error.kind(), format!("{why} ({error})"))
 }
 
-fn rename_with_retry(
+pub(crate) fn rename_with_retry(
     mut rename: impl FnMut() -> std::io::Result<()>,
     windows: bool,
     mut wait: impl FnMut(std::time::Duration),
