@@ -504,7 +504,7 @@ fn piece_name(stem: &str, faces: &[&str], tie: Option<&str>) -> String {
 /// tells apart the pieces of the same face that nothing else tells apart
 /// (`F2:top#[F3:side]#2`). A name that cannot be read is taken as it is: a hostile name never
 /// panics.
-fn split_piece(name: &str) -> (String, Vec<String>, Option<String>) {
+pub(crate) fn split_piece(name: &str) -> (String, Vec<String>, Option<String>) {
     let (stem, around) = match crate::piece_names::piece_parts(name) {
         Some((stem, around)) => (stem.to_string(), around.iter().map(|face| face.to_string()).collect()),
         None => (name.to_string(), Vec::new()),

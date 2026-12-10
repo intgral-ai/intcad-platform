@@ -270,7 +270,7 @@ pub(super) fn bspline_curve_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<
 
 /// The `SmBSplineSurface` part of a surface that is one (`IsKindOf(SmBSplineSurface_TYPE)`), its
 /// NURB made first (`GetOrCreateGwNurbPointer`); `None` for the other kinds.
-fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Option<&'s BSplineSurface>> {
+pub(super) fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Option<&'s BSplineSurface>> {
     Ok(match s.kind_with_nurb(k).map_err(sc("SmSurface::GetOrCreateGwNurbPointer"))? {
         SurfaceKind::BSpline(b) => Some(b),
         // A procedural round (solidcore#2274, `fixes.fillet_round_as_definition`) and a Ball corner's
@@ -1977,6 +1977,139 @@ pub(super) fn same_nurbs(a: &NurbSurface, b: &NurbSurface, tol: f64) -> bool {
         && close(fa.r(FACE_NURBS_V_KNOTS), fb.r(FACE_NURBS_V_KNOTS), 1e-12)
         && close(fa.r(FACE_NURBS_WEIGHTS), fb.r(FACE_NURBS_WEIGHTS), 1e-12 * size)
         && close(fa.r(FACE_NURBS_CVS), fb.r(FACE_NURBS_CVS), tol)
+}
+
+/// Most control points of one stored face net `record_torus` will test. A real rounded boss
+/// round has 27 (9 x 3); a larger net is refused before any row scan, allocation or recognition
+/// work.
+const MAX_RECORD_TORUS_CVS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Nets that reached construction (the C-API array conversion) in `record_torus` on this
+    /// thread. Prechecks must refuse before this point.
+    pub(super) static CONSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The torus a stored rational spline matches. SMLib's `IsNurbSurfaceTorus` fit finds the
+/// candidate parameters, then an independently generated canonical torus net from those
+/// parameters must match the stored net under `SameNurbs` at the record's own `tolerance` (the
+/// rule the reader applies when it reads a NURBS face as analytic). This is neither mathematical
+/// identity nor an absolute surface-distance bound: it compares the regenerated control net
+/// within that stored tolerance. The candidate's tested net is not used: the pinned
+/// `found_torus_sphere_keep_tested_nurb` fix makes the candidate keep a copy of the tested net,
+/// so comparing against it would compare the spline with itself. Unclamped nets are refused
+/// before construction (the array conversion would clamp them). The input is never changed; the
+/// face's net alone is read.
+pub(crate) fn record_torus(surface: &solidcore_record::brep::Surface, tolerance: f64) -> Result<Option<crate::RecordTorus>> {
+    let solidcore_record::brep::Surface::RationalSpline { u_knots, v_knots, homogeneous } = surface else { return Ok(None) };
+    let nu = homogeneous.len();
+    let Some(nv) = homogeneous.first().map(Vec::len) else { return Ok(None) };
+    if nu == 0 || nv == 0 || nu.checked_mul(nv).is_none_or(|n| n > MAX_RECORD_TORUS_CVS) {
+        return Ok(None);
+    }
+    if homogeneous.iter().any(|row| row.len() != nv) {
+        return Ok(None);
+    }
+    let (Some(u_degree), Some(v_degree)) = (u_knots.len().checked_sub(nu + 1), v_knots.len().checked_sub(nv + 1)) else { return Ok(None) };
+    if u_degree != 2 || v_degree != 2 {
+        return Ok(None);
+    }
+    if !is_clamped(u_knots, u_degree) || !is_clamped(v_knots, v_degree) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    CONSTRUCTIONS.with(|n| n.set(n.get() + 1));
+    // The verifier's left comparand: the stored net exactly as the record holds it (weighted
+    // homogeneous CVs and knots, no dehomogenize/rehomogenize). `NurbSurface::new` copies them.
+    let mut raw_rows = Vec::with_capacity(nu);
+    for row in homogeneous {
+        let mut raw_row = Vec::with_capacity(nv);
+        for h in row {
+            let w = h[3];
+            if !(w.is_finite() && w != 0.0) {
+                return Ok(None);
+            }
+            raw_row.push(CPoint::new(h[0], h[1], h[2], w));
+        }
+        raw_rows.push(raw_row);
+    }
+    let raw = NurbSurface::new(raw_rows, u_degree, v_degree, u_knots.to_vec(), v_knots.to_vec()).map_err(sc("N_SrfNew"))?;
+    // The fit's spline is separate: the reader's conversion may normalize interior knots.
+    let mut points = Vec::with_capacity(nu * nv);
+    let mut weights = Vec::with_capacity(nu * nv);
+    for row in homogeneous {
+        for h in row {
+            let w = h[3];
+            points.push(Point3::new(h[0] / w, h[1] / w, h[2] / w));
+            weights.push(w);
+        }
+    }
+    let fitted = bspline_surface_from_arrays(&points, &weights, u_knots, v_knots, u_degree, v_degree)?;
+    let mut found = Ok(None);
+    run("RecordTorus", |k| {
+        found = record_torus_in(k, &fitted, &raw, tolerance);
+        Ok(())
+    })?;
+    found
+}
+
+/// The candidate fit and the independent canonical-net check, inside one kernel call.
+fn record_torus_in(k: &Kernel, fitted: &BSplineSurface, raw: &NurbSurface, tolerance: f64) -> Result<Option<crate::RecordTorus>> {
+    let Some(found) = answer(Torus::is_nurb_surface_torus(k, fitted, 1.0)).map_err(sc("SmTorus::IsNurbSurfaceTorus"))?.flatten() else {
+        return Ok(None);
+    };
+    let want = raw;
+    // The canonical torus from the candidate's analytic parameters, over the same analytic domain
+    // and generator, mapped onto the stored net's parameter domain. `Torus::new` builds its own
+    // NURB from the generator; it never copies `want`.
+    let base = found.base();
+    let position = *base.position();
+    let domain = base.step_uv_domain();
+    let (origin, z) = (position.origin(), position.z_axis());
+    // The minor circle's start direction comes from the stored net's own parameter minimum (the
+    // reader derives it the same way), but its NURB is a canonical circle made here, not the
+    // candidate's kept net or its generator: that is what makes the check independent.
+    let min_point = fitted.evaluate_point(fitted.natural_uv_domain().min()).map_err(sc("SmBSplineSurface::EvaluatePoint"))?;
+    let planar = min_point - origin - z * (min_point - origin).dot(z);
+    let start = planar.unitize_or_z();
+    let circle = Ellipse::new_circle(
+        k,
+        origin + found.major_radius() * start,
+        start,
+        z,
+        domain.v_interval(),
+        found.minor_radius(),
+        &EllipseOptions { dim: 3, nurb: None, inside_out: found.inside_out() },
+    )
+    .map_err(sc("SmCircle::NewCircle"))?;
+    let options = TorusOptions { swap_uv: base.swap_uv(), inside_out: found.inside_out(), circle_nurb: Some(Curve::from(circle)) };
+    let mut canonical = Torus::new(k, origin, position.x_axis(), position.y_axis(), domain, found.major_radius(), found.minor_radius(), options)
+        .map_err(sc("SmTorus::New"))?;
+    canonical.reparameterize(k, &fitted.natural_uv_domain()).map_err(sc("SmTorus::Reparameterize"))?;
+    let canonical_surface = Surface::from(canonical);
+    let Some(canonical_net) = bspline_surface_part(k, &canonical_surface)?.and_then(|s| s.gw_nurb()) else { return Ok(None) };
+    // Parameter compatibility is required before the point comparison: same degrees, sizes and
+    // knot counts. `SameNurbs` then checks knots (relative 1e-12), weights (1e-12 * net size) and
+    // Cartesian control points within `tolerance * max(1, |coordinate|)`.
+    if canonical_net.degrees() != want.degrees()
+        || canonical_net.array_sizes() != want.array_sizes()
+        || canonical_net.u_knots().len() != want.u_knots().len()
+        || canonical_net.v_knots().len() != want.v_knots().len()
+    {
+        return Ok(None);
+    }
+    if !same_nurbs(want, canonical_net, tolerance) {
+        return Ok(None);
+    }
+    let position = found.base().position();
+    let (origin, z) = (position.origin(), position.z_axis());
+    Ok(Some(crate::RecordTorus {
+        center: [origin.x, origin.y, origin.z],
+        axis: [z.x, z.y, z.z],
+        major_radius: found.major_radius(),
+        minor_radius: found.minor_radius(),
+    }))
 }
 
 /// `AnalyticOfNurbs`: the analytic surface of kind `ty` SMLib's own test finds in `nurbs`, kept

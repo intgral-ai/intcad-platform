@@ -5,11 +5,14 @@
 //! The body is a 10 mm cube [0, 10]^3 on solidcore; the tools are described as
 //! [`crate::ssi::Surface`] describes them.
 
-use super::split::{split_body, split_body_by_sheet, split_faces};
+use super::split::{edges_on_face, split_body, split_body_by_sheet, split_faces};
 use super::{Body, area, counts, make_box, to_arrays, volume};
 use crate::Error;
 use crate::export::native;
 use crate::ssi::Spec;
+use std::sync::mpsc;
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
 const Y: [f64; 3] = [0.0, 1.0, 0.0];
@@ -312,4 +315,38 @@ fn a_spline_sheet_is_cut_by_strips_inside_it() {
     assert_eq!(made, [1]);
     // Cutting moves no surface: the pieces cover the sheet.
     assert!(rel(area(&cut, 1e-8).unwrap(), whole) < 1e-9);
+}
+
+/// The adapter takes the part lock, clones the curves, releases it, then takes the target lock.
+/// The same body as both operands must therefore return, not deadlock.
+#[test]
+fn edges_on_face_with_the_same_body_does_not_deadlock() {
+    let body = Arc::new(cube());
+    let (tx, rx) = mpsc::channel();
+    let held = body.clone();
+    std::thread::spawn(move || {
+        let r = edges_on_face(&held, &held, 0, &[0], 1.0e-6);
+        let _ = tx.send(r.is_ok() || r.is_err());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(20)).is_ok(), "same-body edges_on_face deadlocked");
+}
+
+/// Two threads classify with reversed operands; the two-phase lock order cannot deadlock.
+#[test]
+fn edges_on_face_with_reversed_operands_does_not_deadlock() {
+    let (a, b) = (Arc::new(cube()), Arc::new(cube()));
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    for (first, second) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+        let (tx, barrier) = (tx.clone(), barrier.clone());
+        std::thread::spawn(move || {
+            barrier.wait();
+            let r = edges_on_face(&first, &second, 0, &[0], 1.0e-6);
+            let _ = tx.send(r.is_ok() || r.is_err());
+        });
+    }
+    drop(tx);
+    for _ in 0..2 {
+        assert!(rx.recv_timeout(Duration::from_secs(20)).is_ok(), "reversed-operand edges_on_face deadlocked");
+    }
 }

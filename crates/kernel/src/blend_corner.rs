@@ -413,35 +413,40 @@ mod tests {
         assert!(fillet_radii(&rounded, &[(seam, 2.0)]).is_err());
     }
 
-    /// A 40 x 80 x 27 box (and the same shelled 1 mm, open at the top) with its bottom edges
-    /// rounded R2 as four separate fillets (mitred at the bottom corners), then one vertical
-    /// edge R2: the same solid whichever of its picks comes first. Horizontal sections: below
-    /// z = r above the bottom, s up, the rectangle moved in by d = r − ρ, ρ = √(r² − (r − s)²),
-    /// with the rounded corner a quarter disc of radius ρ less than its square (the sphere octant
-    /// where the three rounds meet); above, the rectangle less that corner at r. With
-    /// ∫ ρ = π r² / 4, ∫ ρ² = 2 r³ / 3, ∫ d = r² (1 − π/4) and ∫ d² = r³ (5/3 − π/2) over the
-    /// bottom r. The shell's cavity, 38 x 78 x 26, lies clear of both rounds (the bottom round's
+    /// A 40 x 80 x 27 box (also shelled 1 mm, open at the top) and its analytic volume after
+    /// rounding the four bottom edges and `verticals` outer vertical edges at R2. In a horizontal
+    /// section at height s < r above the bottom, the rectangle moves in by d = r − ρ, where
+    /// ρ = √(r² − (r − s)²). Each rounded corner removes the area of a square of side ρ less
+    /// its quarter disc (a sphere octant where three rounds meet). Above r, use ρ = r. Over the
+    /// bottom r, ∫ ρ = π r² / 4, ∫ ρ² = 2 r³ / 3, ∫ d = r² (1 − π/4) and ∫ d² = r³ (5/3 − π/2).
+    /// The shell's cavity, 38 x 78 x 26, lies clear of the rounds (the bottom round's
     /// arc passes 2 − √2 from the outer corner along the diagonal, the cavity's corner 1).
-    #[test]
-    fn issue2422_vertical_after_separate_bottom_rounds() {
+    fn issue2422_fixture(verticals: u32) -> ([(Body, f64); 2], [Vec3; 4]) {
         use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
         let origin = Vec3::new(-5.0, 7.2, -2.0);
         let (l, w, h, r) = (40.0, 80.0, 27.0, 2.0);
         let b = box_solid(origin, origin + Vec3::new(l, w, h)).unwrap();
         let bottom = [Vec3::new(15.0, 7.2, -2.0), Vec3::new(35.0, 47.2, -2.0), Vec3::new(15.0, 87.2, -2.0), Vec3::new(-5.0, 47.2, -2.0)];
-        let spandrel = 1.0 - FRAC_PI_4;
-        let solid = l * w * r - 2.0 * (l + w) * r * r * spandrel + 4.0 * r * r * r * (5.0 / 3.0 - FRAC_PI_2) - spandrel * 2.0 * r * r * r / 3.0
-            + (h - r) * (l * w - spandrel * r * r);
+        let spandrel = 1.0 - FRAC_PI_4; // square minus its quarter disc, per unit side squared
+        let corners = f64::from(verticals) * spandrel;
+        let solid = l * w * r - 2.0 * (l + w) * r * r * spandrel + 4.0 * r * r * r * (5.0 / 3.0 - FRAC_PI_2) - corners * 2.0 * r * r * r / 3.0
+            + (h - r) * (l * w - corners * r * r);
         let cavity = (l - 2.0) * (w - 2.0) * (h - 1.0);
+        let shelled = crate::shell(&b, &[Vec3::new(15.0, 47.2, 25.0)], 1.0).unwrap();
+        ([(b, solid), (shelled, solid - cavity)], bottom)
+    }
+
+    #[test]
+    fn issue2422_vertical_after_separate_bottom_rounds() {
+        let (bases, bottom) = issue2422_fixture(1);
         // The issue has no design attached. Reconstruct its outside corner and bottom mitre,
         // using the reported picks, with and without the open cavity visible in the screenshot.
         let picks = [Vec3::new(-5.0, 87.2, 12.5), Vec3::new(-4.283446394180081, 86.48344639418008, -1.5001085324947512)];
-        for (base, want) in [(b.clone(), solid), (crate::shell(&b, &[Vec3::new(15.0, 47.2, 25.0)], 1.0).unwrap(), solid - cavity)] {
-            // Each fillet with its tangent chain, as the Fillet feature asks for it by default
-            // (tangent propagation).
+        for (base, want) in bases {
+            // Round only the bottom edges so the vertical remains sharp for the final fillet.
             let mut rounded = base;
             for edge in bottom {
-                rounded = fillet(&rounded, &crate::tangent_chain(&rounded, &[edge]).unwrap(), 2.0).unwrap();
+                rounded = fillet(&rounded, &[edge], 2.0).unwrap();
             }
             for selection in [&picks[..1], &picks[..], &[picks[1], picks[0]][..]] {
                 let result = fillet(&rounded, &crate::tangent_chain(&rounded, selection).unwrap(), 2.0).unwrap();
@@ -450,6 +455,51 @@ mod tests {
                 assert_eq!(result.classify_point(Vec3::new(-4.9, 87.1, 10.0)).unwrap(), crate::PointClass::Outside);
                 assert_eq!(result.classify_point(Vec3::new(-4.1, 86.3, 10.0)).unwrap(), crate::PointClass::Inside);
             }
+        }
+    }
+
+    #[test]
+    fn issue2422_default_propagation_rounds_all_vertical_corners() {
+        use solidcore_record::brep::Surface;
+
+        let (bases, bottom) = issue2422_fixture(4);
+        for (base, want) in bases {
+            let mut rounded = base;
+            // With the Fillet feature's default propagation, a bottom edge continues along
+            // the end arc of an earlier round and then up the vertical at that corner.
+            for edge in bottom {
+                rounded = fillet(&rounded, &crate::tangent_chain(&rounded, &[edge]).unwrap(), 2.0).unwrap();
+            }
+            assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+            let faces = Faces::of(&rounded).unwrap();
+            for (x, y, dx, dy) in [(-5.0, 7.2, 1.0, 1.0), (35.0, 7.2, -1.0, 1.0), (35.0, 87.2, -1.0, -1.0), (-5.0, 87.2, 1.0, -1.0)] {
+                let center = Vec3::new(x + 2.0 * dx, y + 2.0 * dy, 0.0);
+                let tol = 1e-6;
+                let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                for (f, face) in faces.rec.faces.iter().enumerate() {
+                    let Surface::Cylinder { frame, radius } = &face.surface else { continue };
+                    let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+                    if (*radius - 2.0).abs() >= tol || axis.x.hypot(axis.y) >= tol || axis.z.abs() < 1.0 - tol {
+                        continue;
+                    }
+                    let origin = Vec3::from(frame.origin);
+                    if (origin - axis * (origin.z / axis.z)).dist(center) >= tol {
+                        continue;
+                    }
+                    for (a, b) in faces.uses(f).filter_map(|u| faces.ends(u.edge as usize)) {
+                        z_min = z_min.min(a.z).min(b.z);
+                        z_max = z_max.max(a.z).max(b.z);
+                    }
+                }
+                assert!(z_min.is_finite(), "no vertical R2 cylinder at ({x}, {y})");
+                assert!(z_min.abs() < tol && (z_max - 25.0).abs() < tol, "cylinder at ({x}, {y}) spans z={z_min}…{z_max}");
+                let near = Vec3::new(x + 0.1 * dx, y + 0.1 * dy, 10.0);
+                let far = Vec3::new(x + 0.9 * dx, y + 0.9 * dy, 10.0);
+                assert_eq!(rounded.classify_point(near).unwrap(), crate::PointClass::Outside, "{near:?}");
+                assert_eq!(rounded.classify_point(far).unwrap(), crate::PointClass::Inside, "{far:?}");
+            }
+            let got = crate::measure_mass(&rounded).unwrap().volume;
+            assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
         }
     }
 

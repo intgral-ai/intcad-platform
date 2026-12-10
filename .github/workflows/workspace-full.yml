@@ -1,0 +1,1059 @@
+name: Platform full workspace suite
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-workspace-full-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  workspace:
+    name: Full workspace (${{ matrix.target }})
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'full-workspace')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_TERM_COLOR: never
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # The gate replays the committed regression seeds and the fixed cases only.
+      # Random property inputs are not drawn here (maintainer decision). Upstream
+      # SolidCraft excludes `boolean_props` from its default CI test selection and
+      # runs it with `PROPTEST_CASES=32` in its scheduled or manually dispatched
+      # `property-tests` job.
+      PROPTEST_CASES: '0'
+    steps:
+      - name: Enable long Windows paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Record the candidate, runner and toolchain
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$HEAD_SHA" || {
+            echo "::error::checked out $actual, expected $HEAD_SHA"
+            exit 1
+          }
+          work_dir="${RUNNER_TEMP//\\//}/workspace-full"
+          mkdir -p "$work_dir"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            target_dir='C:/ci-target'
+          else
+            target_dir="$work_dir/target"
+          fi
+          mkdir -p "$target_dir"
+          {
+            echo "WORK_DIR=$work_dir"
+            echo "LOG_PATH=$work_dir/workspace-full.log"
+            echo "CARGO_TARGET_DIR=$target_dir"
+          } >> "$GITHUB_ENV"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          test -f tests/KNOWN_FAILING_TESTS || {
+            echo "::error::tests/KNOWN_FAILING_TESTS is missing"
+            exit 1
+          }
+          ledger_count=$("$python_bin" -B scripts/workspace_full.py ledger-count --ledger tests/KNOWN_FAILING_TESTS)
+          ledger_nonempty=0
+          if [ "$ledger_count" -gt 0 ]; then
+            ledger_nonempty=1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            ledger_sha=$(sha256sum tests/KNOWN_FAILING_TESTS | cut -d' ' -f1)
+          else
+            ledger_sha=$(shasum -a 256 tests/KNOWN_FAILING_TESTS | cut -d' ' -f1)
+          fi
+          printf '%s\n' "$ledger_sha" > "$work_dir/ledger.sha256"
+          printf '%s\n' "$ledger_count" > "$work_dir/ledger.count"
+          printf 'ledger_count=%s\nledger_sha256=%s\n' "$ledger_count" "$ledger_sha" > "$work_dir/ledger-context.log"
+          {
+            echo "LEDGER_COUNT=$ledger_count"
+            echo "LEDGER_NONEMPTY=$ledger_nonempty"
+          } >> "$GITHUB_ENV"
+          {
+            echo "head_sha=$actual"
+            echo "runner_label=${{ matrix.runner }}"
+            echo "runner_os=$RUNNER_OS"
+            echo "runner_arch=$RUNNER_ARCH"
+            echo "image_os=${ImageOS:-unknown}"
+            echo "image_version=${ImageVersion:-unknown}"
+            echo "cargo_target_dir=$target_dir"
+            echo "proptest_cases=${PROPTEST_CASES:-unset}"
+            git rev-parse HEAD
+            git --version
+            rustc -Vv
+            cargo -V
+            uname -a || true
+            nproc || sysctl -n hw.ncpu || true
+          } | tee "$work_dir/context.log"
+          {
+            printf 'disk before fetch\n'
+            df -h "$work_dir" "$target_dir" || true
+            du -sh "$target_dir" || true
+          } > "$work_dir/disk.log" 2>&1
+      - name: Start the macOS crash-report window
+        if: ${{ runner.os == 'macOS' }}
+        continue-on-error: true
+        run: touch "$WORK_DIR/crash-epoch.marker" || true
+      - name: Fetch locked dependencies
+        env:
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked 2>&1 | tee "$WORK_DIR/fetch.log"
+      - name: Build the workspace test targets without running
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          build_start=$(date -u +%s)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          test "$host" = "$NATIVE_TARGET" || {
+            echo "::error::rustc host $host does not match $NATIVE_TARGET"
+            exit 1
+          }
+          free_kb=$(df -Pk "$CARGO_TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
+          printf 'host=%s\npre_test_free_kb=%s\n' "$host" "$free_kb" | tee "$WORK_DIR/build-context.log"
+          set +e
+          cargo test --locked --offline --profile ci --target "$NATIVE_TARGET" --workspace --no-run \
+            --message-format=json > "$WORK_DIR/build.jsonl" 2> "$WORK_DIR/build.log"
+          build_rc=$?
+          cargo metadata --locked --offline --format-version 1 --no-deps \
+            > "$WORK_DIR/metadata.json" 2>> "$WORK_DIR/build.log"
+          metadata_rc=$?
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          sysroot=$(rustc --print sysroot)
+          host_libdir=$(rustc --print target-libdir)
+          target_libdir=$(rustc --target "$NATIVE_TARGET" --print target-libdir)
+          cargo_path=$(rustup which cargo)
+          rustc_path=$(rustup which rustc)
+          rustc_version=$(rustc -Vv | sed -n '1p')
+          cargo_version=$(cargo -V)
+          "$python_bin" -B scripts/workspace_full.py toolchain \
+            --head-sha "$HEAD_SHA" \
+            --target "$NATIVE_TARGET" \
+            --host "$host" \
+            --profile ci \
+            --target-dir "$CARGO_TARGET_DIR" \
+            --sysroot "$sysroot" \
+            --host-libdir "$host_libdir" \
+            --target-libdir "$target_libdir" \
+            --cargo-path "$cargo_path" \
+            --rustc-path "$rustc_path" \
+            --rustc-version "$rustc_version" \
+            --cargo-version "$cargo_version" \
+            --output "$WORK_DIR/toolchain.json" > "$WORK_DIR/toolchain.log" 2>&1
+          toolchain_rc=$?
+          "$python_bin" -B scripts/workspace_full.py inventory \
+            --build-jsonl "$WORK_DIR/build.jsonl" \
+            --metadata "$WORK_DIR/metadata.json" \
+            --head-sha "$HEAD_SHA" \
+            --target "$NATIVE_TARGET" \
+            --target-dir "$CARGO_TARGET_DIR" \
+            --host "$host" \
+            --profile ci \
+            --output "$WORK_DIR/inventory.json" > "$WORK_DIR/inventory.log" 2>&1
+          inventory_rc=$?
+          "$python_bin" -B scripts/workspace_full.py native-evidence \
+            --build-jsonl "$WORK_DIR/build.jsonl" \
+            --output "$WORK_DIR/native-evidence.json" > "$WORK_DIR/native-evidence.log" 2>&1
+          evidence_rc=$?
+          set -e
+          {
+            printf 'disk after build\n'
+            df -h "$WORK_DIR" "$CARGO_TARGET_DIR" || true
+            du -sh "$CARGO_TARGET_DIR" || true
+          } >> "$WORK_DIR/disk.log" 2>&1
+          build_status=0
+          if (( build_rc != 0 || metadata_rc != 0 || toolchain_rc != 0 || inventory_rc != 0 || evidence_rc != 0 )); then
+            build_status=1
+          fi
+          build_end=$(date -u +%s)
+          printf 'phase=build start=%s end=%s exit=%s\n' \
+            "$build_start" "$build_end" "$build_status" >> "$WORK_DIR/timings.log"
+          if (( build_status != 0 )); then
+            exit 1
+          fi
+      - name: List the tests in every built executable
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          bash scripts/workspace_timed.sh L "$WORK_DIR/timings.log" -- \
+            "$python_bin" -B scripts/workspace_full.py list-tests \
+            --inventory "$WORK_DIR/inventory.json" \
+            --metadata "$WORK_DIR/metadata.json" \
+            --toolchain "$WORK_DIR/toolchain.json" \
+            --output "$WORK_DIR/tests-list.json" \
+            --log "$WORK_DIR/tests-list.log"
+      - name: Run the unfiltered suite (known-failing tests are enforced)
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash scripts/workspace_timed.sh U "$WORK_DIR/timings.log" -- \
+            bash --noprofile --norc -e -o pipefail scripts/workspace_full_run.sh \
+            "$NATIVE_TARGET" "$LOG_PATH" "$WORK_DIR" --allow-cargo-failure
+      - name: Re-hash the built executables before the complement run
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py verify-binaries \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --output "$WORK_DIR/binaries-before-k.json"
+      - name: Run the suite without the known-failing tests
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bash scripts/workspace_timed.sh K "$WORK_DIR/timings.log" -- \
+            bash scripts/workspace_complement_run.sh \
+            "$NATIVE_TARGET" "$WORK_DIR" tests/KNOWN_FAILING_TESTS \
+            "$WORK_DIR/complement.log"
+      - name: Re-hash the built executables before the direct failure runs
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py verify-binaries \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --output "$WORK_DIR/binaries-before-f.json"
+      - name: Run each known-failing test alone and record its exit code
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          bash scripts/workspace_timed.sh F "$WORK_DIR/timings.log" -- \
+            "$python_bin" -B scripts/workspace_full.py run-failures \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --metadata "$WORK_DIR/metadata.json" \
+            --toolchain "$WORK_DIR/toolchain.json" \
+            --ledger tests/KNOWN_FAILING_TESTS \
+            --output-dir "$WORK_DIR/failures" \
+            --summary "$WORK_DIR/ledger-failures.json"
+      - name: Re-hash the built executables after the direct failure runs
+        if: ${{ env.LEDGER_NONEMPTY == '1' }}
+        run: |
+          set -euo pipefail
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py verify-binaries \
+            --inventory "$WORK_DIR/inventory.json" \
+            --tests-list "$WORK_DIR/tests-list.json" \
+            --output "$WORK_DIR/binaries-after-f.json"
+      - name: Enforce the known-failing tests and the complement run
+        if: ${{ always() }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          mkdir -p "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          bash scripts/workspace_timed.sh evaluate "$work_dir/timings.log" -- \
+            "$python_bin" -B scripts/workspace_full.py evaluate \
+            --work-dir "$work_dir" \
+            --ledger tests/KNOWN_FAILING_TESTS \
+            --target "$NATIVE_TARGET" \
+            --head-sha "$HEAD_SHA" \
+            --output "$work_dir/evaluation.json"
+      - name: Record the run timings
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          mkdir -p "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py timings \
+            --timings "$work_dir/timings.log" \
+            --failures "$work_dir/ledger-failures.json" \
+            --output "$work_dir/timings.json" \
+            --step-summary "${GITHUB_STEP_SUMMARY:-}"
+      - name: Summarize the run
+        if: ${{ always() }}
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          mkdir -p "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_full.py summary \
+            --log "$work_dir/workspace-full.log" \
+            --cargo-exit-file "$work_dir/cargo.exit" \
+            --output "$work_dir/summary.json" \
+            --head-sha "$HEAD_SHA" \
+            --target "$NATIVE_TARGET" \
+            --runner-label "$RUNNER_LABEL" \
+            --step-summary "${GITHUB_STEP_SUMMARY:-}"
+          {
+            printf 'disk after tests\n'
+            df -h "$work_dir" "${CARGO_TARGET_DIR:-$work_dir}" || true
+            du -sh "${CARGO_TARGET_DIR:-$work_dir}" || true
+          } >> "$work_dir/disk.log" 2>&1
+      - name: Upload the workspace log and evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-full-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/workspace-full/workspace-full.log
+            ${{ runner.temp }}/workspace-full/log.evidence
+            ${{ runner.temp }}/workspace-full/cargo.exit
+            ${{ runner.temp }}/workspace-full/summary.json
+            ${{ runner.temp }}/workspace-full/inventory.json
+            ${{ runner.temp }}/workspace-full/metadata.json
+            ${{ runner.temp }}/workspace-full/toolchain.json
+            ${{ runner.temp }}/workspace-full/toolchain.log
+            ${{ runner.temp }}/workspace-full/native-evidence.json
+            ${{ runner.temp }}/workspace-full/native-evidence.log
+            ${{ runner.temp }}/workspace-full/inventory.log
+            ${{ runner.temp }}/workspace-full/context.log
+            ${{ runner.temp }}/workspace-full/build-context.log
+            ${{ runner.temp }}/workspace-full/build.log
+            ${{ runner.temp }}/workspace-full/fetch.log
+            ${{ runner.temp }}/workspace-full/disk.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the known-failing ledger artifacts
+        if: ${{ always() && env.LEDGER_NONEMPTY == '1' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-ledger-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/workspace-full/tests-list.json
+            ${{ runner.temp }}/workspace-full/tests-list.log
+            ${{ runner.temp }}/workspace-full/complement.log
+            ${{ runner.temp }}/workspace-full/complement.exit
+            ${{ runner.temp }}/workspace-full/complement.evidence
+            ${{ runner.temp }}/workspace-full/ledger.sha256
+            ${{ runner.temp }}/workspace-full/ledger.count
+            ${{ runner.temp }}/workspace-full/ledger-context.log
+            ${{ runner.temp }}/workspace-full/skip-paths.txt
+            ${{ runner.temp }}/workspace-full/complement.argv.json
+            ${{ runner.temp }}/workspace-full/binaries-before-k.json
+            ${{ runner.temp }}/workspace-full/binaries-before-f.json
+            ${{ runner.temp }}/workspace-full/binaries-after-f.json
+            ${{ runner.temp }}/workspace-full/ledger-failures.json
+            ${{ runner.temp }}/workspace-full/evaluation.json
+            ${{ runner.temp }}/workspace-full/timings.log
+            ${{ runner.temp }}/workspace-full/timings.json
+            ${{ runner.temp }}/workspace-full/failures/*.json
+            ${{ runner.temp }}/workspace-full/failures/*.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Collect OS crash reports
+        if: ${{ always() && runner.os == 'macOS' }}
+        continue-on-error: true
+        run: |
+          set +e
+          work_dir="${WORK_DIR:-${RUNNER_TEMP//\\//}/workspace-full}"
+          crash_dir="$work_dir/crash-reports"
+          marker="$work_dir/crash-epoch.marker"
+          inventory="$work_dir/inventory.json"
+          tests_list="$work_dir/tests-list.json"
+          target_dir="${CARGO_TARGET_DIR:-$work_dir/target}"
+          target_dir="${target_dir%/}"
+          index="$crash_dir/index.txt"
+          published="$crash_dir/.published.$$"
+          records="$crash_dir/.records.$$"
+          record_names="$crash_dir/.record-names.$$"
+          candidates="$crash_dir/.candidates.$$"
+          sorted="$crash_dir/.sorted.$$"
+          list="$crash_dir/.find.$$"
+          pending_list="$crash_dir/.pending.$$"
+          mkdir -p "$crash_dir" || true
+          : > "$index" || true
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=
+          if [ -z "$python_bin" ]; then
+            printf 'no-python\n' > "$index" 2>/dev/null || true
+            printf 'unexpected 0\n' >> "$index" 2>/dev/null || true
+            printf 'partial 0\n' >> "$index" 2>/dev/null || true
+            printf 'expected-crash-test-children 0\n' >> "$index" 2>/dev/null || true
+            printf 'unmatched 0\n' >> "$index" 2>/dev/null || true
+            printf 'unclassified 0\n' >> "$index" 2>/dev/null || true
+            printf 'omitted-by-cap 0\n' >> "$index" 2>/dev/null || true
+            printf 'copy-failures 0\n' >> "$index" 2>/dev/null || true
+            exit 0
+          fi
+          : > "$published" || true
+          : > "$record_names" || true
+          : > "$candidates" || true
+          : > "$sorted" || true
+          : > "$pending_list" || true
+          published_total=0
+          unexpected_count=0
+          partial_count=0
+          expected_count=0
+          unmatched_count=0
+          unclassified_count=0
+          omitted_count=0
+          copy_failures=0
+          temp_seq=0
+          paths_text=$("$python_bin" -B - "$inventory" "$tests_list" 2>/dev/null <<'PY'
+          import json
+          import sys
+
+          def norm(path):
+              if path.startswith("/private/"):
+                  return path[len("/private"):]
+              return path
+
+          def read_paths(name):
+              try:
+                  with open(name, encoding="utf-8") as handle:
+                      doc = json.load(handle)
+              except Exception:
+                  return []
+              if not isinstance(doc, dict):
+                  return []
+              items = doc.get("executables")
+              if not isinstance(items, list):
+                  return []
+              result = []
+              for item in items:
+                  if not isinstance(item, dict):
+                      continue
+                  path = item.get("path")
+                  if isinstance(path, str) and path:
+                      value = norm(path)
+                      if value not in result:
+                          result.append(value)
+              return result
+
+          recorded = []
+          for name in sys.argv[1:]:
+              for value in read_paths(name):
+                  if value not in recorded:
+                      recorded.append(value)
+          if not recorded:
+              sys.exit(2)
+          for value in recorded:
+              print(value)
+          PY
+          )
+          paths_rc=$?
+          if [ "$paths_rc" -eq 0 ] && [ -n "$paths_text" ]; then
+            printf '%s\n' "$paths_text" > "$records" 2>/dev/null || true
+            if [ -s "$records" ]; then
+              while IFS= read -r record_path; do
+                printf '%s\n' "${record_path##*/}" >> "$record_names" 2>/dev/null || true
+              done < "$records"
+            fi
+          fi
+          sanitize_file_base() {
+            value=$(printf '%s' "$1" | tr -d '\r\n')
+            case "$value" in
+              ""|*[!A-Za-z0-9._+-]*)
+                printf '%s\n' report
+                ;;
+              *)
+                if [ "${#value}" -gt 128 ]; then
+                  printf '%s\n' report
+                else
+                  printf '%s\n' "$value"
+                fi
+                ;;
+            esac
+          }
+          unique_dest() {
+            tag="$1"
+            base="$2"
+            suffix="$3"
+            dest="$crash_dir/$tag-$base$suffix"
+            if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+              printf '%s\n' "$dest"
+              return 0
+            fi
+            n=1
+            while [ "$n" -le 99 ]; do
+              dest="$crash_dir/$tag-$base.$n$suffix"
+              if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+                printf '%s\n' "$dest"
+                return 0
+              fi
+              n=$((n + 1))
+            done
+            return 1
+          }
+          publish_complete() {
+            snapshot="$1"
+            src="$2"
+            tag="$3"
+            thread="$4"
+            base=$(sanitize_file_base "${src##*/}")
+            dest=$(unique_dest "$tag" "$base" "")
+            if [ -z "$dest" ]; then
+              rm -f "$snapshot" 2>/dev/null || true
+              return 1
+            fi
+            if mv "$snapshot" "$dest" 2>/dev/null; then
+              bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+              if ! printf '%s %s thread=%s\n' "${dest##*/}" "${bytes:-0}" "$thread" >> "$index" 2>/dev/null; then
+                rm -f "$dest" 2>/dev/null || true
+                return 1
+              fi
+              printf '%s\n' "$src" >> "$published" 2>/dev/null || true
+              published_total=$((published_total + 1))
+              unexpected_count=$((unexpected_count + 1))
+              return 0
+            fi
+            rm -f "$snapshot" 2>/dev/null || true
+            return 1
+          }
+          publish_partial() {
+            snapshot="$1"
+            src="$2"
+            tag="$3"
+            thread="$4"
+            base=$(sanitize_file_base "${src##*/}")
+            dest=$(unique_dest "$tag" "$base" ".partial")
+            if [ -z "$dest" ]; then
+              rm -f "$snapshot" 2>/dev/null || true
+              return 1
+            fi
+            if mv "$snapshot" "$dest" 2>/dev/null; then
+              bytes=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+              if ! printf '%s %s partial thread=%s\n' "${dest##*/}" "${bytes:-0}" "$thread" >> "$index" 2>/dev/null; then
+                rm -f "$dest" 2>/dev/null || true
+                return 1
+              fi
+              printf '%s\n' "$src" >> "$published" 2>/dev/null || true
+              published_total=$((published_total + 1))
+              partial_count=$((partial_count + 1))
+              return 0
+            fi
+            rm -f "$snapshot" 2>/dev/null || true
+            return 1
+          }
+          copy_snapshot() {
+            src="$1"
+            temp_seq=$((temp_seq + 1))
+            snapshot="$crash_dir/.tmp.$$.$temp_seq"
+            rm -f "$snapshot" 2>/dev/null || true
+            if cp "$src" "$snapshot" 2>/dev/null; then
+              return 0
+            fi
+            rm -f "$snapshot" 2>/dev/null || true
+            return 1
+          }
+          classify_snapshot() {
+            snapshot="$1"
+            src="$2"
+            "$python_bin" -B - "$snapshot" "$src" "$record_names" "$records" "$target_dir" 2>/dev/null <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          thread_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:.+-"
+          exec_allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-"
+
+          def norm(path):
+              value = path
+              while value.startswith("/private/") or value == "/private":
+                  if value == "/private":
+                      return "/"
+                  value = value[len("/private"):]
+              return value
+
+          def read_lines(name):
+              try:
+                  with open(name, encoding="utf-8") as handle:
+                      return [line.rstrip("\n") for line in handle if line.strip()]
+              except Exception:
+                  return []
+
+          def sanitize(value, limit, allowed):
+              if isinstance(value, str) and 1 <= len(value) <= limit and all(character in allowed for character in value):
+                  return value
+              return "unknown"
+
+          def executable_exists(root, name):
+              root = norm(root)
+              if not os.path.isdir(root) or os.path.islink(root):
+                  return False
+              # Directory depth 0 is the target dir; files are checked only
+              # in directories at depth <= 6 (a file in six nested dirs is
+              # the deepest match).
+              stack = [(root, 0)]
+              while stack:
+                  directory, depth = stack.pop()
+                  if depth > 6:
+                      continue
+                  try:
+                      entries = os.listdir(directory)
+                  except OSError:
+                      continue
+                  for entry in entries:
+                      candidate = os.path.join(directory, entry)
+                      if os.path.islink(candidate):
+                          continue
+                      if os.path.isdir(candidate):
+                          stack.append((candidate, depth + 1))
+                      elif entry == name and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                          return True
+              return False
+
+          snapshot, source, names_path, records_path, target = sys.argv[1:6]
+          try:
+              with open(snapshot, encoding="utf-8", errors="replace") as handle:
+                  text = handle.read()
+          except Exception:
+              print("unclassified")
+              print("unknown")
+              print("unknown")
+              sys.exit(0)
+
+          if source.endswith(".crash"):
+              print("unmatched")
+              print("unknown")
+              print("unknown")
+              sys.exit(0)
+
+          header_text = ""
+          rest = ""
+          try:
+              header_text, rest = text.split("\n", 1)
+          except Exception:
+              header_text = text
+              rest = ""
+          header = None
+          try:
+              header = json.loads(header_text)
+          except Exception:
+              header = None
+          if not isinstance(header, dict):
+              print("unclassified")
+              print("unknown")
+              print("unknown")
+              sys.exit(0)
+
+          body = None
+          try:
+              parsed = json.loads(rest)
+              if isinstance(parsed, dict):
+                  body = parsed
+          except Exception:
+              body = None
+
+          parsed_path = None
+          identity = None
+          if body is not None:
+              value = body.get("procPath")
+              if isinstance(value, str) and value:
+                  parsed_path = norm(value)
+                  identity = parsed_path
+              value = body.get("procName")
+              if identity is None and isinstance(value, str) and value:
+                  identity = value
+          else:
+              value = header.get("app_name")
+              if isinstance(value, str) and value:
+                  identity = value
+              value = header.get("name")
+              if identity is None and isinstance(value, str) and value:
+                  identity = value
+
+          name = ""
+          exec_name = "unknown"
+          if isinstance(identity, str) and identity:
+              if parsed_path is not None:
+                  name = parsed_path.rsplit("/", 1)[-1]
+              else:
+                  name = identity
+              exec_name = sanitize(name, 64, exec_allowed)
+
+          record_names = read_lines(names_path)
+          record_paths = [norm(item) for item in read_lines(records_path)]
+          matched = False
+          if name:
+              if record_names:
+                  if name in record_names:
+                      matched = True
+                  elif parsed_path is not None and parsed_path in record_paths:
+                      matched = True
+                  else:
+                      target_norm = norm(target).rstrip("/")
+                      if parsed_path is not None and target_norm and parsed_path.startswith(target_norm + "/"):
+                          matched = True
+              elif re.fullmatch(r"[A-Za-z0-9_]+-[0-9a-f]{16}", name):
+                  matched = executable_exists(target, name)
+          if not matched:
+              print("unmatched")
+              print("unknown")
+              print(exec_name)
+              sys.exit(0)
+
+          sanitized_thread = "unknown"
+          raw_thread_name = None
+          thread = None
+          if body is not None:
+              index = body.get("faultingThread")
+              threads = body.get("threads")
+              if isinstance(index, int) and isinstance(threads, list) and 0 <= index < len(threads):
+                  candidate = threads[index]
+                  if isinstance(candidate, dict):
+                      thread = candidate
+                      value = candidate.get("name")
+                      if isinstance(value, str):
+                          raw_thread_name = value
+                          sanitized_thread = sanitize(value, 96, thread_allowed)
+
+          complete = False
+          if body is not None:
+              proc_path = body.get("procPath")
+              proc_name = body.get("procName")
+              identity_ok = (isinstance(proc_path, str) and proc_path) or (
+                  (proc_path is None or proc_path == "")
+                  and isinstance(proc_name, str) and proc_name
+              )
+              complete = bool(identity_ok) and ("threads" in body or "exception" in body)
+          if not complete:
+              print("pending")
+              print(sanitized_thread)
+              print(exec_name)
+              sys.exit(0)
+
+          deliberate = False
+          if thread is not None:
+              exception = body.get("exception")
+              signal = exception.get("signal") if isinstance(exception, dict) else None
+              frames = thread.get("frames")
+              abort = False
+              if isinstance(frames, list):
+                  for frame in frames:
+                      if isinstance(frame, dict):
+                          symbol = frame.get("symbol")
+                          if isinstance(symbol, str) and ("process5abort" in symbol or "abort_internal" in symbol):
+                              abort = True
+                              break
+              if raw_thread_name == "crash::tests::child" and signal == "SIGABRT" and abort:
+                  deliberate = True
+          print("deliberate" if deliberate else "unexpected")
+          print(sanitized_thread)
+          print(exec_name)
+          PY
+          }
+          published_contains() {
+            grep -F -xq -- "$1" "$published" 2>/dev/null
+          }
+          path_tag() {
+            case "$1" in
+              "${HOME:-}/Library/Logs/DiagnosticReports"/*) printf '%s\n' home ;;
+              /Library/Logs/DiagnosticReports/*) printf '%s\n' system ;;
+              *) printf '%s\n' report ;;
+            esac
+          }
+          mtime_of() {
+            value=""
+            if value=$(stat -f %m "$1" 2>/dev/null); then
+              printf '%s\n' "$value"
+              return 0
+            fi
+            value=$(stat -c %Y "$1" 2>/dev/null)
+            printf '%s\n' "${value:-0}"
+          }
+          build_candidates() {
+            : > "$candidates" || true
+            : > "$list" || true
+            for dir in "${HOME:-}/Library/Logs/DiagnosticReports" "/Library/Logs/DiagnosticReports"; do
+              [ -d "$dir" ] || continue
+              [ -e "$marker" ] || continue
+              find "$dir" -type f -newer "$marker" \
+                \( -name '*.ips' -o -name '*.crash' \) -print \
+                >> "$list" 2>/dev/null || true
+            done
+            while IFS= read -r src; do
+              [ -n "$src" ] || continue
+              mtime=$(mtime_of "$src")
+              printf '%s\t%s\n' "$mtime" "$src" >> "$candidates" 2>/dev/null || true
+            done < "$list"
+            sort -rn "$candidates" > "$sorted" 2>/dev/null || true
+            rm -f "$list" 2>/dev/null || true
+          }
+          scan_publish() {
+            build_candidates
+            while IFS=$'\t' read -r mtime src; do
+              [ -n "$src" ] || continue
+              if published_contains "$src"; then
+                continue
+              fi
+              if ! copy_snapshot "$src"; then
+                continue
+              fi
+              classification=$(classify_snapshot "$snapshot" "$src")
+              classify_rc=$?
+              token=$(printf '%s\n' "$classification" | sed -n '1p')
+              thread=$(printf '%s\n' "$classification" | sed -n '2p')
+              exec_name=$(printf '%s\n' "$classification" | sed -n '3p')
+              if [ "$classify_rc" -ne 0 ]; then
+                token=unclassified
+              fi
+              case "$token" in
+                unmatched|deliberate|pending) ;;
+                unexpected) ;;
+                *) token=unclassified ;;
+              esac
+              if [ "$token" = "unexpected" ] && [ "$published_total" -lt 40 ]; then
+                tag=$(path_tag "$src")
+                publish_complete "$snapshot" "$src" "$tag" "${thread:-unknown}" || true
+              else
+                rm -f "$snapshot" 2>/dev/null || true
+              fi
+            done < "$sorted"
+          }
+          finalize() {
+            build_candidates
+            : > "$pending_list" || true
+            while IFS=$'\t' read -r mtime src; do
+              [ -n "$src" ] || continue
+              if published_contains "$src"; then
+                continue
+              fi
+              if ! copy_snapshot "$src"; then
+                copy_failures=$((copy_failures + 1))
+                continue
+              fi
+              classification=$(classify_snapshot "$snapshot" "$src")
+              classify_rc=$?
+              token=$(printf '%s\n' "$classification" | sed -n '1p')
+              thread=$(printf '%s\n' "$classification" | sed -n '2p')
+              exec_name=$(printf '%s\n' "$classification" | sed -n '3p')
+              if [ "$classify_rc" -ne 0 ]; then
+                token=unclassified
+              fi
+              case "$token" in
+                unmatched)
+                  [ -n "$exec_name" ] || exec_name=unknown
+                  printf 'skipped %s\n' "$exec_name" >> "$index" 2>/dev/null || true
+                  unmatched_count=$((unmatched_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+                deliberate)
+                  expected_count=$((expected_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+                unclassified)
+                  unclassified_count=$((unclassified_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+                unexpected)
+                  if [ "$published_total" -lt 40 ]; then
+                    tag=$(path_tag "$src")
+                    if ! publish_complete "$snapshot" "$src" "$tag" "${thread:-unknown}"; then
+                      copy_failures=$((copy_failures + 1))
+                    fi
+                  else
+                    omitted_count=$((omitted_count + 1))
+                    rm -f "$snapshot" 2>/dev/null || true
+                  fi
+                  ;;
+                pending)
+                  printf '%s\t%s\t%s\t%s\n' "$snapshot" "$src" "$(path_tag "$src")" "${thread:-unknown}" >> "$pending_list" 2>/dev/null || true
+                  ;;
+                *)
+                  unclassified_count=$((unclassified_count + 1))
+                  rm -f "$snapshot" 2>/dev/null || true
+                  ;;
+              esac
+            done < "$sorted"
+            while IFS=$'\t' read -r snapshot src tag thread; do
+              [ -n "$snapshot" ] || continue
+              if [ "$published_total" -lt 40 ]; then
+                if ! publish_partial "$snapshot" "$src" "$tag" "${thread:-unknown}"; then
+                  copy_failures=$((copy_failures + 1))
+                fi
+              else
+                omitted_count=$((omitted_count + 1))
+                rm -f "$snapshot" 2>/dev/null || true
+              fi
+            done < "$pending_list"
+          }
+          scan_publish
+          crash_seen=0
+          for log in "$work_dir/workspace-full.log" "$work_dir/complement.log" "$work_dir"/failures/*.log; do
+            [ -f "$log" ] || continue
+            if grep -F -q '(signal:' "$log" 2>/dev/null; then
+              crash_seen=1
+            fi
+          done
+          for exit_file in "$work_dir"/failures/*.exit; do
+            [ -f "$exit_file" ] || continue
+            exit_value=$(tr -d ' \r\n' < "$exit_file" 2>/dev/null)
+            case "$exit_value" in
+              -[0-9]*) crash_seen=1 ;;
+            esac
+          done
+          attempts=0
+          while [ "$crash_seen" -eq 1 ] && [ "$unexpected_count" -eq 0 ] && [ "$attempts" -lt 6 ]; do
+            attempts=$((attempts + 1))
+            sleep "${CRASH_RESCAN_SLEEP:-10}"
+            scan_publish
+          done
+          finalize
+          if [ "$published_total" -eq 0 ]; then
+            printf 'none\n' >> "$index" 2>/dev/null || true
+          fi
+          printf 'unexpected %s\n' "$unexpected_count" >> "$index" 2>/dev/null || true
+          printf 'partial %s\n' "$partial_count" >> "$index" 2>/dev/null || true
+          printf 'expected-crash-test-children %s\n' "$expected_count" >> "$index" 2>/dev/null || true
+          printf 'unmatched %s\n' "$unmatched_count" >> "$index" 2>/dev/null || true
+          printf 'unclassified %s\n' "$unclassified_count" >> "$index" 2>/dev/null || true
+          printf 'omitted-by-cap %s\n' "$omitted_count" >> "$index" 2>/dev/null || true
+          printf 'copy-failures %s\n' "$copy_failures" >> "$index" 2>/dev/null || true
+          echo "published $published_total report(s): unexpected $unexpected_count, partial $partial_count, deliberate $expected_count, unmatched $unmatched_count, unclassified $unclassified_count, omitted-by-cap $omitted_count, copy-failures $copy_failures"
+          rm -f "$published" "$records" "$record_names" "$candidates" "$sorted" "$list" "$pending_list" 2>/dev/null || true
+          rm -f "$crash_dir"/.tmp.$$.* 2>/dev/null || true
+          exit 0
+      - name: Upload OS crash reports
+        if: ${{ always() && runner.os == 'macOS' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-crash-reports-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/workspace-full/crash-reports
+          if-no-files-found: ignore
+          retention-days: 7
+
+  bind:
+    name: Bind three workspace results
+    needs: workspace
+    if: >-
+      ${{ always() && (github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'full-workspace')) ) }}
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Download the three workspace artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          input="$RUNNER_TEMP/workspace-full-bind"
+          rm -rf "$input"
+          mkdir -p "$input"
+          status=0
+          ledger_count=0
+          if ! ledger_count=$(python3 -B scripts/workspace_full.py ledger-count --ledger tests/KNOWN_FAILING_TESTS); then
+            echo "::error::the known-failing ledger is missing or malformed"
+            status=1
+            ledger_count=0
+          fi
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            name="workspace-full-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${target}"
+            if gh run download "$GITHUB_RUN_ID" --name "$name" --dir "$input/$target"; then
+              echo "downloaded $name"
+            else
+              echo "::error::could not download $name"
+              mkdir -p "$input/$target"
+              status=1
+            fi
+            if [ "$ledger_count" -gt 0 ]; then
+              ledger_name="workspace-ledger-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${target}"
+              ledger_dir="$RUNNER_TEMP/workspace-ledger-bind/$target"
+              rm -rf "$ledger_dir"
+              mkdir -p "$ledger_dir"
+              if gh run download "$GITHUB_RUN_ID" --name "$ledger_name" --dir "$ledger_dir"; then
+                cp -R "$ledger_dir"/. "$input/$target"/
+                echo "downloaded $ledger_name"
+              else
+                echo "::error::could not download $ledger_name"
+                status=1
+              fi
+            fi
+          done
+          echo "BIND_INPUT=$input" >> "$GITHUB_ENV"
+          echo "BIND_DOWNLOAD_STATUS=$status" >> "$GITHUB_ENV"
+      - name: Validate the logs and write the workspace record
+        env:
+          WORKSPACE_RESULT: ${{ needs.workspace.result }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/workspace_full.py bind \
+            --input-dir "$BIND_INPUT" \
+            --expected-head "$HEAD_SHA" \
+            --workspace-result "$WORKSPACE_RESULT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --event "$GITHUB_EVENT_NAME" \
+            --download-status "${BIND_DOWNLOAD_STATUS:-1}" \
+            --ledger tests/KNOWN_FAILING_TESTS \
+            --output "$RUNNER_TEMP/workspace-full-record.json"
+      - name: Upload the workspace record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-full-record-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-full-record.json
+          if-no-files-found: error
+          retention-days: 7

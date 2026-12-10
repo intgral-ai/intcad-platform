@@ -54,6 +54,18 @@ pub enum Error {
     /// (solidcore's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
     /// middle of the edge it was found for, and why there is no room, when the refusal names them.
     TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, why: Option<RoomReason> },
+    /// A corner's setback too short for its fill, as solidcore's fill search certifies it: the
+    /// least setback at which the corner's G1 fill, modelled on its constant circular rounds
+    /// (`crates/solidcore/src/blend/blend_setback/scale.rs`), is certified convex, plus its
+    /// edge-room check. The search rounds a dimensionless scale up on a 0.001 grid
+    /// (`scale.rs:32`, `scale.rs:346-350`) and multiplies it by the requested setback
+    /// (`crates/solidcore/src/blend/blend_corner/setback.rs:735-736`), so this is the least
+    /// certified fill setback, not a 0.001 mm grid. `least` is that candidate, unrounded, so
+    /// its text round-trips; `at` is the picked corner's point when the refused vertex
+    /// resolves to it, else absent. It was not build-tested and is not a proven global
+    /// minimum; the stock message's "builds" field is a legacy compatibility string kept for
+    /// its existing consumer.
+    SetbackTooShort { least: f64, at: Option<[f64; 3]> },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `ShellRefused`, `ShellRefusal::Fold`). The largest wall that works,
     /// when solidcore names one.
@@ -189,6 +201,18 @@ impl std::fmt::Display for Error {
                 }
                 write!(f, "; the largest {} that fits is {size}", kind.word())
             }
+            Error::SetbackTooShort { least, at } => {
+                write!(f, "the setback is too short for the corner's fill")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(
+                    f,
+                    "; solidcore's fill search certifies the corner's G1 fill convex on its model rounds, with its \
+                     edge-room check, from {least} mm on (the search's 0.001-scale grid, multiplied by the requested \
+                     setback): the least certified fill setback, not build-tested and not a proven global minimum"
+                )
+            }
             Error::WallFolds { largest } => {
                 write!(f, "the wall is thicker than a face curves, so the face's offset folds")?;
                 match largest {
@@ -266,6 +290,26 @@ pub fn crash_test() -> Result<()> {
     core::run("crash test", |_| -> std::result::Result<(), solidcore::SolidError> {
         std::panic::panic_any(String::from("crash test: an internal error in the kernel"))
     })
+}
+
+/// The torus a stored rational spline surface matches: its centre and unit axis, and its ring
+/// (major) and tube (minor) radii.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordTorus {
+    pub center: [f64; 3],
+    pub axis: [f64; 3],
+    pub major_radius: f64,
+    pub minor_radius: f64,
+}
+
+/// The torus `surface` matches under `SameNurbs` at `tolerance` (the record's own): SMLib's torus
+/// fit finds candidate parameters, and an independently generated canonical torus net must match
+/// the surface's stored net under that rule. This is neither mathematical identity nor an
+/// absolute surface-distance bound. `None` for every other stored surface, a non-degree-2 net, an
+/// unclamped net, a net over 4096 control points, and a net that does not match (including
+/// incompatible parameterisation). Read-only: the surface is not changed.
+pub fn record_torus(surface: &solidcore_record::brep::Surface, tolerance: f64) -> Result<Option<RecordTorus>> {
+    core::record_torus(surface, tolerance)
 }
 
 /// A B-rep. Immutable: operations return new bodies.

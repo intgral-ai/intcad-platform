@@ -22,6 +22,7 @@ fn schemas_and_the_key_check_agree() {
 fn the_list_schema_and_handler_agree_on_the_generic_catalogs() {
     let schema = input_schema_for::<LibraryListParams>();
     let schema = schema.as_value();
+    assert_eq!(schema["properties"]["availability"]["default"], "all");
     let calls = [
         json!({}),
         json!({"availability": "blocked"}),

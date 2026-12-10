@@ -5,6 +5,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -308,14 +309,54 @@ fn a_join_that_makes_the_body_bigger_leaves_round_walls_it_never_touched_alone()
     run(&mut s, "solid.fillet", json!({"edges": [[0, -11, 10]], "radius": 1, "name": "Round"}));
     assert!(volume(&mut s, "Body1") < volume_before);
     let filleted = volume(&mut s, "Body1");
+    let filleted_faces = faces(&mut s, "Body1");
     let round_id = s.doc.features.iter().position(|f| f.name == "Round").unwrap();
     assert!(s.doc.features[round_id].edge_names.iter().all(|name| !name.contains(&tab_name)), "{:?}", s.doc.features[round_id].edge_names);
 
     // A design saved while the wall was named after the tab still finds its edge.
     let mut saved = (*s.doc).clone();
     saved.features[round_id].edge_names = vec![format!("F2:top|{tab_name}:side:l4#[F2:side:l1]")];
-    let mut reopened = Session::opened_at(saved, None, None);
+    let mut reopened = Session::opened_at(saved.clone(), None, None);
     let result = reopened.model.result(reopened.doc.features[round_id].id).unwrap();
     assert!(!result.skipped && result.error.is_none(), "{:?}", result.error);
     assert!((volume(&mut reopened, "Body1") - filleted).abs() < 1e-6);
+    // The plate is symmetric: a fillet on the mirrored edge could have the same volume.
+    let reopened_faces = faces(&mut reopened, "Body1");
+    assert_eq!(reopened_faces.len(), filleted_faces.len());
+    for face in &filleted_faces {
+        assert!(reopened_faces.iter().any(|f| vec(&f["point"]).dist(vec(&face["point"])) < 1e-6), "lost {face}");
+    }
+
+    // A point off the edge or at its endpoint, a removed feature, and a different face
+    // must still ask for a new pick.
+    let on_edge = Vec3::new(0.0, -11.0, 10.0);
+    let old_name = saved.features[round_id].edge_names[0].clone();
+    for (name, at) in [
+        (old_name.clone(), Vec3::new(0.0, -11.0, 5.0)),
+        (old_name.clone(), Vec3::new(57.0_f64.sqrt(), -8.0, 10.0)),
+        (old_name, Vec3::new(15.0, -8.0, 10.0)),
+        ("F2:top|F99:side:l4#[F2:side:l1]".into(), on_edge),
+        (format!("F2:start|{tab_name}:side:l4#[F2:side:l1]"), on_edge),
+        (format!("F2:top|{tab_name}:side:l4#[F2:start]"), on_edge),
+    ] {
+        let mut off = saved.clone();
+        off.features[round_id].edge_names = vec![name.clone()];
+        let solidcraft_doc::FeatureKind::Fillet { edges, .. } = &mut off.features[round_id].kind else { panic!("expected a fillet") };
+        edges[0].0 = at;
+        let reopened = Session::opened_at(off, None, None);
+        let result = reopened.model.result(reopened.doc.features[round_id].id).unwrap();
+        assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{name} at {at:?}: {:?}", result.error);
+    }
+
+    // An independent second solid makes geometric recovery unsafe. Existing body
+    // routing must not turn into permission to recover a stale name on either body.
+    let mut two_bodies = Session::opened_at(saved, None, None);
+    run(&mut two_bodies, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 100, 100]}));
+    let mut doc = (*two_bodies.doc).clone();
+    let other = doc.features.pop().unwrap();
+    let round = doc.features[round_id].id;
+    doc.features.insert(round_id, other);
+    let reopened = Session::opened_at(doc, None, None);
+    let result = reopened.model.result(round).unwrap();
+    assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
 }

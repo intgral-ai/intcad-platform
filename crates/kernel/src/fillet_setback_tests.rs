@@ -74,3 +74,50 @@ fn a_setback_not_past_the_radius_is_refused_naming_the_least() {
     assert!(least.is_some_and(|l| (l - 5.0).abs() < 1e-9), "{least:?}");
     assert_eq!(crate::fillet_least_setback(&b, Vec3::new(30.0, 20.0, 10.0), 5.0).unwrap(), None);
 }
+
+/// A duplicate corner pick still names the corner the fill refused: `[A, A, B]` with B's
+/// setback below its certified least reports B's point, not the first pick and not a default.
+#[test]
+fn a_duplicate_corner_pick_refused_names_that_corner() {
+    let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+    let edges = [
+        Vec3::new(30.0, 40.0, 20.0),
+        Vec3::new(60.0, 20.0, 20.0),
+        Vec3::new(60.0, 40.0, 10.0),
+        Vec3::new(30.0, 0.0, 0.0),
+        Vec3::new(0.0, 20.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+    ];
+    let a = Vec3::new(60.0, 40.0, 20.0);
+    let bp = Vec3::new(0.0, 0.0, 0.0);
+    match fillet_setback(&b, &edges, 5.0, &[(a, 8.0), (a, 8.0), (bp, 5.5)]) {
+        Err(KernelError::Invalid(why)) => {
+            assert!(why.contains(SETBACK_AT_LEAST), "{why}");
+            assert!(why.contains("at (0.000, 0.000, 0.000)"), "{why}");
+            assert!(!why.contains("at (60.000, 40.000, 20.000)"), "{why}");
+            let named: f64 = why
+                .split_once(SETBACK_AT_LEAST)
+                .and_then(|(_, rest)| rest.split_once(" mm"))
+                .and_then(|(n, _)| n.parse().ok())
+                .unwrap_or_else(|| panic!("no least named: {why}"));
+            assert!(named > 5.5 && named <= 11.0, "{named}");
+        }
+        other => panic!("setback [A, A, B]: {:?}", other.map(|body| body.face_count())),
+    }
+}
+
+/// The remaining stock field is labelled legacy and the text does not claim that the least
+/// certified fill setback was build-tested; the unchanged target still parses it.
+#[test]
+fn the_refusal_labels_the_legacy_field_and_does_not_claim_a_build() {
+    match corner_case(Some(5.5)) {
+        Err(KernelError::Invalid(why)) => {
+            assert!(why.contains("least certified fill setback"), "{why}");
+            assert!(why.contains("legacy"), "{why}");
+            assert!(why.contains("not build-tested"), "{why}");
+            assert!(!why.contains("so the smallest setback that builds is"), "{why}");
+            assert!(why.split_once(SETBACK_AT_LEAST).is_some(), "{why}");
+        }
+        other => panic!("setback 5.5: {:?}", other.map(|body| body.face_count())),
+    }
+}

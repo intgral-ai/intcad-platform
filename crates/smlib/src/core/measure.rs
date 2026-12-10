@@ -10,11 +10,12 @@ use solidcore::geom::assert_array::{AssertArray, AssertReport, obj_type_string};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::tol::{SmallTopoType, brep_zone_tol_3d, context_xsect_tol_3d};
 use solidcore::heal::gap::GapFunction;
-use solidcore::intersect::point_class::PointClassType;
+use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::mass::integrator::properties::{MassPropertyBehavior, PropertyAttributes, brep_properties, face_properties};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use solidcore::query::api_queries::{brep_bounding_box, brep_is_manifold_solid, brep_material_census, face_bounding_box};
+use solidcore::query::api_queries::{brep_bounding_box, brep_is_manifold_solid, brep_material_census, face_bounding_box, surface_closest_point};
 use solidcore::query::brep::BrepClassifier;
+use solidcore::query::face::p2::{PointClassifyOptions, point_classify};
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::validation::{CheckLevel as SolidcoreCheckLevel, check_brep};
 use solidcore::topology::face::p2::{PPF_AREA, PPF_AREA_FIRST_MOMENTS};
@@ -225,6 +226,37 @@ pub(crate) fn classify_point(body: &Body, p: [f64; 3]) -> Result<PointClass> {
             _ => Err(Error::Status(SM_ERR)),
         })
     })?
+}
+
+/// Whether `p` lies on face `face` (in its body's face order) within `tolerance`: the point
+/// classified exactly against that face's trim, at the projection onto its exact surface.
+pub(crate) fn point_on_face(body: &Body, face: usize, p: [f64; 3], tolerance: f64) -> Result<bool> {
+    if !finite(&p) || !(tolerance.is_finite() && tolerance >= 0.0) {
+        return Err(Error::Argument);
+    }
+    with_body("point_on_face", body, |k, b| {
+        let Some(&f) = bl::faces(b, None)?.get(face) else { return Ok(false) };
+        let Some(surface) = b.face(f)?.surface.as_ref() else { return Ok(false) };
+        let closest = surface_closest_point(k, surface, Point3::new(p[0], p[1], p[2]))?;
+        if (closest.closest.point - Point3::new(p[0], p[1], p[2])).length() > tolerance {
+            return Ok(false);
+        }
+        let Some(&uv) = closest.uvs.first() else { return Ok(false) };
+        let mut pc = PointClassification::new(tolerance);
+        point_classify(k, b, f, uv, &mut pc, PointClassifyOptions::default())?;
+        Ok(matches!(pc.point_class(), PointClassType::Face | PointClassType::Edge | PointClassType::Vertex))
+    })
+}
+
+/// The exact bounding box of face `face` in its body's face order, as `[min, max]`.
+pub(crate) fn face_bounds(body: &Body, face: usize) -> Result<([f64; 3], [f64; 3])> {
+    with_body("face_bounds", body, |k, b| {
+        let Some(&f) = bl::faces(b, None)?.get(face) else { return Ok(None) };
+        let e = face_bounding_box(k, b, f, false)?;
+        let (min, max) = (e.min(), e.max());
+        Ok(Some(([min.x, min.y, min.z], [max.x, max.y, max.z])))
+    })?
+    .ok_or(Error::Argument)
 }
 
 /// `SM_ERR`.

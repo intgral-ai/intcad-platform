@@ -20,7 +20,9 @@ use crate::shape::{Shape, intersections_within};
 use crate::union_find::{find, union};
 
 const MERGE_TOL: f64 = 1e-6;
-const ENDPOINT_JOIN_TOL: f64 = MERGE_TOL * 100.0;
+/// Maximum gap (mm) for two curve ends to join as a profile corner, provided each is the
+/// other's unique nearest end.
+pub const ENDPOINT_JOIN_TOL: f64 = MERGE_TOL * 100.0;
 const MAX_EDGES: usize = 50_000;
 
 /// A closed region usable by features, with the ids of the curves bounding it.

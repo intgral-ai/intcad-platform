@@ -27,7 +27,7 @@ solidcraft-derive = { path = "crates/derive" }
 solidcraft-testkit = { path = "crates/testkit" }
 
 # The pinned public kernel sources. The fork and record notices remain in NOTICE.
-solidcore = { git = "https://github.com/intgral-ai/solidcore", rev = "b8847093a112c576a5da026969be3a409e37cc39" }
+solidcore = { git = "https://github.com/intgral-ai/solidcore", rev = "8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5" }
 solidcore-record = { git = "https://github.com/tangency-labs/solidcore", rev = "f5e8e9a29e0c9b7cf6c4040a5bc8878382b3c62f" }
 
 # foundation
