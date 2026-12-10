@@ -25,9 +25,12 @@
 //! placed. The design's own `declared_mass` is not used in the design: a design that links it
 //! keeps it on the link (`links.<id>.declared_mass`) and uses it while it buys the linked
 //! component, and each linked body keeps the source design's declaration that covers it there
-//! (`inherited[slot].declared`: `{component, part?, mass_g, source, share}`, the bodies of one
-//! declared placement sharing one `share`). A design without any saves none of these keys, and an
-//! older design has none: its masses are unchanged, and opening it gives it none.
+//! (`inherited[slot].declared`: `{component, part?, mass_g, source, share, file?, contradicted?}`,
+//! the bodies of one declared placement sharing one `share`; `file` is the design that declares it,
+//! however many links below; `contradicted`, `{by, mass_g}`, is there when a design `by` between
+//! that one and this declares the standard size at another value: the mass is then not known). A
+//! design without any saves none of these keys, and an older design has none: its masses are
+//! unchanged, and opening it gives it none.
 
 use serde_json::Value;
 

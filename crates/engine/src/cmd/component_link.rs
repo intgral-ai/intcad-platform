@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
-use solidcraft_doc::declared_mass::{CarriedMass, Cover, Declarations, DeclaredMass};
+use solidcraft_doc::declared_mass::{CarriedMass, Contradicted, Cover, Declarations, DeclaredMass};
 use solidcraft_doc::{DEFAULT_MATERIAL, DesignLink, Document, FeatureKind, LinkedBodyProperties, UserMaterial};
 
 use super::CommandSpec;
@@ -110,11 +110,21 @@ struct SourceProperties {
     root: Option<DeclaredMass>,
 }
 
+/// Which linked bodies share one declared mass: those below one placement of the declaring
+/// definition (the path down to it), or, where a linked component carries the declaration in, the
+/// ones that share it there, once per placement of them.
+#[derive(PartialEq)]
+enum Share {
+    Placed(Vec<u64>),
+    Carried { link: u64, share: u64, placement: usize },
+}
+
 /// The declared mass that covers each body of a design where the world shows it, as a linked
 /// body carries it: the outermost declared bought definition on its path (or, for a body of a
-/// design that design links, what that one carries), the bodies of one placement of it sharing
-/// one number. By world body name.
-fn carried_masses(part: &Session, world: &solidcraft_doc::ModelState) -> std::collections::HashMap<String, CarriedMass> {
+/// design that design links, what that one carries, with the other value when that design, saved
+/// as `shown`, contradicts it), the bodies of one placement of it sharing one number. By world
+/// body name.
+fn carried_masses(part: &Session, world: &solidcraft_doc::ModelState, shown: &str) -> std::collections::HashMap<String, CarriedMass> {
     let state = part.model.state();
     let declared = Declarations::new(&part.doc, &state);
     let mut out = std::collections::HashMap::new();
@@ -123,31 +133,51 @@ fn carried_masses(part: &Session, world: &solidcraft_doc::ModelState) -> std::co
     }
     let paths: std::collections::HashMap<String, Vec<u64>> =
         part.doc.body_frames(&state).into_iter().map(|(name, _, path, _)| (name, path)).collect();
-    // One number per placement of a declaring definition (or per shared declaration carried in).
-    let mut shares: Vec<(Option<Vec<u64>>, Option<(u64, u64)>)> = Vec::new();
-    let mut share = |key: (Option<Vec<u64>>, Option<(u64, u64)>)| -> u64 {
+    let mut shares: Vec<Share> = Vec::new();
+    let mut share = |key: Share| -> u64 {
         let at = shares.iter().position(|k| *k == key).unwrap_or_else(|| {
             shares.push(key);
             shares.len() - 1
         });
         at as u64
     };
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let name_of = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
     for b in &world.bodies {
+        // Every body of a placement is there once: the first of each are one placement's, the
+        // second of each the next one's.
+        let before = seen.entry(b.definition_name()).or_default();
+        let placement = *before;
+        *before += 1;
         let path = paths.get(&b.name).cloned().unwrap_or_default();
         let chain = declared.chain(0, &path);
+        // What a linked design's declaration says one link further up.
+        let mut hand_on = |link: u64, carried: &CarriedMass, contradicted: Option<Contradicted>| CarriedMass {
+            share: share(Share::Carried { link, share: carried.share, placement }),
+            file: carried.file.clone().or_else(|| part.doc.links.get(&link).map(|l| name_of(&l.path))),
+            contradicted,
+            ..carried.clone()
+        };
         let carried = match declared.cover(&chain, b) {
+            Cover::Carried { link, carried, .. } => hand_on(link, carried, None),
+            Cover::Mismatch { link, carried, other } => {
+                let first = carried.contradicted.clone().unwrap_or_else(|| Contradicted { by: name_of(shown), mass_g: other });
+                hand_on(link, carried, Some(first))
+            }
             Cover::Declared { by, .. } => {
                 // The placement of the declaring definition: the path down to it.
                 let depth = chain.iter().position(|c| *c == by.component).unwrap_or_default();
-                let name = part.doc.components.iter().find(|c| c.id == by.component).map(|c| c.name.clone()).unwrap_or_default();
-                let at = share((Some(path.get(..depth).unwrap_or_default().to_vec()), None));
-                CarriedMass { component: name, part: by.part.clone(), mass_g: by.mass_g, source: by.source.clone(), share: at }
+                CarriedMass {
+                    component: part.doc.components.iter().find(|c| c.id == by.component).map(|c| c.name.clone()).unwrap_or_default(),
+                    part: by.part.clone(),
+                    mass_g: by.mass_g,
+                    source: by.source.clone(),
+                    share: share(Share::Placed(path.get(..depth).unwrap_or_default().to_vec())),
+                    file: Some(name_of(by.file.as_deref().unwrap_or(shown))),
+                    contradicted: None,
+                }
             }
-            Cover::Carried { link, carried, .. } => {
-                let at = share((None, Some((link, carried.share))));
-                CarriedMass { share: at, ..carried.clone() }
-            }
-            Cover::None | Cover::Mismatch { .. } => continue,
+            Cover::None => continue,
         };
         out.insert(b.name.clone(), carried);
     }
@@ -299,7 +329,7 @@ fn session_bodies(part: &Session, shown: &str) -> Result<Linked> {
     // The STEP text keeps no face names: carry the design's own, so references into the linked
     // bodies follow them as they do inside the design (#3330).
     let faces = solidcraft_doc::naming::carried_face_names(&world, &feature.import.bodies);
-    let masses = carried_masses(part, &world);
+    let masses = carried_masses(part, &world, shown);
     let root = part.doc.declared_mass.clone().filter(DeclaredMass::usable);
     let properties = feature
         .import

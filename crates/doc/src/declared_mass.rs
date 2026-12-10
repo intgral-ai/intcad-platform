@@ -10,7 +10,7 @@
 //! closed volume below it as one density, placements counted. An inner declaration under an outer
 //! one is not used. A body no declaration here covers weighs by the declaration it carries from a
 //! linked design, unless this design declares that standard size at another value: then its mass
-//! is not known.
+//! is not known, here or in any design that links this one ([`Contradicted`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -68,6 +68,21 @@ pub struct CarriedMass {
     pub mass_g: f64,
     pub source: String,
     pub share: u64,
+    /// The design that declares it, by its file's name, however many links it came through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The other value a design between the source design and this one met: the mass is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contradicted: Option<Contradicted>,
+}
+
+/// What a linked design that declares a standard size at another value than a design it links
+/// itself says of it, so the designs above still know.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Contradicted {
+    /// The design that declares the size at `mass_g`, by its file's name.
+    pub by: String,
+    pub mass_g: f64,
 }
 
 /// A declaration in use: a bought definition of this design and what it is declared to weigh.
@@ -93,9 +108,9 @@ pub enum Cover<'a> {
     /// It carries a linked design's declaration (`link`: the linked component), shared with the
     /// linked bodies that carry the same one, at `density` as above.
     Carried { link: u64, carried: &'a CarriedMass, density: Option<f64> },
-    /// It carries a linked design's declaration for a standard size this design declares at
-    /// another value (`here`): its mass is not known.
-    Mismatch { link: u64, carried: &'a CarriedMass, here: f64 },
+    /// It carries a linked design's declaration for a standard size that this design, or a
+    /// linked design it came through, declares at another value (`other`): its mass is not known.
+    Mismatch { link: u64, carried: &'a CarriedMass, other: f64 },
 }
 
 impl Document {
@@ -330,18 +345,19 @@ impl Declarations {
             return Cover::Declared { by, density: self.density(by.component) };
         }
         let Some((link, carried)) = self.carried(body) else { return Cover::None };
-        if let Some(here) = carried.part.as_ref().and_then(|p| self.standard.iter().find(|m| m.part == *p)).map(|m| m.mass_g)
-            && here != carried.mass_g
-        {
-            return Cover::Mismatch { link, carried, here };
+        let here = || carried.part.as_ref().and_then(|p| self.standard.iter().find(|m| m.part == *p)).map(|m| m.mass_g);
+        if let Some(other) = carried.contradicted.as_ref().map(|c| c.mass_g).or_else(|| here().filter(|here| *here != carried.mass_g)) {
+            return Cover::Mismatch { link, carried, other };
         }
         let shared = self.shares.get(&(link, carried.share)).copied().unwrap_or_default();
         Cover::Carried { link, carried, density: density(carried.mass_g, shared) }
     }
 }
 
-/// What a mismatch says: the standard size and both values.
-pub fn mismatch_text(carried: &CarriedMass, here: f64, file: Option<&str>) -> String {
+/// What a mismatch says: the standard size and both values, each with the design it is from
+/// (`file`: the linked design the body comes from here, for a link that does not keep which design
+/// declares it).
+pub fn mismatch_text(carried: &CarriedMass, other: f64, file: Option<&str>) -> String {
     let part = carried.part.as_ref().map_or_else(
         || carried.component.clone(),
         |p| match p.length {
@@ -349,8 +365,9 @@ pub fn mismatch_text(carried: &CarriedMass, here: f64, file: Option<&str>) -> St
             None => format!("{} {}", p.family, p.size),
         },
     );
-    let from = file.map_or_else(String::new, |f| format!(" in `{f}`"));
-    format!("{part} is declared at {} g{from} and at {here} g here", carried.mass_g)
+    let from = carried.file.as_deref().or(file).map_or_else(String::new, |f| format!(" in `{f}`"));
+    let by = carried.contradicted.as_ref().map_or_else(|| "here".to_string(), |c| format!("in `{}`", c.by));
+    format!("{part} is declared at {} g{from} and at {other} g {by}", carried.mass_g)
 }
 
 #[cfg(test)]

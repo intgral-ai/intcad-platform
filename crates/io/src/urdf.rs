@@ -260,10 +260,6 @@ fn parts(doc: &Document, st: &ModelState, stem: &str, names: &mut Names, out: &m
             match welded.mass_properties() {
                 Some(mp) => {
                     let cover = declared.cover(&chain, b);
-                    if let Cover::Mismatch { link, carried, here } = cover {
-                        let file = doc.links.get(&link).map(|l| l.path.as_str());
-                        out.warnings.push(format!("mass_declared_mismatch: body `{}`: {}", b.name, mismatch_text(carried, here, file)));
-                    }
                     let rho = match cover {
                         // A declared mass spread at one density over the exact volume (kg/mm³), the
                         // mesh giving only how that mass spreads.
@@ -273,11 +269,26 @@ fn parts(doc: &Document, st: &ModelState, stem: &str, names: &mut Names, out: &m
                         }
                         // A declared mass that cannot be spread over it leaves its mass unknown:
                         // its link carries none of it, never its material's.
-                        Cover::Declared { density: None, .. } | Cover::Carried { density: None, .. } => None,
+                        Cover::Declared { density: None, .. } | Cover::Carried { density: None, .. } => {
+                            out.warnings.push(format!(
+                                "body `{}`: the declared mass that covers it cannot be spread over it, so its mass is unknown: its link carries none of it",
+                                b.name
+                            ));
+                            None
+                        }
+                        // Nor is one that linked designs disagree on.
+                        Cover::Mismatch { link, carried, other } => {
+                            let text = mismatch_text(carried, other, doc.links.get(&link).map(|l| l.path.as_str()));
+                            out.warnings.push(format!(
+                                "mass_declared_mismatch: body `{}`: {text}, so its mass is unknown: its link carries none of it",
+                                b.name
+                            ));
+                            None
+                        }
                         // A body's material is its own, else its part's. A body without one weighs
                         // at the default material's density (its mass is not known, but a link
                         // needs one), and is listed as assumed.
-                        _ => {
+                        Cover::None => {
                             let material = doc.model_body_material(b);
                             if material.is_none() && !out.assumed_material.contains(&b.name) {
                                 out.assumed_material.push(b.name.clone());
@@ -286,12 +297,8 @@ fn parts(doc: &Document, st: &ModelState, stem: &str, names: &mut Names, out: &m
                             Some(material.as_deref().and_then(|m| doc.material_density(m)).unwrap_or(DEFAULT_DENSITY) * 1e-6)
                         }
                     };
-                    match rho {
-                        Some(rho) => masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|r| r.map(|x| x * rho)))),
-                        None => out.warnings.push(format!(
-                            "body `{}`: the declared mass that covers it cannot be spread over it, so its mass is unknown: its link carries none of it",
-                            b.name
-                        )),
+                    if let Some(rho) = rho {
+                        masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|r| r.map(|x| x * rho))));
                     }
                     append(&mut collision, &welded);
                 }

@@ -108,7 +108,8 @@ pub struct BodyMassEntry {
     /// Its physical material (the default material when none is assigned).
     pub material: String,
     /// The density it is weighed at; for a body whose mass is unknown (a declared mass that
-    /// cannot be spread over it), its material's, which it is not weighed at.
+    /// cannot be spread over it or that linked designs disagree on), its material's, which it is
+    /// not weighed at.
     pub density_g_cm3: f64,
     /// A closed solid: an open body (a surface) has no volume and adds no mass.
     pub closed: bool,
@@ -116,8 +117,9 @@ pub struct BodyMassEntry {
     pub volume_mm3: Option<f64>,
     pub mass_kg: Option<f64>,
     /// `measured` with a material, `assumed` without one (weighed at the default material's
-    /// density), `declared` under a declared mass, `unknown` under a declared mass that cannot be
-    /// spread over it (no mass), `not_applicable` for an open body.
+    /// density), `declared` under a declared mass, `unknown` (no mass) under a declared mass that
+    /// cannot be spread over it or that linked designs disagree on, `not_applicable` for an open
+    /// body.
     #[serde(default)]
     pub mass_status: MassStatus,
 }

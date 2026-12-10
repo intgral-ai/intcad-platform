@@ -173,7 +173,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          material_property_mismatch (the free property material names neither the material nor the grade of the bodies, in any case)|\
          material_process_mismatch (a library grade made by other processes only)|finish_missing|\
          process_missing|finish_property_mismatch|process_property_mismatch|mass_unknown|mass_assumed|mass_declared_mismatch (a \
-         linked design declares a standard size at another value: those bodies' row is unknown)|mass_declared_on_make (a made part \
+         linked design declares a standard size at another value, here or between two designs linked below: those bodies' row is \
+         unknown)|mass_declared_on_make (a made part \
          keeps a declared mass it does not use)|mass_declared_nested (a declared mass inside a bought part with one: not counted), \
          rows: [item], components, bodies, details?: [text]}]. Bought parts with one part number are one part only with equal \
          declared masses (else differs has mass). A row that stands for a subassembly (top level, folded, purchased or inseparable) weighs every body below it, \
@@ -644,7 +645,9 @@ fn body_facts(s: &Session, state: &ModelState, declared: &Declarations, b: &Mode
     let cover = declared.cover(&[], b);
     match &cover {
         Cover::Carried { carried, .. } => facts.source = Some(carried.source.clone()),
-        Cover::Mismatch { link, carried, here } => facts.mismatch = Some(mismatch_text(carried, *here, doc.links.get(link).map(|l| l.path.as_str()))),
+        Cover::Mismatch { link, carried, other } => {
+            facts.mismatch = Some(mismatch_text(carried, *other, doc.links.get(link).map(|l| l.path.as_str())))
+        }
         Cover::None | Cover::Declared { .. } => {}
     }
     let weighing = weigh_covered(doc, &cover, b, s.unassigned_material_mass);
