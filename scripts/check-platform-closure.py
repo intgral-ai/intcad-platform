@@ -60,8 +60,8 @@ APPROVED_WORKSPACE = {
 APPROVED_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 APPROVED_GIT = {
     "solidcore": {
-        "base": "git+https://github.com/intgral-ai/solidcore?rev=6254c36fd5736af1bc002504caa7a8b6e5a81b45",
-        "rev": "6254c36fd5736af1bc002504caa7a8b6e5a81b45",
+        "base": "git+https://github.com/intgral-ai/solidcore?rev=8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5",
+        "rev": "8f9c2dbc83ca7f14b2ca27602614bd1c91a95ea5",
         "version": "1.0.1",
     },
     "solidcore-record": {

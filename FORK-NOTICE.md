@@ -134,6 +134,45 @@ This fork branch's current list is that pinned change plus:
   blank-line deletion and everything else in #3005 (offset reach, local
   operation, surface extend, goldens, difftest, tests and fixtures) are not
   taken.
+- `676f5e2c9ceeadce399100c4b743357c07e6e8a2` (public upstream #15010,
+  "Fillet definitions through the record: Surface::Blend", by jyviko;
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`), a subset in
+  `crates/solidcore/src/blend/fillet_standard_solver/p2.rs` only: the single
+  24-line hunk in `CircularCrossSectionFsg::definition_surface` cuts the
+  edge's leader to the stations' parameter range before the round is built.
+  That leader is every edge-backed `VariableRadius` leader, whether its edge
+  is a line, a spline or a conic; the unbounded line is the motivating case.
+
+  Purpose: an unbounded line is held as a two-point NURB a million times the
+  part's size, whose control points round at about 1e-9 mm, and each move of
+  the round's frame carried that rounding into the leader, past the round's
+  bound (`leader(1)` moved from y = 20 to 19.999999998137355); in the
+  Platform regression the edited round's seed was 4.27e-4 mm off its
+  stations. Cut, the leader's control points are of the part's size and the
+  round is built on the cut curve, so build and re-certification solve the
+  same stations. No new `UpstreamFixes` flag is added; the existing
+  definition-generator gates still apply. No tolerance is changed.
+  Everything else in #15010 is not taken: the `Surface::Blend` record
+  (solidcore-record, solidcore-convert, solidcore-ops),
+  `surface/implicit.rs`, the `fillet_section/certificate.rs` change, the
+  donor's core `error.rs` change, the record validation tests, the
+  procedural-blend record/convert and tess/STEP/topology side, its tests
+  (`derive_revolved_supports.rs`, `solidcore-record/src/brep/tests.rs` and
+  `data/*.jsonl`), and the SolidCraft-side record integration.
+
+  Disclosed limit: no fixture in this fork was shown to reach the cut on a
+  non-line (curved) leader; the behavior there is the upstream hunk's.
+- Intgral local correction, not upstream: in the same
+  `p2::definition_surface`, the clamped station ends are compared in order
+  and the leader is cut only when they form a positive-length range
+  different from the whole. For a positive overlap the trim receives the
+  identical interval as the donor code; when the stations are wholly
+  disjoint from the leader's interval the leader stays uncut, the pinned
+  (pre-port) behavior, where the donor code (`Extent1d::from_min_max` swaps
+  reversed ends) would request a trim that fails. It has no flag because it
+  restores the pinned behavior in that case and changes nothing else; no
+  tolerance is changed; upstream has no correction for this at the time of
+  the port.
 - Intgral local hardening, not upstream: `topology/face/curve_on_strict.rs` and
   `p2::classify_interval_on_face_strict`. A classifier failure propagates; an
   empty classification, a coverage gap or non-finite/reversed endpoints is an
@@ -220,6 +259,7 @@ On this fork branch, changes to upstream code are limited to the pinned
 the `69061cc3c` #2491 test-only change, the `d5ace450e` #2984 intersect change
 (without its `docs/ssi.md` hunk), the `a26f816` WR-727 change, the `3c203047`
 WR-737 change, the `8a2f50821` #16717 native subset, the `82e654550` #3005
-part 1 seam-image subset, and the local law-corner series above; the tracer
-adaptation and the strict classifier are Intgral-local.
+part 1 seam-image subset, the `676f5e2c9` #15010 edge-leader subset, and the
+local law-corner series above; the tracer adaptation, the strict classifier
+and the local station-range correction are Intgral-local.
 `git diff 8ddce901671f1cebd9214a31d21895d725e886c8` shows all of them.
