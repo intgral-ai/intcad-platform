@@ -13,22 +13,22 @@ from release_eligibility_policy import (
 
 SELECTION_PINS = {
     "x86_64-unknown-linux-gnu": {
-        "compile-native.log": (209, 23, 0, "881eece67c68f3f3ecf8a56cf0c63d7818ee399028f436114eff4918daae675a"),
-        "doc-all.log": (178, 23, 12, "a21253eb1fb994e6084fdf6a996fad8d7b754e09cbc5d837f8666a89b70a0d6b"),
-        "compile-supplement-boolean.log": (65, 14, 0, "644d649ac98caa3ce984c24a1fbbca9679a9b20ea68562ba44f7f10d92c5627d"),
-        "compile-supplement-bounds.log": (170, 23, 0, "5752d5bd4e79a1c3cad96ac13f1b784bb2de361befd07c75dd845f7e7c7d9ba4"),
+        "compile-native.log": (209, 23, 0, "2195e46e10d7effaca3bdfd31901f71b8e3d5b6de4ec522cc160940d236d1f37"),
+        "doc-all.log": (178, 23, 12, "cd68f7b2fd1c2e24cca86e0ff222341e193a8fa7ac1c87d3466a4ef4282bc22a"),
+        "compile-supplement-boolean.log": (65, 14, 0, "804c015fcee4b4eb8ad2fd5dc06ca0797034fb97e0060e504763fcd0754a0b40"),
+        "compile-supplement-bounds.log": (170, 23, 0, "55b889cb3860e25beb34ab55c00cf141273b1ab9738b48fd5b48e65fbb56e224"),
     },
     "x86_64-pc-windows-msvc": {
-        "compile-native.log": (211, 22, 0, "8084139087ca2756cd27802c928123905e78848f013218c69702b6b061e5793f"),
-        "doc-all.log": (180, 22, 12, "8d2b995e8c9c74a0b89c0daa9a2ecc0ed6f897dd895f529e95851e4a8789b998"),
-        "compile-supplement-boolean.log": (63, 13, 0, "818c08a881dc5dd552209040e786402e780f846aaa166cf1dde7db3d555f5b11"),
-        "compile-supplement-bounds.log": (172, 22, 0, "077aa4eb35a2e077001d35ef10ea5fee1ab0548ac6d55c5447d252e1ed8192af"),
+        "compile-native.log": (211, 22, 0, "05c52157aef341d3b52cc36579e4d7eb9ab6dc7a0e09752911fce7c444ab77dd"),
+        "doc-all.log": (180, 22, 12, "07bb45e32693f16f835def4f35fbcbe11801cf2b5db02a37a1827a1e8b7418de"),
+        "compile-supplement-boolean.log": (63, 13, 0, "1568808aeabd4ba6d2b726ec7555ff08c0aedbcd9a66364de12e82327e678bc1"),
+        "compile-supplement-bounds.log": (172, 22, 0, "e78a30b0b8971918f151029f6f9fd861a90b5297e9902aa34db9197a3d08df4c"),
     },
     "aarch64-apple-darwin": {
-        "compile-native.log": (218, 26, 0, "5ae62372ef5794d9a833e71448fdcf63104b7e8448f726c56eeb9e3910a85944"),
-        "doc-all.log": (187, 26, 12, "a4a3a7d5eb8acb087cc92077d414b3794ea01a9301dc534faff014bf4663bec5"),
-        "compile-supplement-boolean.log": (64, 14, 0, "7f77acbb9c04bf0ec32b2b318a0f5afd1d387d6beeab2e460023ad99f8c8d54a"),
-        "compile-supplement-bounds.log": (178, 26, 0, "148e46350385e50195ac54314bc4ae608e788375a0247fcf76cfbc6242f08134"),
+        "compile-native.log": (218, 26, 0, "ffc99d63a4e550a9856f7e76f5e02573de5ba72049fc599d83f66f49a27b6499"),
+        "doc-all.log": (187, 26, 12, "e50a60eb7f9d2924393d37aa8f2dbf12f19fa19a8559613436365c5284d16e38"),
+        "compile-supplement-boolean.log": (64, 14, 0, "e8de55c21a9ca0668010f71c35bba572f584b9337fe251e7ffbb8fb8648bb503"),
+        "compile-supplement-bounds.log": (178, 26, 0, "6786adab7c5a265cd475f08a4cc68620f53c3d27d23a73c7cb9d98e2ad3ed5e6"),
     },
 }
 
