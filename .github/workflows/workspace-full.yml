@@ -39,6 +39,12 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.99.1'
       CARGO_TERM_COLOR: never
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # The gate replays the committed regression seeds and the fixed cases only.
+      # Random property inputs are not drawn here (maintainer decision). Upstream
+      # SolidCraft excludes `boolean_props` from its default CI test selection and
+      # runs it with `PROPTEST_CASES=32` in its scheduled or manually dispatched
+      # `property-tests` job.
+      PROPTEST_CASES: '0'
     steps:
       - name: Enable long Windows paths
         if: ${{ runner.os == 'Windows' }}
@@ -106,6 +112,7 @@ jobs:
             echo "image_os=${ImageOS:-unknown}"
             echo "image_version=${ImageVersion:-unknown}"
             echo "cargo_target_dir=$target_dir"
+            echo "proptest_cases=${PROPTEST_CASES:-unset}"
             git rev-parse HEAD
             git --version
             rustc -Vv

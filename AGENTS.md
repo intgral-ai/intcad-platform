@@ -106,7 +106,9 @@ test alone and requires a normal test failure. An unlisted failure, a listed
 test that passes, or a crash fails the gate. Remove a ledger entry in the
 same change that makes its test pass. The bind job records the three
 results for one head SHA and run attempt; the macOS crash-report artifact
-is diagnostic only.
+is diagnostic only. The gate sets `PROPTEST_CASES=0`: property tests replay
+committed regression seeds without drawing new inputs, and fixed `#[test]`
+cases run as before.
 
 ## Shared: Review and handoff
 
