@@ -44,8 +44,9 @@ fn temp_name(path: &Path, _tag: &str, pid: u32, sequence: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{}.tmp", base36(u64::from(pid)), base36(sequence)))
 }
 
-/// The value in base 36 (`0`-`9`, `a`-`z`): the shortest alphabet in which a u32 pid (7 digits)
-/// and a u64 sequence (13 digits) together fill the room the old name gave the pid and the clock.
+/// The value in base 36 (`0`-`9`, `a`-`z`): a compact encoding (base 32 would also fit) in
+/// which a u32 pid (7 digits) and a u64 sequence (13 digits) together fill the room the old name
+/// gave the pid and the clock.
 fn base36(mut value: u64) -> String {
     const DIGITS: [char; 36] = [
         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',

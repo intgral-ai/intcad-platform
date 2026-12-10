@@ -5249,12 +5249,6 @@ fn feature_tools_with_constructor(
                 None => 0.0,
             };
             let mut travel = 0.0f64;
-            // The no-crossing compatibility exception applies only when this operation machines
-            // a sheet under the sheet module's existing eligibility rule: the feature's targets,
-            // else its participants, else its component's bodies, with "*" resolved. This is
-            // separate from the tool-grouping `sheet` flag below, which keeps base/v7 behavior.
-            let feature_targets = crate::plain(targets);
-            let sheet_machining = more::any_eligible_sheet(f, st, &feature_targets);
             let d = match extent.to {
                 Some(p) => {
                     let off = match &extent.to_offset {
@@ -5293,9 +5287,14 @@ fn feature_tools_with_constructor(
                             // A sheet-metal tool is a thin wall whose partial-depth To face can
                             // run parallel to the extrusion (a wall the centre line never
                             // crosses). The exact query succeeded but found no crossing of the
-                            // selected face; this target-only sheet route keeps the certified
-                            // pick level. The solid certified route refuses instead.
-                            if !sheet_machining {
+                            // selected face; component-scoped sheet eligibility (the feature's
+                            // targets, else its participants, else its component's bodies, with
+                            // "*" resolved) permits the certified pick level. The solid
+                            // certified route refuses instead. This is separate from the
+                            // tool-grouping `sheet` flag, which keeps base/v7 behavior.
+                            let feature_targets = crate::plain(targets);
+                            let allow_sheet_pick_level = more::any_eligible_sheet(f, st, &feature_targets);
+                            if !allow_sheet_pick_level {
                                 return Err(DocError::Invalid(
                                     "the profile centre's path does not meet the selected face; pick a face the extrusion reaches or use a Distance"
                                         .into(),
