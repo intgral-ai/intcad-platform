@@ -420,16 +420,88 @@ jobs:
             done
             printf '%s\n' "$value"
           }
+          json_unescape_path() {
+            printf '%s\n' "$1" | sed -e 's|\\/|/|g' -e 's|\\\\|\\|g'
+          }
+          proc_path_ips_python() {
+            file="$1"
+            "$python_bin" -B - "$file" 2>/dev/null <<'PY'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+                  handle.readline()
+                  body = json.loads(handle.read())
+          except Exception:
+              sys.exit(1)
+          proc = body.get("procPath")
+          if not isinstance(proc, str) or not proc:
+              sys.exit(1)
+          print(proc)
+          PY
+          }
           proc_path() {
             file="$1"
             case "$file" in
               *.ips)
-                sed -n 's/.*"procPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1
+                value=""
+                if [ -n "$python_bin" ]; then
+                  value=$(proc_path_ips_python "$file")
+                fi
+                if [ -n "$value" ]; then
+                  printf '%s\n' "$value"
+                  return 0
+                fi
+                value=$(sed -n 's/.*"procPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" 2>/dev/null | head -n 1)
+                [ -n "$value" ] || return 0
+                json_unescape_path "$value"
                 ;;
               *.crash)
                 sed -n 's/^Path:[[:space:]]*//p' "$file" 2>/dev/null | head -n 1
                 ;;
             esac
+          }
+          proc_name_ips_python() {
+            file="$1"
+            "$python_bin" -B - "$file" 2>/dev/null <<'PY'
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+                  handle.readline()
+                  body = json.loads(handle.read())
+          except Exception:
+              sys.exit(1)
+          proc = body.get("procName")
+          if not isinstance(proc, str) or not proc:
+              sys.exit(1)
+          print(proc)
+          PY
+          }
+          proc_name() {
+            file="$1"
+            value=""
+            if [ -n "$python_bin" ]; then
+              value=$(proc_name_ips_python "$file")
+            fi
+            if [ -z "$value" ]; then
+              printf '%s\n' unknown
+              return 0
+            fi
+            base=${value##*/}
+            case "$base" in
+              ""|*[!A-Za-z0-9._+-]*)
+                printf '%s\n' unknown
+                return 0
+                ;;
+            esac
+            if [ "${#base}" -gt 64 ]; then
+              printf '%s\n' unknown
+              return 0
+            fi
+            printf '%s\n' "$base"
           }
           have_records=0
           python_bin=python3
@@ -496,7 +568,6 @@ jobs:
               if grep -F -xq -- "$value" "$records" 2>/dev/null; then
                 return 0
               fi
-              return 1
             fi
             target_norm=$(normalize_path "$target_dir")
             [ -n "$target_norm" ] || return 1
@@ -627,6 +698,10 @@ jobs:
               if [ "$report_rc" -eq 0 ] || [ "$report_rc" -eq 3 ]; then
                 continue
               fi
+              name=$(proc_name "$src")
+              name=$(printf '%s' "$name" | tr -d '\r\n')
+              [ -n "$name" ] || name=unknown
+              printf 'skipped %s\n' "$name" >> "$index" 2>/dev/null || true
               skipped=$((skipped + 1))
             done < "$list"
             rm -f "$list" 2>/dev/null || true
