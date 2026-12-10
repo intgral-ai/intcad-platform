@@ -10,9 +10,9 @@ import re
 import subprocess
 
 
-SOURCE = "bf8988db47105666e33d29a5fad32d4d95d857db"
-TREE = "deec47961f6b3a7411ac508d4926ddf6be096fa2"
-LOCK = "c70683b9fc8614bbefe38149b2047ee2aae4b49ec9493dfdcd12f8e60253d941"
+SOURCE = "e8c576e144d40e69d2875eac7c4b4da5d28adede"
+TREE = "2efa85c766d2f8210b43e6c76f1912c423da881c"
+LOCK = "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1"
 RUST = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 WORKFLOW_REF = "intgral-ai/intcad-platform/.github/workflows/release-test-inventory.yml@refs/heads/main"

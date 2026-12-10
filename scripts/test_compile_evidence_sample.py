@@ -92,9 +92,9 @@ class SampleContextFixtureTests(unittest.TestCase):
     def test_reviewed_fixture_keeps_its_source_and_inventory_pins(self):
         policy = json.loads(Path(__file__).with_name("release-eligibility-policy.json").read_text())
         self.assertEqual(policy["source"], {
-            "revision": "bf8988db47105666e33d29a5fad32d4d95d857db",
-            "tree": "deec47961f6b3a7411ac508d4926ddf6be096fa2",
-            "lockSha256": "c70683b9fc8614bbefe38149b2047ee2aae4b49ec9493dfdcd12f8e60253d941",
+            "revision": "e8c576e144d40e69d2875eac7c4b4da5d28adede",
+            "tree": "2efa85c766d2f8210b43e6c76f1912c423da881c",
+            "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1",
         })
         self.assertEqual({target: p["native-all"]["cases"] for target, p in policy["targets"].items()}, {
             "x86_64-unknown-linux-gnu": 6756, "x86_64-pc-windows-msvc": 6696, "aarch64-apple-darwin": 6746,
@@ -216,7 +216,7 @@ class CompileSampleTests(unittest.TestCase):
         self.assertEqual(text.count("persist-credentials: false"), 2)
         self.assertIn("github.workflow_sha == github.sha", text)
         self.assertIn("ref: ${{ github.workflow_sha }}", text)
-        self.assertIn("ref: bf8988db47105666e33d29a5fad32d4d95d857db", text)
+        self.assertIn("ref: e8c576e144d40e69d2875eac7c4b4da5d28adede", text)
         self.assertIn("python -B scripts/collect_compile_evidence_sample.py", text)
         self.assertIn("name: platform-compile-sample-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}",
                       text)
