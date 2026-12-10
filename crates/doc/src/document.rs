@@ -3129,6 +3129,10 @@ pub struct LinkedBodyProperties {
     /// weighs by it here unless a declaration here covers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<crate::declared_mass::CarriedMass>,
+    /// The body is sheet metal in the source design, or in one that design links: here it is a
+    /// plain solid body without a flat pattern.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet_metal: bool,
 }
 
 impl LinkedBodyProperties {
@@ -3957,6 +3961,55 @@ impl Document {
         // Names a design saved before they were stored does not have: in order, as before.
         let mut rest = free.into_iter();
         bodies.into_iter().zip(found).filter_map(|(name, slot)| Some((name, slot.or_else(|| rest.next())?))).collect()
+    }
+
+    /// The bodies of `model` that are sheet metal in the design they are linked from
+    /// ([`LinkedBodyProperties::sheet_metal`]), and the copies a pattern, a mirror or a move made
+    /// of them, by name, with that design's path as the link keeps it. Their flat patterns are
+    /// not here.
+    pub fn linked_sheet_bodies(&self, model: &crate::Model) -> std::collections::HashMap<String, &str> {
+        let links: std::collections::HashMap<u64, &DesignLink> =
+            self.links.values().filter(|l| l.inherited.iter().any(|p| p.sheet_metal)).map(|l| (l.feature, l)).collect();
+        if links.is_empty() {
+            return Default::default();
+        }
+        // Each with the feature that made it: a later body may take the name of one removed.
+        let mut sheets: std::collections::HashMap<String, (u64, &str)> = std::collections::HashMap::new();
+        for f in &self.features {
+            let link = links.get(&f.id);
+            let sources = match &f.kind {
+                FeatureKind::Pattern { bodies, .. }
+                | FeatureKind::Mirror { bodies, combine: false, .. }
+                | FeatureKind::Move { bodies, copy: true, .. } => bodies.as_slice(),
+                _ => &[],
+            };
+            if link.is_none() && !sources.iter().any(|b| sheets.contains_key(&**b)) {
+                continue;
+            }
+            let Some(result) = model.result(f.id).filter(|r| r.error.is_none() && !r.skipped) else { continue };
+            if let Some(link) = link {
+                for (name, slot) in self.linked_body_slots(link, &result.state) {
+                    if link.inherited.get(slot).is_some_and(|p| p.sheet_metal) {
+                        sheets.insert(name.to_string(), (f.id, link.path.as_str()));
+                    }
+                }
+                continue;
+            }
+            // A source's copies are made together, the sources in order.
+            let made: Vec<&str> = result.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.as_str()).collect();
+            let each = (made.len() / sources.len().max(1)).max(1);
+            for (k, name) in made.into_iter().enumerate() {
+                if let Some((_, design)) = sources.get(k / each).and_then(|b| sheets.get(&**b)).copied() {
+                    sheets.insert(name.to_string(), (f.id, design));
+                }
+            }
+        }
+        let state = model.state();
+        sheets
+            .into_iter()
+            .filter(|(name, (feature, _))| state.body(name).is_some_and(|b| b.feature == *feature))
+            .map(|(name, (_, d))| (name, d))
+            .collect()
     }
 
     /// Recorded transfers already converted geometry into the new local frame.

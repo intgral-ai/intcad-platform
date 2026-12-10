@@ -77,6 +77,160 @@ mod imp {
         touched();
         std::fs::create_dir_all(path)
     }
+    /// Whether the path names a folder the caller may access.
+    pub fn is_folder(path: &str) -> bool {
+        check(path).is_ok() && {
+            touched();
+            std::path::Path::new(path).is_dir()
+        }
+    }
+    /// The entries of the folder at `path`, sorted by name; `None` when nothing is there. A file,
+    /// a link or anything else that is not a folder is refused, and so is a folder with a name
+    /// that is not Unicode or with more than [`MAX_FOLDER_ENTRIES`] entries.
+    pub fn list_folder(path: &str) -> Result<Option<Vec<FolderEntry>>> {
+        check(path)?;
+        touched();
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !meta.is_dir() {
+            let what = if meta.is_file() { "a file, not a folder" } else { "not a folder (a link or a device)" };
+            return Err(Error::new(ErrorKind::InvalidInput, what));
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if out.len() >= MAX_FOLDER_ENTRIES {
+                return Err(Error::new(ErrorKind::InvalidData, format!("a folder of more than {MAX_FOLDER_ENTRIES} entries")));
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|name| Error::new(ErrorKind::InvalidData, format!("`{}`: a name that is not Unicode", name.to_string_lossy())))?;
+            out.push(FolderEntry { regular: entry.file_type()?.is_file(), name });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(out))
+    }
+    /// Make the folder at `path` hold exactly `files` (names and bytes), all at once or not at
+    /// all. The files are written into a new folder beside it (`intcad-staging-…`), which then
+    /// takes its place in one rename; an earlier folder moves aside first (`intcad-previous-…`)
+    /// and its files are removed after. `replaceable` judges what an earlier folder holds, before
+    /// anything is written and again just before the swap; `step(done, total)` hears how many
+    /// files are written and stops the call (`Interrupted`) by answering `false`. Refused,
+    /// stopped or failing part way, the folder is as it was and nothing is left beside it. The
+    /// folder above it must exist. Each name must be one plain file name, no two alike in any
+    /// case. Of what the earlier folder held only its files are removed, so anything else stays in
+    /// the folder moved aside, which the reply then names ([`Replaced::left_behind`]); so does the
+    /// error, should the earlier folder not go back.
+    pub fn replace_folder(
+        path: &str,
+        files: &[(String, Vec<u8>)],
+        replaceable: &dyn Fn(&[FolderEntry]) -> std::result::Result<(), String>,
+        step: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Replaced> {
+        use std::path::Path;
+        plain_names(files)?;
+        check(path)?;
+        touched();
+        let target = Path::new(path);
+        let (Some(_), Some(above)) = (target.file_name(), target.parent()) else {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a folder to write into"));
+        };
+        let above = if above.as_os_str().is_empty() { Path::new(".") } else { above };
+        if !is_folder(&above.to_string_lossy()) {
+            return Err(Error::new(ErrorKind::NotFound, "its folder does not exist; create the folder first"));
+        }
+        if let Some(entries) = list_folder(path)? {
+            replaceable(&entries).map_err(refused)?;
+        }
+        let staging = beside(above, "staging", true)?;
+        let done = fill(&staging, files, step).and_then(|()| {
+            // Judged again: the folder may have changed while the files were written.
+            let entries = list_folder(path)?;
+            if let Some(entries) = &entries {
+                replaceable(entries).map_err(refused)?;
+            }
+            let mut rename = |from: &Path, to: &Path| {
+                touched();
+                crate::safe_write::rename_with_retry(|| std::fs::rename(from, to), cfg!(windows), std::thread::sleep)
+            };
+            swap(target, above, &staging, entries, &mut rename)
+        });
+        if done.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        done
+    }
+    /// Write `files` into the new folder `staging`, asking `step` before each and once after all.
+    fn fill(staging: &std::path::Path, files: &[(String, Vec<u8>)], step: &mut dyn FnMut(usize, usize) -> bool) -> Result<()> {
+        for (i, (name, bytes)) in files.iter().enumerate() {
+            if !step(i, files.len()) {
+                return Err(stopped());
+            }
+            let at = staging.join(name);
+            check(&at.to_string_lossy())?;
+            touched();
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&at)?;
+            std::io::Write::write_all(&mut f, bytes)?;
+            // On the disk before the rename that publishes it.
+            f.sync_all()?;
+        }
+        if step(files.len(), files.len()) { Ok(()) } else { Err(stopped()) }
+    }
+    /// Put `staging` in `target`'s place: one rename when there is no folder yet; otherwise the
+    /// earlier folder moves aside, `staging` takes its name (the earlier one goes back if that
+    /// fails), and the earlier folder's files and then the folder itself are removed.
+    pub(super) fn swap(
+        target: &std::path::Path,
+        above: &std::path::Path,
+        staging: &std::path::Path,
+        entries: Option<Vec<FolderEntry>>,
+        rename: &mut dyn FnMut(&std::path::Path, &std::path::Path) -> Result<()>,
+    ) -> Result<Replaced> {
+        let Some(entries) = entries else {
+            rename(staging, target)?;
+            return Ok(Replaced::default());
+        };
+        let previous = beside(above, "previous", false)?;
+        rename(target, &previous)?;
+        if let Err(e) = rename(staging, target) {
+            return Err(match rename(&previous, target) {
+                Ok(()) => e,
+                Err(_) => Error::new(e.kind(), format!("{e}; the folder as it was is now {}: give it its name back", previous.display())),
+            });
+        }
+        for e in entries.iter().filter(|e| e.regular) {
+            let _ = std::fs::remove_file(previous.join(&e.name));
+        }
+        let left_behind = std::fs::remove_dir(&previous).is_err().then(|| previous.to_string_lossy().into_owned());
+        Ok(Replaced { names: entries.into_iter().map(|e| e.name).collect(), left_behind })
+    }
+    /// A name in `above` that nothing has: `intcad-<purpose>-<process>-<n>`, without a leading
+    /// dot so a design folder's scope reaches it; with `make`, the folder is made too, so no one
+    /// else takes the name.
+    fn beside(above: &std::path::Path, purpose: &str, make: bool) -> Result<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..64 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let at = above.join(format!("intcad-{purpose}-{}-{n}", std::process::id()));
+            check(&at.to_string_lossy())?;
+            touched();
+            if make {
+                match std::fs::create_dir(&at) {
+                    Ok(()) => return Ok(at),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if std::fs::symlink_metadata(&at).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+                return Ok(at);
+            }
+        }
+        Err(Error::new(ErrorKind::AlreadyExists, "no free name beside the folder"))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -143,9 +297,111 @@ mod imp {
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
+    /// Files are keyed by their whole path here: any path that is not a file is a folder.
+    pub fn is_folder(path: &str) -> bool {
+        !exists(path)
+    }
+    /// The files below `path/` by their name there, and the folders holding deeper ones; `None`
+    /// when there is nothing below it. A file is not a folder.
+    pub fn list_folder(path: &str) -> Result<Option<Vec<FolderEntry>>> {
+        if exists(path) {
+            return Err(Error::new(ErrorKind::InvalidInput, "a file, not a folder"));
+        }
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        let mut found: BTreeMap<String, bool> = BTreeMap::new();
+        FILES.with(|f| {
+            for rest in f.borrow().keys().filter_map(|k| k.strip_prefix(&prefix)) {
+                match rest.split_once('/') {
+                    Some((folder, _)) => {
+                        found.entry(folder.to_string()).or_insert(false);
+                    }
+                    None => {
+                        found.insert(rest.to_string(), true);
+                    }
+                }
+            }
+        });
+        if found.len() > MAX_FOLDER_ENTRIES {
+            return Err(Error::new(ErrorKind::InvalidData, format!("a folder of more than {MAX_FOLDER_ENTRIES} entries")));
+        }
+        Ok((!found.is_empty()).then(|| found.into_iter().map(|(name, regular)| FolderEntry { name, regular }).collect()))
+    }
+    /// As natively, at once: nothing changes until `step` has heard of every file.
+    pub fn replace_folder(
+        path: &str,
+        files: &[(String, Vec<u8>)],
+        replaceable: &dyn Fn(&[FolderEntry]) -> std::result::Result<(), String>,
+        step: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Replaced> {
+        plain_names(files)?;
+        let entries = list_folder(path)?;
+        if let Some(entries) = &entries {
+            replaceable(entries).map_err(refused)?;
+        }
+        for done in 0..=files.len() {
+            if !step(done, files.len()) {
+                return Err(stopped());
+            }
+        }
+        let folder = path.trim_end_matches('/');
+        let entries = entries.unwrap_or_default();
+        for e in entries.iter().filter(|e| e.regular) {
+            let _ = remove(&format!("{folder}/{}", e.name));
+        }
+        for (name, bytes) in files {
+            write(&format!("{folder}/{name}"), bytes)?;
+        }
+        Ok(Replaced { names: entries.into_iter().map(|e| e.name).collect(), left_behind: None })
+    }
 }
 
 pub use imp::*;
+
+/// One entry of a folder: its name, and whether it is a regular file (not a folder, a link or a
+/// device).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub regular: bool,
+}
+
+/// What [`replace_folder`] replaced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// The names the earlier folder held; empty when there was none.
+    pub names: Vec<String>,
+    /// The earlier folder, moved aside, when it could not be removed (a file in it was in use, or
+    /// one came in meanwhile).
+    pub left_behind: Option<String>,
+}
+
+/// The most entries [`list_folder`] reads of one folder.
+pub const MAX_FOLDER_ENTRIES: usize = 100_000;
+
+/// Refuse files whose names are not one plain file name each (no folder in them, not `.` or
+/// `..`, no NUL), or that two share in any case (Windows and macOS do not tell them apart).
+fn plain_names(files: &[(String, Vec<u8>)]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for (name, _) in files {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("{name:?} is not a plain file name")));
+        }
+        if !seen.insert(name.to_lowercase()) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("two files are named {name:?}, in some case")));
+        }
+    }
+    Ok(())
+}
+
+/// A caller's refusal of what a folder holds, as an error.
+fn refused(why: String) -> Error {
+    Error::new(ErrorKind::AlreadyExists, why)
+}
+
+/// The caller stopped the call.
+fn stopped() -> Error {
+    Error::new(ErrorKind::Interrupted, "cancelled")
+}
 
 /// The folders an agent's commands may read, write and delete in (an MCP server's, see
 /// docs/mcp.md). While a scope is active on this thread ([`scoped`]), every file call here
@@ -412,8 +668,9 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
     None
 }
 
-/// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
-fn device_name(name: &str) -> bool {
+/// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`),
+/// for any system: a name a design or a release package makes must not be one.
+pub fn device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     let numbered =
         |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
@@ -1182,5 +1439,138 @@ mod tests {
     fn directories_are_not_files() {
         let dir = std::env::temp_dir().to_string_lossy().to_string();
         assert!(super::read(&dir, 1024).is_err());
+    }
+
+    /// The names in a folder, sorted.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// A folder's entries come sorted by name, each a regular file or not; a path with nothing
+    /// there has none; a file is not a folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_folder_lists_its_entries_and_a_file_is_not_a_folder() {
+        use super::FolderEntry;
+        let dir = std::env::temp_dir().join(format!("intcad-vfs-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        assert_eq!(super::list_folder(&dir.to_string_lossy()).unwrap(), None);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        assert_eq!(
+            super::list_folder(&dir.to_string_lossy()).unwrap(),
+            Some(vec![
+                FolderEntry { name: "a.txt".into(), regular: true },
+                FolderEntry { name: "b.txt".into(), regular: true },
+                FolderEntry { name: "sub".into(), regular: false },
+            ])
+        );
+        assert_eq!(super::list_folder(&at("sub")).unwrap(), Some(Vec::new()));
+        let e = super::list_folder(&at("a.txt")).unwrap_err();
+        assert!(e.to_string().contains("not a folder"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder comes to hold the files given all at once or not at all: made when missing, an
+    /// earlier one's files replaced (and named); refused by the caller's check, stopped by the
+    /// caller or failing on a file part way, it stays as it was, with nothing left beside it.
+    /// Names that are not one plain name each, or that two files share in any case, and a missing
+    /// folder above it are refused before anything is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_folder_is_replaced_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("intcad-vfs-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out");
+        let path = target.to_string_lossy().into_owned();
+        let files = |names: &[&str]| -> Vec<(String, Vec<u8>)> { names.iter().map(|n| (n.to_string(), n.as_bytes().to_vec())).collect() };
+        let any = |_: &[super::FolderEntry]| Ok::<(), String>(());
+        let mut go = |_: usize, _: usize| true;
+        assert_eq!(super::replace_folder(&path, &files(&["a", "b"]), &any, &mut go).unwrap(), super::Replaced::default());
+        assert_eq!(names_in(&target), ["a", "b"]);
+        assert_eq!(std::fs::read(target.join("a")).unwrap(), b"a");
+        let replaced = super::replace_folder(&path, &files(&["b", "c"]), &any, &mut go).unwrap();
+        assert_eq!(replaced, super::Replaced { names: vec!["a".into(), "b".into()], left_behind: None });
+        assert_eq!(names_in(&target), ["b", "c"]);
+        assert_eq!(names_in(&dir), ["out"]);
+
+        let refuse = |entries: &[super::FolderEntry]| Err::<(), String>(format!("holds {}", entries[0].name));
+        let e = super::replace_folder(&path, &files(&["d"]), &refuse, &mut go).unwrap_err();
+        assert!(e.to_string().contains("holds b"), "{e}");
+        let mut calls = Vec::new();
+        let mut stop = |done: usize, total: usize| {
+            calls.push((done, total));
+            done < 2
+        };
+        let e = super::replace_folder(&path, &files(&["d", "e", "f"]), &any, &mut stop).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+        assert_eq!(calls, [(0, 3), (1, 3), (2, 3)]);
+        let long = "x".repeat(300);
+        assert!(super::replace_folder(&path, &files(&["d", &long, "f"]), &any, &mut go).is_err(), "no file system takes a 300-byte name");
+        let refused: [&[&str]; 8] = [&["", "a"], &[".."], &["."], &["a/b"], &["a\\b"], &["a", "a"], &["A", "a"], &["x\u{0}y"]];
+        for bad in refused {
+            assert!(super::replace_folder(&path, &files(bad), &any, &mut go).is_err(), "{bad:?}");
+        }
+        let missing = dir.join("missing").join("out").to_string_lossy().into_owned();
+        assert!(super::replace_folder(&missing, &files(&["a"]), &any, &mut go).is_err());
+        let e = super::replace_folder(&target.join("b").to_string_lossy(), &files(&["a"]), &any, &mut go).unwrap_err();
+        assert!(e.to_string().contains("not a folder"), "{e}");
+        assert_eq!(names_in(&target), ["b", "c"]);
+        assert_eq!((std::fs::read(target.join("b")).unwrap(), std::fs::read(target.join("c")).unwrap()), (b"b".to_vec(), b"c".to_vec()));
+        assert_eq!(names_in(&dir), ["out"], "nothing left beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An earlier folder that could neither be replaced nor put back is named, so a person finds
+    /// it; nothing in it is lost.
+    #[test]
+    fn a_folder_that_could_not_be_put_back_is_named() {
+        use std::io::{Error, ErrorKind};
+        let dir = std::env::temp_dir().join(format!("intcad-vfs-putback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (target, staging) = (dir.join("out"), dir.join("staged"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(target.join("a"), b"earlier").unwrap();
+        let entries = super::list_folder(&target.to_string_lossy()).unwrap();
+        let mut renames = 0;
+        let mut once = |from: &std::path::Path, to: &std::path::Path| {
+            renames += 1;
+            if renames == 1 { std::fs::rename(from, to) } else { Err(Error::new(ErrorKind::PermissionDenied, "in use")) }
+        };
+        let e = super::imp::swap(&target, &dir, &staging, entries, &mut once).unwrap_err().to_string();
+        let left = names_in(&dir).into_iter().find(|n| n.starts_with("intcad-previous-")).unwrap();
+        assert!(e.contains("in use") && e.contains(&left), "{e}");
+        assert_eq!(std::fs::read(dir.join(&left).join("a")).unwrap(), b"earlier");
+
+        // Replaced, but a file came into the earlier folder meanwhile: it stays, and is named.
+        std::fs::rename(dir.join(&left), &target).unwrap();
+        let entries = super::list_folder(&target.to_string_lossy()).unwrap();
+        let mut late = |from: &std::path::Path, to: &std::path::Path| {
+            std::fs::rename(from, to)?;
+            if to != target { std::fs::write(to.join("late"), b"new") } else { Ok(()) }
+        };
+        let done = super::imp::swap(&target, &dir, &staging, entries, &mut late).unwrap();
+        let left = done.left_behind.expect("the folder that stayed is named");
+        assert_eq!(names_in(std::path::Path::new(&left)), ["late"]);
+        assert_eq!((done.names, names_in(&target)), (vec!["a".to_string()], Vec::<String>::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Device names are told in any case, with or without an extension.
+    #[test]
+    fn device_names_are_told_with_or_without_an_extension() {
+        for name in ["CON", "con", "NUL.txt", "nul.v2", "COM1", "lpt9.step", "AUX"] {
+            assert!(super::device_name(name), "{name}");
+        }
+        for name in ["CON_", "console", "NUL_.v2", "COM10", "PN-1"] {
+            assert!(!super::device_name(name), "{name}");
+        }
     }
 }

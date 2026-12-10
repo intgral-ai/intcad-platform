@@ -233,7 +233,8 @@ pub struct BomRow {
     pub mass_source: String,
     /// `normal`, `purchased` or `inseparable`.
     pub bom_type: String,
-    /// Its files in a release package; empty, as there is none yet.
+    /// Its files in a release package (`file.export_release`): a made part's STEP file, then a flat
+    /// pattern DXF per sheet metal body. Empty in `assembly.bom`, and for a bought part.
     pub files: Vec<String>,
     /// The components' ids; 0 for the design's own bodies.
     pub components: Vec<u64>,
@@ -533,6 +534,138 @@ pub struct DeclaredMassReply {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// `file.export_release`: a release package, the folder a shop quotes every made part from
+/// without opening the design. Any other key is refused at every check level, the default too: a
+/// misspelt one would change what goes to the shop unseen.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ReleaseParams {
+    /// The folder to write: made when it is missing (the folder above it must exist); an earlier
+    /// package in it (its `manifest.json` and the files that lists) is replaced whole. A folder
+    /// that holds anything else is refused, naming it.
+    pub path: String,
+}
+
+/// What `file.export_release` wrote.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Release {
+    /// The folder.
+    pub path: String,
+    /// Whether a shop can quote every made part from the package as it is: `not_ready` is empty.
+    pub ready: bool,
+    /// Why not, each reason once with the rows it concerns, in the order of its code. The files
+    /// are written all the same.
+    pub not_ready: Vec<ReleaseReason>,
+    /// The files written, by name: each made part's STEP file and flat patterns in the order of
+    /// its row, `bom.csv`, `bom.json`, then `manifest.json`.
+    pub files: Vec<String>,
+    /// The files of made parts that could not be written, each with why.
+    pub not_written: Vec<ReleaseSkipped>,
+    /// The design file the package was made from.
+    pub design: ReleaseDesign,
+    /// The files of the earlier package in the folder that it replaced, by name; empty when there
+    /// was none.
+    pub replaced: Vec<String>,
+    /// The earlier package's folder, moved aside, when it could not be removed; left out when it
+    /// was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_behind: Option<String>,
+    /// Every warning of the bill of materials, as `assembly.bom` gives them; the manifest has them
+    /// too.
+    pub warnings: Vec<BomWarning>,
+}
+
+/// What keeps a release package from being ready, as a fixed word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseReasonCode {
+    /// A part number names more than one part (`details`: those part numbers).
+    PartNumberConflict,
+    /// A made part's `material_status` is not `grade`: a body without a material, or with one
+    /// that has no grade (a row without bodies does not count).
+    MaterialNotGraded,
+    /// A made part with a mesh body, which a STEP file can't hold, has no STEP file (see
+    /// `not_written`).
+    StepNotWritten,
+    /// A sheet metal body's flat pattern could not be written (see `not_written`; `details` says
+    /// why, naming the feature that changed the body, or the linked design it comes from).
+    FlatPatternNotWritten,
+    /// A made part without a finish.
+    FinishMissing,
+    /// A made part without a process.
+    ProcessMissing,
+    /// Features that fail, so parts may lack what they make (`details`: their names).
+    FeatureFailed,
+    /// The timeline is rolled back, so the parts lack the features after it (`details`: the first
+    /// of them).
+    TimelineRolledBack,
+    /// The design has changes its file does not have (hiding or showing bodies counts): the
+    /// package is the design as it is, the digest the file's.
+    UnsavedChanges,
+    /// The design has no file: the package has no design digest.
+    NeverSaved,
+    /// The design's file could not be read back: the package has no design digest.
+    DesignFileUnreadable,
+    /// The design's file was written again since the design packaged was read from it or saved to
+    /// it, by another program or by a save while the package was made: the digest is the file's,
+    /// and the package may not be what it holds.
+    DesignFileChanged,
+}
+
+/// One reason a release package is not ready.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReleaseReason {
+    pub code: ReleaseReasonCode,
+    /// The items of the rows it concerns; empty for the design's own reasons.
+    pub rows: Vec<usize>,
+    /// The bodies concerned, by name; empty when it concerns the rows as a whole.
+    pub bodies: Vec<String>,
+    /// What a person needs to settle it; left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+}
+
+/// A file of a release package as its manifest lists it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReleaseFile {
+    pub name: String,
+    /// Its SHA-256, as lowercase hex.
+    pub sha256: String,
+    pub bytes: u64,
+    /// The item of the row it belongs to; `null` for `bom.csv` and `bom.json`.
+    pub row: Option<usize>,
+}
+
+/// A made part's file that a release package could not write.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReleaseSkipped {
+    /// `step_not_written` or `flat_pattern_not_written`.
+    pub code: ReleaseReasonCode,
+    /// The name it would have had.
+    pub file: String,
+    /// The item of its row.
+    pub row: usize,
+    /// The sheet metal body, or the first mesh body.
+    pub body: String,
+    /// The feature that is not sheet metal and changed the body (such as a fillet), when that is
+    /// why.
+    pub feature: Option<String>,
+    /// The file of the linked design the body comes from, when that is why.
+    pub design: Option<String>,
+    /// Why, in words.
+    pub reason: String,
+}
+
+/// The design file a release package was made from.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReleaseDesign {
+    /// Its name, without its folder; `null` when the design was never saved.
+    pub file: Option<String>,
+    /// The SHA-256 of the file as saved, read back from it, as lowercase hex; `null` when there
+    /// is no file or it could not be read.
+    pub sha256: Option<String>,
 }
 
 #[cfg(test)]

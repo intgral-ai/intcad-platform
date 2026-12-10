@@ -2653,3 +2653,970 @@ fn a_bought_module_declared_whole_counts_once_over_the_parts_declared_inside_it(
     assert_eq!(placed["declared"], json!([{"component": module, "name": "Module", "mass_g": 100.0, "source": "module datasheet"}]), "{placed}");
     assert!(nested(&placed), "{placed}");
 }
+
+/// Where [`shop_ready`] saves its design in a test's folder: a folder of its own, so the folder
+/// beside it holds only what a release writes.
+fn saved_design(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("design").join("design.sc")
+}
+
+/// Save the design as [`saved_design`] in `dir`.
+fn save_in(s: &mut Session, dir: &std::path::Path) {
+    let path = saved_design(dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    run(s, "file.save", json!({"path": path}));
+}
+
+/// A 2 mm sheet metal bracket with one flange, its body BracketBody, in the active component.
+fn sheet_bracket(s: &mut Session) {
+    run(
+        s,
+        "sheet.manage_rules",
+        json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true}),
+    );
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "Base", "body_name": "BracketBody"}));
+    run(s, "sheet.flange", json!({"edges": [[15, 0, 2]], "height": 15}));
+}
+
+/// The assembly a shop quotes from: a 3 mm plate (PL-100 revision B, 6061-T6) placed three
+/// times, a hinge placed twice holding a 304 pin (PN-040), a bought bolt (PN-2) without a
+/// material, an S235JR washer (PN-10) and a 2 mm 5052-H32 sheet metal bracket (BR-200 revision
+/// A, its body BracketBody). Every made part has a process and a finish. Saved in `dir` when one
+/// is given ([`saved_design`]).
+fn shop_ready(dir: Option<&std::path::Path>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "PlateBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Hinge", "activate": false}));
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "Hinge"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 30, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Plate", "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Hinge", "translate": [0, 50, 0]}));
+    for (name, body, diameter, height) in [("Bolt", "BoltBody", 5, 20), ("Washer", "WasherBody", 10, 1)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.cylinder", json!({"diameter": diameter, "height": height, "body_name": body}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    sheet_bracket(&mut s);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for (component, mut values) in [
+        (
+            "Plate",
+            json!({"part_number": "PL-100", "description": "Plate, 3 mm", "revision": "B", "process": "CNC machining", "finish": "Anodize, clear"}),
+        ),
+        (
+            "Pin",
+            json!({"part_number": "PN-040", "description": "Pin 4 x 30", "process": "CNC turning", "finish": "zinc", "properties": {"finish": "zinc"}}),
+        ),
+        (
+            "Bolt",
+            json!({"part_number": "PN-2", "description": "Bolt M5 x 20", "bom_type": "purchased",
+                "properties": {"vendor": "ACME Fasteners", "material": "A2-70"}}),
+        ),
+        ("Washer", json!({"part_number": "PN-10", "description": "Washer M5", "process": "Laser cutting", "finish": "Zinc plating"})),
+        (
+            "Bracket",
+            json!({"part_number": "BR-200", "description": "Bracket, 2 mm sheet", "revision": "A", "process": "Laser cutting and bending",
+                "finish": "None (as cut)"}),
+        ),
+    ] {
+        values["component"] = json!(component);
+        run(&mut s, "component.metadata.set", values);
+    }
+    for (component, material) in [("Plate", "6061-T6"), ("Pin", "304"), ("Washer", "S235JR"), ("Bracket", "5052-H32")] {
+        run(&mut s, "component.material.set", json!({"component": component, "material": material, "acknowledge_reference": true}));
+    }
+    if let Some(dir) = dir {
+        save_in(&mut s, dir);
+    }
+    s
+}
+
+/// The names in a folder, sorted.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// What a folder holds: each file's bytes by name, and each folder in it as `None`.
+fn contents_of(dir: &std::path::Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let bytes = if e.file_type().unwrap().is_dir() { None } else { Some(std::fs::read(e.path()).unwrap()) };
+            (e.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect()
+}
+
+/// The codes of a release package's `not_ready` reasons.
+fn not_ready(r: &Value) -> Vec<String> {
+    r["not_ready"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`not_ready` is a list: {r}"))
+        .iter()
+        .map(|n| n["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A JSON file's value.
+fn json_file(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+/// The smallest and the largest corner of all the bodies in a STEP file, read back exactly.
+fn step_bounds(path: &std::path::Path) -> [f64; 6] {
+    let text = std::fs::read_to_string(path).unwrap();
+    let read = solidcraft_kernel::step_import(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert!(!read.bodies.is_empty(), "{}", path.display());
+    read.bodies
+        .iter()
+        .map(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox)
+        .fold([f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN], |a, b| {
+            [a[0].min(b.min.x), a[1].min(b.min.y), a[2].min(b.min.z), a[3].max(b.max.x), a[4].max(b.max.y), a[5].max(b.max.z)]
+        })
+}
+
+/// The smallest and the largest corner of a body in its component's own frame.
+fn own_bounds(s: &Session, body: &str) -> [f64; 6] {
+    let state = s.model.state();
+    let b = state.bodies.iter().find(|b| b.name == body).unwrap_or_else(|| panic!("no body {body}"));
+    let framed = match s.doc.model_body_offset(b) {
+        Some(offset) => solidcraft_kernel::transform_matrix(&b.body, *offset).unwrap(),
+        None => b.body.clone(),
+    };
+    let m = solidcraft_kernel::measure(&framed).unwrap().bbox;
+    [m.min.x, m.min.y, m.min.z, m.max.x, m.max.y, m.max.z]
+}
+
+fn same_bounds(a: [f64; 6], b: [f64; 6]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+/// A shop can quote every made part from the folder alone: one STEP file per made part in its
+/// own frame, the bracket's flat pattern, the lists with their `files` filled in, and a manifest
+/// whose digests match the files and the saved design, with the list's warnings. The bought bolt
+/// has no file. Placing the plate elsewhere leaves its STEP file as it was.
+#[test]
+fn a_release_package_holds_each_made_parts_files_and_a_manifest_that_checks_them() {
+    let dir = scratch("release");
+    let mut s = shop_ready(Some(&dir));
+    let out = dir.join("release");
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(true), Vec::<String>::new()), "{r}");
+    let want = ["BR-200_A.step", "BR-200_A_BracketBody.dxf", "PL-100_B.step", "PN-040.step", "PN-10.step", "bom.csv", "bom.json", "manifest.json"];
+    assert_eq!(names_in(&out), want, "{r}");
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(8), "{r}");
+
+    // Each file with its digest and row; the lists name the same files on the same rows.
+    let manifest = json_file(&out.join("manifest.json"));
+    let listed = manifest["files"].as_array().unwrap_or_else(|| panic!("{manifest}"));
+    assert_eq!(listed.len(), 7, "every file but the manifest itself: {manifest}");
+    let mut by_row: std::collections::BTreeMap<u64, Vec<String>> = std::collections::BTreeMap::new();
+    for f in listed {
+        let name = f["name"].as_str().unwrap();
+        let bytes = std::fs::read(out.join(name)).unwrap();
+        assert_eq!(f["sha256"].as_str(), Some(solidcraft_doc::DesignLink::file_digest(&bytes).as_str()), "{name}");
+        assert_eq!(f["bytes"].as_u64(), Some(bytes.len() as u64), "{name}");
+        match f["row"].as_u64() {
+            Some(item) => by_row.entry(item).or_default().push(name.to_string()),
+            None => assert!(name.starts_with("bom."), "only the lists belong to no row: {name}"),
+        }
+    }
+    let table = csv_table(&std::fs::read_to_string(out.join("bom.csv")).unwrap());
+    let (item, files, pn, thickness) =
+        (column(&table, "item"), column(&table, "files"), column(&table, "part_number"), column(&table, "thickness_mm"));
+    let list = json_file(&out.join("bom.json"));
+    let rows = list["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), table.len() - 1);
+    for (line, row) in table.iter().skip(1).zip(rows) {
+        let n: u64 = line[item].parse().unwrap();
+        let named: Vec<String> = if line[files].is_empty() { Vec::new() } else { line[files].split("; ").map(str::to_string).collect() };
+        assert_eq!(named, by_row.get(&n).cloned().unwrap_or_default(), "row {n}");
+        assert_eq!(row["files"], json!(named), "row {n}");
+    }
+    let line = |number: &str| table.iter().find(|l| l[pn] == number).unwrap_or_else(|| panic!("no {number}: {table:?}"));
+    assert_eq!(line("PN-2")[files], "", "a bought part has no file");
+    assert_eq!((line("BR-200")[thickness].as_str(), line("BR-200")[files].as_str()), ("2", "BR-200_A.step; BR-200_A_BracketBody.dxf"));
+
+    // The design as saved, read back from its file; every warning of the bill of materials.
+    let saved = std::fs::read(saved_design(&dir)).unwrap();
+    assert_eq!(manifest["design"]["sha256"].as_str(), Some(solidcraft_doc::DesignLink::file_digest(&saved).as_str()), "{manifest}");
+    assert_eq!((manifest["design"]["file"].as_str(), manifest["ready"].as_bool()), (Some("design.sc"), Some(true)), "{manifest}");
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(manifest["warnings"], bom["warnings"]);
+    assert_eq!(r["warnings"], bom["warnings"]);
+
+    // The flat pattern is the one Export Flat Pattern as DXF writes.
+    let dxf = run(&mut s, "sheet.export_dxf", json!({"body": "BracketBody"}));
+    assert_eq!(std::fs::read_to_string(out.join("BR-200_A_BracketBody.dxf")).unwrap(), dxf["dxf"].as_str().unwrap());
+
+    // Each part in its own frame, wherever it is placed.
+    assert!(same_bounds(step_bounds(&out.join("PL-100_B.step")), [0.0, 0.0, 0.0, 40.0, 20.0, 3.0]));
+    for (file, body) in [("PL-100_B.step", "PlateBody"), ("PN-040.step", "PinBody"), ("PN-10.step", "WasherBody"), ("BR-200_A.step", "BracketBody")] {
+        let (read, own) = (step_bounds(&out.join(file)), own_bounds(&s, body));
+        assert!(same_bounds(read, own), "{file}: {read:?}, its own frame {own:?}");
+    }
+    let plate_step = std::fs::read(out.join("PL-100_B.step")).unwrap();
+    let plate = id(&s, "Plate");
+    let placements: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == plate).map(|o| o.id).collect();
+    assert_eq!(placements.len(), 3);
+    for o in placements {
+        run(&mut s, "occurrence.move", json!({"occurrence": o, "translate": [7, -30, 40], "move_grounded": true}));
+        run(&mut s, "occurrence.move", json!({"occurrence": o, "axis": [1, 0, 0], "angle": "90 deg", "move_grounded": true}));
+    }
+    run(&mut s, "file.save", json!({}));
+    let again = run(&mut s, "file.export_release", json!({"path": out}));
+    assert_eq!(again["ready"], true, "{again}");
+    assert_eq!(std::fs::read(out.join("PL-100_B.step")).unwrap(), plate_step, "placing the plate elsewhere changes nothing in its file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each problem a shop would have with the package makes it not ready, with that one reason, and
+/// the files are written all the same: a part number on two parts, a made part of a material
+/// without a grade, without a finish or without a process, a bracket whose flat pattern a fillet
+/// changed (the reason names the fillet, and only that DXF is missing), and an unsaved change. A
+/// design never saved has no digest. A misspelt parameter is refused at every check level and
+/// writes nothing.
+#[test]
+fn a_release_package_that_is_not_ready_says_why_and_still_writes_its_files() {
+    let dir = scratch("release-not-ready");
+    let item = |r: &Value, number: &str, definition: &str| -> u64 {
+        r["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["part_number"] == number && row["definition"] == definition))
+            .and_then(|row| row["item"].as_u64())
+            .unwrap_or_else(|| panic!("no row {number} {definition}: {r}"))
+    };
+    type Change = fn(&mut Session);
+    let cases: [(&str, Change, &str); 5] = [
+        ("conflict", |s| drop(run(s, "component.metadata.set", json!({"component": "Washer", "part_number": "PN-040"}))), "part_number_conflict"),
+        ("steel", |s| drop(run(s, "component.material.set", json!({"component": "Washer", "material": "Steel"}))), "material_not_graded"),
+        ("finish", |s| drop(run(s, "component.metadata.set", json!({"component": "Washer", "finish": null}))), "finish_missing"),
+        ("process", |s| drop(run(s, "component.metadata.set", json!({"component": "Plate", "process": null}))), "process_missing"),
+        (
+            "fillet",
+            |s| {
+                run(s, "component.activate", json!({"component": "Bracket"}));
+                run(s, "solid.fillet", json!({"edges": [[30, 20, 1]], "radius": 5}));
+                run(s, "component.activate", json!({"component": 0}));
+            },
+            "flat_pattern_not_written",
+        ),
+    ];
+    for (name, change, code) in cases {
+        let here = dir.join(name);
+        let mut s = shop_ready(None);
+        change(&mut s);
+        save_in(&mut s, &here);
+        let bom = run(&mut s, "assembly.bom", json!({}));
+        let out = here.join("release");
+        let r = run(&mut s, "file.export_release", json!({"path": out}));
+        assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(false), vec![code.to_string()]), "{name}: {r}");
+        let manifest = json_file(&out.join("manifest.json"));
+        assert_eq!((manifest["ready"].as_bool(), &manifest["not_ready"]), (Some(false), &r["not_ready"]), "{name}");
+        let names = names_in(&out);
+        for file in ["BR-200_A.step", "PL-100_B.step", "bom.csv", "bom.json", "manifest.json"] {
+            assert!(names.iter().any(|n| n == file), "{name}: {file} is written all the same: {names:?}");
+        }
+        let rows = &r["not_ready"][0]["rows"];
+        match name {
+            "conflict" => {
+                let mut both = vec![item(&bom, "PN-040", "Pin"), item(&bom, "PN-040", "Washer")];
+                both.sort_unstable();
+                assert_eq!(rows, &json!(both), "{r}");
+                for n in both {
+                    assert!(names.contains(&format!("PN-040_item{n}.step")), "two rows with one name each get their item: {names:?}");
+                }
+            }
+            "steel" | "finish" => assert_eq!(rows, &json!([item(&bom, "PN-10", "Washer")]), "{name}: {r}"),
+            "process" => assert_eq!(rows, &json!([item(&bom, "PL-100", "Plate")]), "{r}"),
+            _ => {
+                let bracket = item(&bom, "BR-200", "Bracket");
+                assert_eq!(rows, &json!([bracket]), "{r}");
+                assert!(r["not_ready"][0]["details"].to_string().contains("Fillet1"), "the reason names the fillet: {r}");
+                let skipped = &r["not_written"];
+                assert_eq!(
+                    (skipped[0]["file"].as_str(), skipped[0]["row"].as_u64(), skipped[0]["body"].as_str(), skipped[0]["feature"].as_str()),
+                    (Some("BR-200_A_BracketBody.dxf"), Some(bracket), Some("BracketBody"), Some("Fillet1")),
+                    "{r}"
+                );
+                assert_eq!(skipped.as_array().map(Vec::len), Some(1), "{r}");
+                assert_eq!(manifest["not_written"], *skipped);
+                assert!(!names.iter().any(|n| n.ends_with(".dxf")), "{names:?}");
+                assert_eq!(names.len(), 7, "{names:?}");
+            }
+        }
+    }
+
+    // An unsaved change: the digest is the saved file's.
+    let here = dir.join("unsaved");
+    let mut s = shop_ready(Some(&here));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "description": "Plate, 3 mm, deburred"}));
+    let r = run(&mut s, "file.export_release", json!({"path": here.join("release")}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(false), vec!["unsaved_changes".to_string()]), "{r}");
+    let saved = std::fs::read(saved_design(&here)).unwrap();
+    assert_eq!(r["design"]["sha256"].as_str(), Some(solidcraft_doc::DesignLink::file_digest(&saved).as_str()), "{r}");
+    assert_eq!(json_file(&here.join("release").join("manifest.json"))["design"], r["design"]);
+
+    // Never saved: no file to take a digest of.
+    let mut s = shop_ready(None);
+    let out = dir.join("never-saved");
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(false), vec!["never_saved".to_string()]), "{r}");
+    assert_eq!(json_file(&out.join("manifest.json"))["design"], json!({"file": null, "sha256": null}));
+    assert!(out.join("PL-100_B.step").is_file());
+
+    // A misspelt parameter would change what goes to the shop unseen: refused at every level, the
+    // default too, and nothing is written, neither a new folder nor over an earlier package.
+    let before = contents_of(&out);
+    for level in crate::schema::ParamCheck::ALL {
+        s.param_check = level;
+        for (path, misspelt) in [(dir.join("misspelt"), "pth"), (out.clone(), "flat_patterns")] {
+            let e = s.execute("file.export_release", &json!({"path": path, misspelt: true})).unwrap_err().to_string();
+            assert!(e.contains(misspelt), "{level:?}: {e}");
+        }
+        assert!(!dir.join("misspelt").exists(), "{level:?}");
+        assert_eq!(contents_of(&out), before, "{level:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stock grade typed in with `material.create` is listed as the user's and warned about, and
+/// the package is still ready.
+#[test]
+fn a_typed_grade_is_warned_about_but_does_not_stop_a_release() {
+    let dir = scratch("release-typed-grade");
+    let mut s = shop_ready(None);
+    run(&mut s, "material.create", json!({"name": "Plate alloy", "density_g_cm3": 2.70, "grade": "6082-T6"}));
+    run(&mut s, "component.material.set", json!({"component": "Plate", "material": "Plate alloy"}));
+    save_in(&mut s, &dir);
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let plate = row_of(&bom, "Plate");
+    assert_eq!((plate["material"].as_str(), plate["grade_source"].as_str()), (Some("6082-T6"), Some("user")), "{bom}");
+    let item = plate["item"].as_u64().unwrap();
+    assert!(warnings(&bom).iter().any(|w| w.0 == "material_grade_unreviewed" && w.1 == [item]), "{bom}");
+    let r = run(&mut s, "file.export_release", json!({"path": dir.join("release")}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(true), Vec::<String>::new()), "{r}");
+    let manifest = json_file(&dir.join("release").join("manifest.json"));
+    assert!(warnings(&manifest).iter().any(|w| w.0 == "material_grade_unreviewed" && w.1 == [item]), "{manifest}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The target folder is made when it is missing, an empty one is used, and an earlier package
+/// (the files its manifest lists) is replaced whole. A folder holding anything the package did
+/// not write (a file, a folder, a manifest that is not a package's, or a file beside no manifest)
+/// is refused, naming it, and so is a path that is a file or whose folder is missing: nothing
+/// changes, and nothing is left beside the folder.
+#[test]
+fn a_release_replaces_only_an_earlier_package_and_refuses_a_folder_with_anything_else() {
+    let dir = scratch("release-folder");
+    let mut s = shop_ready(Some(&dir));
+    let out = dir.join("release");
+    std::fs::create_dir_all(&out).unwrap();
+    let first = run(&mut s, "file.export_release", json!({"path": out}));
+    assert_eq!(first["replaced"], json!([]), "{first}");
+    assert!(out.join("PL-100_B.step").is_file());
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "revision": "C"}));
+    run(&mut s, "file.save", json!({}));
+    let second = run(&mut s, "file.export_release", json!({"path": out}));
+    let names = names_in(&out);
+    assert!(names.contains(&"PL-100_C.step".to_string()) && !names.contains(&"PL-100_B.step".to_string()), "{names:?}");
+    assert_eq!(names.len(), 8, "{names:?}");
+    let replaced: Vec<&str> = second["replaced"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(replaced.contains(&"PL-100_B.step") && replaced.contains(&"manifest.json") && replaced.len() == 8, "{second}");
+
+    let before = contents_of(&out);
+    let refused = |s: &mut Session, path: &std::path::Path| s.execute("file.export_release", &json!({"path": path})).unwrap_err().to_string();
+    std::fs::write(out.join("notes.txt"), b"call the shop").unwrap();
+    let e = refused(&mut s, &out);
+    assert!(e.contains("notes.txt"), "{e}");
+    std::fs::remove_file(out.join("notes.txt")).unwrap();
+    std::fs::create_dir(out.join("drawings")).unwrap();
+    let e = refused(&mut s, &out);
+    assert!(e.contains("drawings"), "{e}");
+    std::fs::remove_dir(out.join("drawings")).unwrap();
+    let manifest = std::fs::read(out.join("manifest.json")).unwrap();
+    for foreign in [&b"{}"[..], b"not json", b"{\"files\": [{\"name\": \"bom.csv\"}]}"] {
+        std::fs::write(out.join("manifest.json"), foreign).unwrap();
+        let e = refused(&mut s, &out);
+        assert!(e.contains("manifest.json"), "{e}");
+    }
+    std::fs::write(out.join("manifest.json"), &manifest).unwrap();
+    assert_eq!(contents_of(&out), before, "nothing in the folder changed");
+
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("readme.md"), b"mine").unwrap();
+    let e = refused(&mut s, &other);
+    assert!(e.contains("readme.md"), "{e}");
+    // The folder of an open design holds the app's own hidden lock file too: the refusal names a
+    // file the user knows.
+    std::fs::write(other.join(".~gear.sc.lock"), b"").unwrap();
+    let e = refused(&mut s, &other);
+    assert!(e.contains("readme.md") && !e.contains(".lock"), "{e}");
+    std::fs::remove_file(other.join(".~gear.sc.lock")).unwrap();
+    assert_eq!(names_in(&other), ["readme.md"]);
+    let design = std::fs::read(saved_design(&dir)).unwrap();
+    let e = refused(&mut s, &saved_design(&dir));
+    assert!(e.contains("folder"), "{e}");
+    assert_eq!(std::fs::read(saved_design(&dir)).unwrap(), design);
+    let e = refused(&mut s, &dir.join("missing").join("release"));
+    assert!(e.contains("missing"), "{e}");
+    assert_eq!(names_in(&dir), ["design", "other", "release"], "nothing made, nothing left beside the folder");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The design file is the one the package was made from. Another program writing it while it is
+/// open, or the window saving the design while a copy of it is still being packaged, gives the
+/// digest of a design that is not the package's: the package is not ready. A file that is gone
+/// has no digest.
+#[test]
+fn a_release_is_not_ready_when_its_design_file_is_not_the_one_packaged() {
+    let dir = scratch("release-changed");
+    let only = |r: &Value, code: &str| assert_eq!((r["ready"].as_bool(), not_ready(r)), (Some(false), vec![code.to_string()]), "{r}");
+    // A save in the window while a copy is packaged.
+    let mut s = shop_ready(Some(&dir));
+    let mut copy = s.scratch();
+    copy.path = s.path.clone();
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "revision": "C"}));
+    run(&mut s, "file.save", json!({}));
+    only(&run(&mut copy, "file.export_release", json!({"path": dir.join("copy")})), "design_file_changed");
+    let r = run(&mut s, "file.export_release", json!({"path": dir.join("saved")}));
+    assert_eq!(r["ready"], true, "the design that saved it is the file's: {r}");
+    // Another program writes the open design's file.
+    let mut other = Session::default();
+    run(&mut other, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut other, "file.save", json!({"path": dir.join("other.sc")}));
+    std::fs::copy(dir.join("other.sc"), saved_design(&dir)).unwrap();
+    let r = run(&mut s, "file.export_release", json!({"path": dir.join("foreign")}));
+    only(&r, "design_file_changed");
+    assert!(dir.join("foreign").join("PL-100_C.step").is_file(), "the files are written all the same");
+    std::fs::remove_file(saved_design(&dir)).unwrap();
+    let r = run(&mut s, "file.export_release", json!({"path": dir.join("gone")}));
+    only(&r, "design_file_unreadable");
+    assert_eq!(r["design"], json!({"file": "design.sc", "sha256": null}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design with a feature that fails, or with its timeline rolled back, is not the design as
+/// meant: parts may lack what those features make. The package is written and says so, naming
+/// the features, even when the design was saved that way.
+#[test]
+fn a_release_names_failed_features_and_a_rolled_back_timeline() {
+    let dir = scratch("release-failed");
+    let mut s = shop_ready(None);
+    let plate = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().clone();
+    let broken = s.doc_mut().add_feature(plate.kind, Some("Broken box")).unwrap();
+    let mut probe = (*s.doc).clone();
+    let missing = probe.new_model_param("2 mm", "mm");
+    let feature = s.doc_mut().feature_mut(broken).unwrap();
+    feature.component = 0;
+    if let solidcraft_doc::FeatureKind::Box { width, .. } = &mut feature.kind {
+        *width = missing.into();
+    }
+    s.refresh();
+    assert!(s.model.result(broken).unwrap().error.is_some());
+    save_in(&mut s, &dir);
+    let r = run(&mut s, "file.export_release", json!({"path": dir.join("failed")}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(false), vec!["feature_failed".to_string()]), "{r}");
+    assert_eq!(r["not_ready"][0]["details"], json!(["Broken box"]), "{r}");
+    assert!(dir.join("failed").join("PL-100_B.step").is_file(), "the files are written all the same");
+
+    let here = dir.join("rolled");
+    let mut s = shop_ready(None);
+    run(&mut s, "component.activate", json!({"component": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 1.5]], "radius": 2}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let last = s.doc.features.last().unwrap().name.clone();
+    let end = s.doc.features.len();
+    run(&mut s, "timeline.rollback", json!({"position": end - 1}));
+    save_in(&mut s, &here);
+    let r = run(&mut s, "file.export_release", json!({"path": here.join("release")}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(false), vec!["timeline_rolled_back".to_string()]), "{r}");
+    assert_eq!(r["not_ready"][0]["details"], json!([last]), "{r}");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    run(&mut s, "file.save", json!({}));
+    let r = run(&mut s, "file.export_release", json!({"path": here.join("release")}));
+    assert_eq!(r["ready"], true, "at the end again: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A made part with a mesh body (an STL from a printer) has no STEP file: STEP holds solid
+/// bodies. Every other file is written, and the package says which part lacks its file.
+#[test]
+fn a_mesh_part_has_no_step_file_and_does_not_stop_the_package() {
+    let dir = scratch("release-mesh");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Spacer"}));
+    let stl = dir.join("spacer.stl");
+    run(&mut cube, "file.export", json!({"path": stl}));
+    let mut s = shop_ready(None);
+    let component = run(&mut s, "file.insert_mesh", json!({"path": stl, "name": "Spacer"}))["component"].clone();
+    let values = json!({"component": component, "part_number": "SP-1", "process": "3D printing", "finish": "None (as printed)"});
+    run(&mut s, "component.metadata.set", values);
+    run(&mut s, "component.material.set", json!({"component": component, "material": "PA12", "acknowledge_reference": true}));
+    save_in(&mut s, &dir);
+    let out = dir.join("release");
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    assert_eq!((r["ready"].as_bool(), not_ready(&r)), (Some(false), vec!["step_not_written".to_string()]), "{r}");
+    let skipped = r["not_written"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{r}");
+    assert_eq!((skipped[0]["file"].as_str(), skipped[0]["code"].as_str()), (Some("SP-1.step"), Some("step_not_written")), "{r}");
+    assert_eq!(r["not_ready"][0]["rows"], json!([skipped[0]["row"]]), "{r}");
+    assert!(skipped[0]["reason"].as_str().is_some_and(|why| why.contains("mesh")), "{r}");
+    let names = names_in(&out);
+    assert!(!names.contains(&"SP-1.step".to_string()) && names.contains(&"PL-100_B.step".to_string()), "{names:?}");
+    assert_eq!(names.len(), 8, "every other file: {names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sheet metal part linked from a design of its own comes in as plain solid bodies: the flat
+/// pattern is in that design, not here. The package names it as missing, also through a design
+/// between the two, after the assembly is opened again; a linked part that is not sheet metal
+/// lacks nothing.
+#[test]
+fn a_linked_sheet_metal_part_says_its_flat_pattern_is_missing() {
+    let dir = scratch("release-linked");
+    let mut part = Session::default();
+    sheet_bracket(&mut part);
+    let grade = |body: &str| json!({"bodies": [body], "material": "5052-H32", "acknowledge_reference": true});
+    run(&mut part, "material.assign", grade("BracketBody"));
+    run(&mut part, "file.save", json!({"path": dir.join("bracket.sc")}));
+    let mut mount = Session::default();
+    run(&mut mount, "component.insert_design", json!({"path": dir.join("bracket.sc")}));
+    run(&mut mount, "file.save", json!({"path": dir.join("mount.sc")}));
+    let mut block = Session::default();
+    run(&mut block, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BlockBody"}));
+    run(&mut block, "material.assign", grade("BlockBody"));
+    run(&mut block, "file.save", json!({"path": dir.join("block.sc")}));
+    for (source, lacks) in [("bracket.sc", true), ("mount.sc", true), ("block.sc", false)] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.insert_design", json!({"path": dir.join(source), "name": "Linked"}))["component"].clone();
+        let values = json!({"component": component, "part_number": "BR-200", "revision": "A", "process": "Laser cutting", "finish": "None"});
+        run(&mut s, "component.metadata.set", values);
+        let here = dir.join(format!("{source}-assembly"));
+        std::fs::create_dir_all(&here).unwrap();
+        run(&mut s, "file.save", json!({"path": here.join("assembly.sc")}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": here.join("assembly.sc")}));
+        let r = run(&mut s, "file.export_release", json!({"path": here.join("release")}));
+        assert_eq!(r["ready"].as_bool(), Some(!lacks), "{source}: {r}");
+        assert!(here.join("release").join("BR-200_A.step").is_file(), "{source}");
+        let skipped = r["not_written"].as_array().unwrap();
+        assert_eq!(skipped.len(), usize::from(lacks), "{source}: {r}");
+        if lacks {
+            assert_eq!(not_ready(&r), ["flat_pattern_not_written"], "{source}: {r}");
+            assert_eq!(
+                (skipped[0]["file"].as_str(), skipped[0]["code"].as_str()),
+                (Some("BR-200_A_BracketBody.dxf"), Some("flat_pattern_not_written"))
+            );
+            // The design it is linked from, which need not have the flat pattern: `mount.sc` links it too.
+            let why = skipped[0]["reason"].as_str().unwrap_or_default();
+            assert!(why.contains(source) && !why.contains("export it there"), "{r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A linked body stays known as sheet metal whatever the assembly does with the bodies beside it
+/// and with its copies: the body before it in the linked design removed here, the opposite hand
+/// mirrored from it with the original kept or removed, a pattern of it and of the plain body, and
+/// a link made before the mark was kept, once Update Links has read its design. The plain body is
+/// never named, and neither is a sheet metal body that is gone.
+#[test]
+fn linked_sheet_metal_is_known_after_a_neighbour_goes_and_in_copies() {
+    let dir = scratch("release-linked-copies");
+    let mut pair = Session::default();
+    run(&mut pair, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Block"}));
+    sheet_bracket(&mut pair);
+    run(&mut pair, "material.assign", json!({"bodies": ["Block", "BracketBody"], "material": "5052-H32", "acknowledge_reference": true}));
+    run(&mut pair, "file.save", json!({"path": dir.join("pair.sc")}));
+    let remove = |s: &mut Session, body: &str| run(s, "solid.remove", json!({"bodies": [body]}));
+    let mirror = |s: &mut Session| drop(run(s, "solid.mirror", json!({"bodies": ["BracketBody"], "plane": "YZ"})));
+    let pattern = |s: &mut Session, bodies: Value| {
+        run(s, "solid.pattern.rectangular", json!({"bodies": bodies, "dir1": [0, 1, 0], "count1": 3, "spacing1": 60}));
+    };
+    for (case, missing) in [
+        ("as linked", 1),
+        ("the block removed", 1),
+        ("the block removed, an older link updated", 1),
+        ("the bracket removed", 0),
+        ("mirrored", 2),
+        ("mirrored, the original removed", 1),
+        ("a copy moved, then mirrored", 3),
+        ("patterned", 3),
+    ] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.insert_design", json!({"path": dir.join("pair.sc"), "name": "Linked"}))["component"].clone();
+        let values = json!({"component": component, "part_number": "BR-200", "process": "Laser cutting", "finish": "None"});
+        run(&mut s, "component.metadata.set", values);
+        match case {
+            "the block removed" => drop(remove(&mut s, "Block")),
+            "the block removed, an older link updated" => {
+                remove(&mut s, "Block");
+                s.doc_mut().links.values_mut().flat_map(|l| &mut l.inherited).for_each(|p| p.sheet_metal = false);
+                run(&mut s, "component.update_links", json!({}));
+            }
+            "the bracket removed" => drop(remove(&mut s, "BracketBody")),
+            "mirrored" => mirror(&mut s),
+            "mirrored, the original removed" => {
+                mirror(&mut s);
+                remove(&mut s, "BracketBody");
+            }
+            "a copy moved, then mirrored" => {
+                let made = run(&mut s, "solid.move", json!({"bodies": ["BracketBody"], "translate": [0, 200, 0], "copy": true}));
+                run(&mut s, "solid.mirror", json!({"bodies": made["created_bodies"], "plane": "YZ"}));
+            }
+            "patterned" => pattern(&mut s, json!(["Block", "BracketBody"])),
+            _ => {}
+        }
+        let r = run(&mut s, "file.export_release", json!({"path": dir.join("release")}));
+        let skipped = r["not_written"].as_array().unwrap();
+        let bodies: std::collections::BTreeSet<&str> = skipped.iter().filter_map(|x| x["body"].as_str()).collect();
+        assert_eq!((bodies.len(), skipped.len()), (missing, missing), "{case}: {r}");
+        assert!(skipped.iter().all(|x| x["body"].as_str().is_some_and(|b| b.starts_with("BracketBody"))), "{case}: {r}");
+        assert!(skipped.iter().all(|x| x["design"] == "pair.sc"), "{case}: {r}");
+        assert_eq!(not_ready(&r).contains(&"flat_pattern_not_written".to_string()), missing > 0, "{case}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part of a solid body and a mesh body with a hole in it (an STL that is not watertight) gets
+/// no STEP file either: without the mesh body it would be another part, and the bill of materials
+/// can't say more of an open mesh than that it is there.
+#[test]
+fn a_part_with_an_open_mesh_body_has_no_step_file() {
+    let dir = scratch("release-open-mesh");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Insert"}));
+    let stl = dir.join("insert.stl");
+    run(&mut cube, "file.export", json!({"path": stl}));
+    let mut bytes = std::fs::read(&stl).unwrap();
+    let triangles = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+    assert_eq!(bytes.len(), 84 + 50 * triangles as usize, "a binary STL");
+    bytes.truncate(bytes.len() - 50);
+    bytes[80..84].copy_from_slice(&(triangles - 1).to_le_bytes());
+    std::fs::write(&stl, &bytes).unwrap();
+    let mut s = Session::default();
+    let component = run(&mut s, "file.insert_mesh", json!({"path": stl, "name": "Knob"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Core"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": component, "part_number": "KN-1", "process": "Moulding", "finish": "None"}));
+    let out = dir.join("release");
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    assert!(not_ready(&r).contains(&"step_not_written".to_string()), "{r}");
+    assert_eq!((r["not_written"][0]["file"].as_str(), r["ready"].as_bool()), (Some("KN-1.step"), Some(false)), "{r}");
+    assert!(!names_in(&out).contains(&"KN-1.step".to_string()), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part's STEP file holds it in its own frame: a body moved within its part by an offset, and
+/// the nested bodies of an inseparable part, sit where the part has them, wherever the assembly
+/// places it.
+#[test]
+fn a_release_step_file_holds_offset_and_nested_bodies_in_the_parts_frame() {
+    let dir = scratch("release-frame");
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Base"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Insert", "parent": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "InsertBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Insert:1", "translate": [0, 0, 30]}));
+    // As an older design keeps a body moved into a component: in its own place, with an offset.
+    s.doc_mut().body_offsets.insert("Base".into(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., -50., 0., 1.]]);
+    s.refresh();
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Housing:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Housing:1", "translate": [500, 0, 0]}));
+    let values = json!({"component": "Housing", "part_number": "HS-1", "bom_type": "inseparable", "process": "Casting", "finish": "None"});
+    run(&mut s, "component.metadata.set", values);
+    let out = dir.join("release");
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    assert_eq!(r["files"], json!(["HS-1.step", "bom.csv", "bom.json", "manifest.json"]), "{r}");
+    let got = step_bounds(&out.join("HS-1.step"));
+    assert!(same_bounds(got, [0.0, -50.0, 0.0, 40.0, 5.0, 35.0]), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part numbers too long for a file name are cut, and rows whose cut names are one still get
+/// their item, flat patterns too: a name never stops the package.
+#[test]
+fn long_part_numbers_that_clash_get_their_item() {
+    let dir = scratch("release-long");
+    for (case, first, second) in
+        [("same", "板".repeat(60), "板".repeat(60)), ("cut", format!("{}1", "x".repeat(200)), format!("{}2", "x".repeat(200)))]
+    {
+        let mut s = Session::default();
+        for (k, number) in [first, second].into_iter().enumerate() {
+            let name = format!("Tab{k}");
+            run(&mut s, "component.create", json!({"name": name}));
+            if k == 0 {
+                sheet_bracket(&mut s);
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Other"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [150, 20]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "sheet.flange", json!({"sketch": "Other", "body_name": "TabBody"}));
+            }
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.metadata.set", json!({"component": name, "part_number": number, "description": name}));
+        }
+        let out = dir.join(case);
+        let r = run(&mut s, "file.export_release", json!({"path": out}));
+        let names = names_in(&out);
+        assert_eq!(names.len(), 7, "{case}: {names:?} {r}");
+        for item in [1, 2] {
+            for end in [".step", if item == 1 { "_BracketBody.dxf" } else { "_TabBody.dxf" }] {
+                assert!(names.iter().any(|n| n.ends_with(&format!("_item{item}{end}"))), "{case}: the item and the body stay whole: {names:?}");
+            }
+        }
+        for n in &names {
+            assert_eq!(solidcraft_io::vfs::windows_refusal(n), None, "{n}");
+            assert!(n.len() <= 200, "{n}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An agent whose only folder is the one to write in can't have a package there: the folder is
+/// replaced whole, from the one above it. It is refused before any work, with what to do.
+#[test]
+fn a_folder_whose_parent_is_out_of_reach_is_refused_with_what_to_do() {
+    let dir = scratch("release-scope");
+    let mut s = shop_ready(Some(&dir));
+    let root = dir.join("allowed");
+    std::fs::create_dir_all(&root).unwrap();
+    let scope = solidcraft_io::vfs::PathScope::new([root.clone()]);
+    let watch = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+    let e = solidcraft_io::vfs::scoped(Some(scope.clone()), || {
+        solidcraft_doc::progress::watch(watch.clone(), || s.execute("file.export_release", &json!({"path": root})))
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("folder inside it") && !e.contains("does not exist"), "{e}");
+    assert!(watch.work().is_none(), "refused before any file is made: {:?}", watch.work());
+    assert_eq!(names_in(&root), Vec::<String>::new());
+    let r = solidcraft_io::vfs::scoped(Some(scope), || run(&mut s, "file.export_release", json!({"path": root.join("release")})));
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(8), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A path that names no folder (`.`, `..`) is refused before any work, as a package replaces its
+/// folder whole: the refusal asks for a folder by name.
+#[test]
+fn a_path_that_names_no_folder_is_refused_before_any_work() {
+    let mut s = shop_ready(None);
+    for path in [".", "..", "./.."] {
+        let watch = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        let e = solidcraft_doc::progress::watch(watch.clone(), || s.execute("file.export_release", &json!({"path": path}))).unwrap_err().to_string();
+        assert!(e.contains("by its name"), "{path}: {e}");
+        assert!(watch.work().is_none(), "{path}: refused before any file is made: {:?}", watch.work());
+    }
+}
+
+/// A window that stops the package while its files are made, once they all are, or while they are
+/// written leaves the folder as it was, an earlier package in it too, and nothing beside it.
+#[test]
+fn a_release_stopped_by_its_window_changes_nothing_in_the_folder() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    };
+    /// Cancels once `stage` reports `at` units done (`usize::MAX`: all of them).
+    struct CancelAt {
+        stage: &'static str,
+        at: usize,
+        cancelled: AtomicBool,
+        reports: AtomicUsize,
+    }
+    impl solidcraft_kernel::watch::Watch for CancelAt {
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(Relaxed)
+        }
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            if stage != self.stage {
+                return;
+            }
+            self.reports.fetch_add(1, Relaxed);
+            let at = if self.at == usize::MAX { total } else { self.at };
+            if done >= at && total > 0 {
+                self.cancelled.store(true, Relaxed);
+            }
+        }
+    }
+    let dir = scratch("release-stopped");
+    let mut s = shop_ready(Some(&dir));
+    let out = dir.join("release");
+    run(&mut s, "file.export_release", json!({"path": out}));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "revision": "C"}));
+    run(&mut s, "file.save", json!({}));
+    let before = contents_of(&out);
+    for (stage, at) in [("release_files", 1), ("release_files", usize::MAX), ("release_write", 1), ("release_write", 5)] {
+        let watch = Arc::new(CancelAt { stage, at, cancelled: AtomicBool::new(false), reports: AtomicUsize::new(0) });
+        let r = solidcraft_kernel::watch::watching(watch.clone(), || s.execute("file.export_release", &json!({"path": out})));
+        assert!(watch.reports.load(Relaxed) > 0, "{stage} said how far it was");
+        assert!(r.is_err_and(|e| e.to_string().contains("cancelled")), "{stage} {at}: a cancel is not ignored");
+        assert_eq!(contents_of(&out), before, "{stage} {at}: the earlier package is as it was");
+        assert_eq!(names_in(&dir), ["design", "release"], "{stage} {at}: nothing left beside it");
+    }
+    // Stopped before it starts: no folder is made.
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let fresh = dir.join("fresh");
+    let r = solidcraft_doc::progress::watch(progress, || s.execute("file.export_release", &json!({"path": fresh})));
+    assert!(r.is_err_and(|e| e.to_string().contains("cancelled")));
+    assert!(!fresh.exists());
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    assert!(out.join("PL-100_C.step").is_file(), "unwatched, it runs: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File names hold no character a file system refuses (`/ \ : * ? " < > |`, `;`, white space and
+/// control characters become `_`, `~` too), no trailing dot, no leading dot and no Windows device
+/// name, are cut to a length every file system takes, and never clash in any case: rows whose
+/// names would get their item, and two bodies of one row whose flat patterns would get their
+/// number.
+#[test]
+fn release_file_names_are_safe_on_every_system_and_never_clash() {
+    let dir = scratch("release-names");
+    let mut s = Session::default();
+    let long = "x".repeat(300);
+    let parts = [
+        ("Slash", "M6/1.0 x 20", ""),
+        ("Marks", "a:b*c?\"d<e>f|g;h\\i", "B"),
+        ("Dots", "PN-7...", ""),
+        ("Console", "CON", ""),
+        ("Null", "nul.v2", ""),
+        ("Lower", "ab 1", ""),
+        ("Upper", "AB_1", ""),
+        ("Hidden", ".hidden", ""),
+        ("Tilde", "PN~1", ""),
+        ("Tabbed", "T\t9", ""),
+        ("Unnumbered", "", "C"),
+        ("Long", long.as_str(), ""),
+    ];
+    for (i, (name, number, revision)) in parts.iter().enumerate() {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"corner": [i * 20, 0, 0], "length": 10, "width": 10, "height": 2, "body_name": format!("{name}Body")}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "component.metadata.set",
+            json!({"component": name, "part_number": number, "revision": revision, "process": "CNC", "finish": "As machined"}),
+        );
+    }
+    // Two sheet bodies of one part whose flat patterns would have one name but for case.
+    run(&mut s, "component.create", json!({"name": "Tabs"}));
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "T1", "thickness": "1 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true}),
+    );
+    for (sketch, body, x) in [("S1", "Tab", 0), ("S2", "TAB", 40)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 100], "p1": [x + 20, 110]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": sketch, "body_name": body}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Tabs", "part_number": "TB-1", "process": "Laser", "finish": "None"}));
+    let out = dir.join("release");
+    let r = run(&mut s, "file.export_release", json!({"path": out}));
+    let bom = json_file(&out.join("bom.json"));
+    let item = |definition: &str| row_of(&bom, definition)["item"].as_u64().unwrap();
+    let files = |definition: &str| row_of(&bom, definition)["files"].clone();
+    assert_eq!(files("Slash"), json!(["M6_1.0_x_20.step"]), "{r}");
+    assert_eq!(files("Marks"), json!(["a_b_c__d_e_f_g_h_i_B.step"]), "each character on its own: `?\"` gives two");
+    assert_eq!(files("Dots"), json!(["PN-7.step"]));
+    assert_eq!(files("Console"), json!(["CON_.step"]));
+    assert_eq!(files("Null"), json!(["nul_.v2.step"]));
+    assert_eq!(files("Lower"), json!([format!("ab_1_item{}.step", item("Lower"))]));
+    assert_eq!(files("Upper"), json!([format!("AB_1_item{}.step", item("Upper"))]));
+    assert_eq!(files("Hidden"), json!(["_hidden.step"]));
+    assert_eq!(files("Tilde"), json!(["PN_1.step"]));
+    assert_eq!(files("Tabbed"), json!(["T_9.step"]));
+    assert_eq!(files("Unnumbered"), json!(["Unnumbered_C.step"]));
+    assert_eq!(files("Tabs"), json!(["TB-1.step", "TB-1_Tab_1.dxf", "TB-1_TAB_2.dxf"]));
+    let cut = files("Long")[0].as_str().unwrap().to_string();
+    assert!(cut.starts_with("xxxx") && cut.ends_with(".step") && cut.len() <= 160, "{cut}");
+    let names = names_in(&out);
+    assert_eq!(names.len(), parts.len() + 3 + 3, "every file was written: {names:?}");
+    let lower: std::collections::BTreeSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    assert_eq!(lower.len(), names.len(), "no two names differ only in case: {names:?}");
+    for n in &names {
+        assert_eq!(solidcraft_io::vfs::windows_refusal(n), None, "{n}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a caller gets wrong is refused before anything is written, at every check level: no
+/// path, an empty one, one that is not text, too long, with a NUL, a file, a folder whose own
+/// folder is missing, an unknown key, parameters that are not an object.
+#[test]
+fn hostile_release_calls_are_refused_without_writing_anything() {
+    let dir = scratch("release-hostile");
+    let mut s = shop_ready(Some(&dir));
+    let design = std::fs::read(saved_design(&dir)).unwrap();
+    let release = dir.join("release").to_string_lossy().into_owned();
+    for level in crate::schema::ParamCheck::ALL {
+        s.param_check = level;
+        for p in [
+            json!({}),
+            Value::Null,
+            json!({"path": ""}),
+            json!({"path": "   "}),
+            json!({"path": null}),
+            json!({"path": 5}),
+            json!({"path": true}),
+            json!({"path": [release]}),
+            json!({"path": {"folder": release}}),
+            json!({"path": "x".repeat(5000)}),
+            json!({"path": format!("{release}\u{0}x")}),
+            json!({"path": saved_design(&dir)}),
+            json!({"path": dir.join("missing").join("release")}),
+            json!({"path": release, "bodies": ["PlateBody"]}),
+            json!(release),
+            json!([release]),
+            json!(5),
+        ] {
+            match s.execute("file.export_release", &p) {
+                Err(crate::EngineError::BadParams { cmd, .. }) => assert_eq!(cmd, "file.export_release", "{level:?} {p}"),
+                other => panic!("{level:?} {p}: refused as a bad call, not {other:?}"),
+            }
+        }
+    }
+    assert_eq!(names_in(&dir), ["design"]);
+    assert_eq!(std::fs::read(saved_design(&dir)).unwrap(), design);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whatever a part number holds, the file name it makes is one every file system takes, by the
+/// rules a path an agent writes is judged by: a stem nothing is left of falls back to the
+/// definition's name.
+#[test]
+fn hostile_part_numbers_make_safe_file_names() {
+    use super::release::{MAX_STEM, clean, file_name, tidy};
+    let long = "é".repeat(200);
+    for text in ["CON", "nul.v2", "lpt1", "COM¹", "a/b\\c:d", ".env", "PN~1", "tab\there", "\u{7}bell", "trailing. . .", "  spaced  ", long.as_str()]
+    {
+        let name = file_name(&tidy(clean(text)), "step");
+        assert_eq!(solidcraft_io::vfs::windows_refusal(&name), None, "{text:?} gave {name:?}");
+        assert!(name.len() <= MAX_STEM + ".step".len() + 1 && !name.starts_with('.'), "{text:?} gave {name:?}");
+        let refused = |c: char| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ';' | '~');
+        assert!(!name.chars().any(refused), "{text:?} gave {name:?}");
+    }
+    assert_eq!(tidy(clean("...")), "", "nothing is left: the definition's name is used");
+    assert_eq!(tidy(clean(&long)).len(), MAX_STEM, "cut at a character");
+}
