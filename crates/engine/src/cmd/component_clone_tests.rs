@@ -121,6 +121,7 @@ fn clone_preserves_physical_material_and_independent_styles() {
 #[test]
 fn reassigned_body_owned_move_replays_once_and_original_stays_unchanged() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     box2(&mut s);
     let part = component(&mut s, "Part");
     run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Cube"]}));
@@ -180,6 +181,7 @@ fn generated_feature_parameter_dependencies_are_independent() {
 #[test]
 fn selected_nested_pending_placement_survives_copy_and_undo() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let parent = component(&mut s, "Parent");
     let parent_first = s.doc.occurrence_of(parent).unwrap().id;
     let child = component(&mut s, "Child");

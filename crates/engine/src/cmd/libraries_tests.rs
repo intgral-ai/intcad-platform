@@ -143,6 +143,7 @@ fn catalog_appearance_copy_keeps_mass_and_survives_undo_and_cold_reopen_without_
     let catalog = catalog();
     file.write(&catalog);
     let mut s = session();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let original_format = s.doc.format.clone();
     let before = s.execute("component.properties", &json!({})).unwrap()["total"]["mass_g"].as_f64().unwrap();
     let undo = s.undo.len();

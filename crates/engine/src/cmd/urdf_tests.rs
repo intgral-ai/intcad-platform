@@ -651,3 +651,27 @@ fn urdf_files_stay_inside_allow_paths() {
     let _ = std::fs::remove_dir_all(&inside);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+/// #21: URDF needs a mass for every link, so a body without a material is weighed at the
+/// default material's density, and the export lists it in `assumed_material` and warns.
+#[test]
+fn urdf_weighs_a_body_without_a_material_at_the_default_density_and_lists_it() {
+    let mut s = two_cubes();
+    let body = |s: &Session, component: &str| {
+        let c = s.doc.find_component(component).unwrap_or(0);
+        s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == c).map(|b| b.name.clone()).unwrap_or_default()
+    };
+    let (a, b) = (body(&s, "A"), body(&s, "B"));
+    run(&mut s, "material.assign", json!({"bodies": [a], "material": "Aluminum"}));
+    let d = temp("assumed");
+    let r = run(&mut s, "file.export", json!({"path": d.join("cubes.urdf").to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(r["assumed_material"], json!([b]), "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(&b)))), "{r}");
+    let p = package(&s);
+    let mass = |link: &str| p.model.links.iter().find(|l| l.name == link).and_then(|l| l.inertial).map(|i| i.mass);
+    // Each cube is 1000 mm³: 1.29 g at the default density, 2.7 g of aluminium.
+    let near = |m: Option<f64>, want: f64| m.is_some_and(|m| (m - want).abs() < 1e-12);
+    assert!(near(mass("B"), 1000.0 * solidcraft_doc::DEFAULT_DENSITY * 1e-6), "{:?}", mass("B"));
+    assert!(near(mass("A"), 0.0027), "{:?}", mass("A"));
+}

@@ -5777,6 +5777,7 @@ fn perforation_field_exports_every_hole_to_the_flat_pattern_and_dxf() {
 #[test]
 fn perforation_reduces_volume_and_mass_by_the_open_area() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     outline_blank(&mut s, json!([[0, 0], [100, 0], [100, 60], [0, 60]]));
     let before = run(&mut s, "inspect.measure", json!({}));
     run(&mut s, "sheet.perforate", json!({"diameter": "1", "pitch": "1.5", "margin": "1"}));

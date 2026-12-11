@@ -651,3 +651,43 @@ fn relink_keeps_joint_definitions_and_reports_solver_diagnostics() {
     assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("joint Seat:"))));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A linked body whose source has no material has none here either, not the library's
+/// Default (which would weigh it at the default density), so its mass is unknown like any body
+/// without a material. A material the source gains later still follows, and so does losing it.
+/// An assembly saved when linking wrote Default reads that as no material too.
+#[test]
+fn a_linked_body_whose_source_has_no_material_has_none() {
+    let dir = folder("properties-no-material");
+    let file = dir.join("source.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut part, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let linked = |s: &Session| s.model.state().bodies.iter().find(|b| b.component == c).map(|b| b.name.clone()).unwrap();
+    assert_eq!(s.doc.materials.get(&linked(&s)), None, "no material, not Default");
+    let p = run(&mut s, "component.properties", json!({"component": c}));
+    assert_eq!(p["bodies"][0]["mass_status"], "unknown", "{p}");
+    assert!(p["total"]["mass_g"].is_null(), "{p}");
+    run(&mut part, "material.assign", json!({"bodies": ["Cube"], "material": "Aluminum"}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(s.doc.materials.get(&linked(&s)).map(String::as_str), Some("Aluminum"), "the source's new material follows");
+    assert_link_mass(&mut s, c, 2.7);
+    run(&mut part, "material.assign", json!({"bodies": ["Cube"], "material": "Default"}));
+    run(&mut part, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(s.doc.materials.get(&linked(&s)), None, "and so does losing it");
+    // Saved before: the link wrote the library's Default onto the body.
+    let name = linked(&s);
+    s.doc_mut().materials.insert(name, "Default".into());
+    let p = run(&mut s, "component.properties", json!({"component": c}));
+    assert_eq!(p["bodies"][0]["mass_status"], "unknown", "{p}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn assert_link_mass(s: &mut Session, component: u64, mass: f64) {
+    let p = run(s, "component.properties", json!({"component": component}));
+    assert!((p["total"]["mass_g"].as_f64().unwrap_or(f64::NAN) - mass).abs() < 1e-6, "{p}");
+}

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
-use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, UserMaterial};
+use solidcraft_doc::{DEFAULT_MATERIAL, DesignLink, Document, FeatureKind, LinkedBodyProperties, UserMaterial};
 
 use super::CommandSpec;
 use super::design_link::{absolute, resolve, stored};
@@ -23,6 +23,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "component_extract.rs"]
 mod extract;
+pub(super) use extract::same_measure;
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
@@ -447,15 +448,27 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
         let Some(source) = sources.get(slot) else { continue };
         let old = link.inherited.get(slot);
         let current_definition = material_fingerprint(&s.doc, &s.doc.body_material(name))?;
+        // A body with no material here reads as the default material, as the snapshot has it.
+        let local = s.doc.materials.get(name).map_or(DEFAULT_MATERIAL, String::as_str);
         let may_change_material = match old {
-            Some(old) => s.doc.materials.get(name) == Some(&old.material) && current_definition == old.material_fingerprint,
+            Some(old) => local == old.material && current_definition == old.material_fingerprint,
             None => !s.doc.materials.contains_key(name),
         };
         let mut next = old.cloned().unwrap_or_default();
         if may_change_material {
             let material = inherit_material(s.doc_mut(), source, old.map(|old| old.material.as_str()))?;
-            changed |= s.doc.materials.get(name) != Some(&material);
-            s.doc_mut().materials.insert(name.clone(), material.clone());
+            if material.eq_ignore_ascii_case(DEFAULT_MATERIAL) {
+                // The source has no material: neither does the body, rather than the library's
+                // default material, which would give it a mass. A default material written by an
+                // earlier link stays, and reads as none.
+                if s.doc.materials.get(name).is_some_and(|m| !m.eq_ignore_ascii_case(DEFAULT_MATERIAL)) {
+                    s.doc_mut().materials.remove(name);
+                    changed = true;
+                }
+            } else {
+                changed |= s.doc.materials.get(name) != Some(&material);
+                s.doc_mut().materials.insert(name.clone(), material.clone());
+            }
             next.material_fingerprint = material_fingerprint(&s.doc, &material)?;
             next.material = material;
         }

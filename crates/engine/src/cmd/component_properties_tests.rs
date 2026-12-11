@@ -64,6 +64,7 @@ fn mass_centroid_is_density_weighted_and_pending_moves_are_read_only() {
 #[test]
 fn nested_instances_require_a_path_and_can_exclude_descendants() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let parent = run(&mut s, "component.create", json!({"name": "Assembly"}));
     let (_, child_occurrence, _) = box_in(&mut s, "Child");
     let copy = run(&mut s, "occurrence.copy", json!({"component": parent["component"], "translate": [100, 0, 0]}));
@@ -81,6 +82,7 @@ fn nested_instances_require_a_path_and_can_exclude_descendants() {
 #[test]
 fn body_reassignment_offsets_preserve_world_properties() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     let body = s.model.state().bodies.first().unwrap().name.clone();
     let c = run(&mut s, "component.create", json!({"name": "Moved", "grounded": false}));
@@ -197,6 +199,7 @@ fn perforated_sheet_instances_keep_physical_properties_in_nested_world_placement
 fn perforated_sheet_centroid_follows_a_folded_panel_and_unfolds() {
     use std::f64::consts::{FRAC_PI_2, PI};
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     panel_blank(&mut s, 30.0, 10.0);
     run(
         &mut s,
@@ -405,6 +408,7 @@ fn box_inertia_matches_the_closed_form_and_turns_with_its_placement() {
 #[test]
 fn assembly_inertia_adds_placements_by_parallel_axes_and_about_any_point() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (component, _, body) = box_in(&mut s, "Block");
     run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}));
     let root = run(&mut s, "component.properties", json!({"component": "root", "about": [0, 0, 0]}));
@@ -424,6 +428,7 @@ fn assembly_inertia_adds_placements_by_parallel_axes_and_about_any_point() {
     assert!(total.get("inertia_about").is_some() && run(&mut s, "component.properties", json!({}))["total"].get("inertia_about").is_none());
 
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 10, "body_name": "Pin"}));
     let r = run(&mut s, "component.properties", json!({}));
     let (m, r2) = (r["total"]["mass_g"].as_f64().unwrap(), 64.0);
@@ -436,6 +441,7 @@ fn assembly_inertia_adds_placements_by_parallel_axes_and_about_any_point() {
 #[test]
 fn open_bodies_have_no_inertia_and_leave_the_closed_ones_alone() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     for (command, params) in [
         ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
         ("sketch.line", json!({"points": [[30, 0], [30, 40]], "ids": ["side"]})),
@@ -630,6 +636,9 @@ fn designs_without_user_materials_open_unchanged() {
     assert!(s.doc.user_materials.is_empty());
     assert!(s.execute("material.delete", &json!({"material": "Steel"})).is_err(), "no design materials: nothing to delete");
 
+    // Weighed as before, at the default density: a body without a usable material has no
+    // mass otherwise.
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     legacy["user_materials"] = json!([{"name": "Broken", "density": -3.0, "appearance": {"name": "Broken", "color": [1, 2, 3], "opacity": 9.0}}]);
     legacy["materials"] = json!({"Plate": "Broken"});
     std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -748,4 +757,108 @@ fn a_watcher_sees_the_bodies_measured_and_can_stop_them() {
     progress.cancel();
     let stopped = solidcraft_doc::progress::watch(progress, || s.execute("component.properties", &json!({"component": "root"})));
     assert!(stopped.unwrap_err().to_string().contains("cancelled"));
+}
+
+/// The warnings of a result, as text.
+fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// A body without a material has unknown mass. Its mass, density and inertia are
+/// `null` and its `mass_status` says unknown, a warning names it, and so are the totals that
+/// include it: mass, centre of mass, first moment, inertia and principal axes. Its volume,
+/// area, box and centre are still measured, and a part whose bodies all have a material is
+/// measured as before, with no warning.
+#[test]
+fn a_body_without_a_material_has_unknown_mass_and_so_do_the_totals_that_include_it() {
+    let mut s = Session::default();
+    let bolt = run(&mut s, "component.create", json!({"name": "Bolt", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 20, "body_name": "BoltBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 3, "corner": [50, 0, 0], "body_name": "PlateBody"}));
+    run(&mut s, "material.assign", json!({"bodies": ["PlateBody"], "material": "Aluminum"}));
+    assert_eq!(s.bodies_without_material(), ["BoltBody"]);
+    let by_component = run(&mut s, "component.properties", json!({"component": bolt["component"], "about": [0, 0, 0]}));
+    let by_occurrence = run(&mut s, "occurrence.properties", json!({"occurrence": bolt["occurrence"], "about": [0, 0, 0]}));
+    for r in [&by_component, &by_occurrence] {
+        let body = &r["bodies"][0];
+        assert_eq!((&body["name"], &body["mass_status"]), (&json!("BoltBody"), &json!("unknown")), "{r}");
+        for key in ["material", "density_g_cm3", "mass_g", "inertia_g_mm2"] {
+            assert!(body[key].is_null(), "{key}: {r}");
+        }
+        close(&body["volume_mm3"], std::f64::consts::PI * 6.25 * 20.0);
+        close(&body["center_of_mass"][2], 10.0);
+        let total = &r["total"];
+        assert_eq!(total["mass_status"], "unknown", "{r}");
+        for key in ["mass_g", "center_of_mass", "first_moment_g_mm", "inertia_g_mm2", "principal_moments_g_mm2", "principal_axes"] {
+            assert!(total[key].is_null(), "{key}: {r}");
+        }
+        assert!(total["inertia_about"]["inertia_g_mm2"].is_null(), "{r}");
+        close(&total["volume_mm3"], std::f64::consts::PI * 6.25 * 20.0);
+        assert!(total["area_mm2"].as_f64().is_some_and(|a| a > 0.0) && total["bbox"]["max"].is_array(), "{r}");
+        assert!(warnings(r).iter().any(|w| w.contains("BoltBody") && w.contains("unknown")), "{r}");
+    }
+    // The whole design holds the bolt: its total is unknown; the plate's own body still weighs.
+    let root = run(&mut s, "component.properties", json!({"component": "root"}));
+    assert_eq!(root["total"]["mass_status"], "unknown", "{root}");
+    assert!(root["total"]["mass_g"].is_null() && root["total"]["center_of_mass"].is_null(), "{root}");
+    let plate_body = root["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "PlateBody")).cloned().unwrap_or_default();
+    assert_eq!(plate_body["mass_status"], "measured", "{root}");
+    close(&plate_body["mass_g"], 2400.0 * 2.7 / 1000.0);
+    // The plate alone is measured in full, with no warning.
+    let alone = run(&mut s, "component.properties", json!({"component": plate["component"]}));
+    assert_eq!(alone["total"]["mass_status"], "measured", "{alone}");
+    assert_eq!(alone["bodies"][0]["material"], "Aluminum");
+    close(&alone["total"]["mass_g"], 2400.0 * 2.7 / 1000.0);
+    close(&alone["total"]["center_of_mass"][0], 70.0);
+    assert!(alone.get("warnings").is_none(), "{alone}");
+    // A material makes the bolt measured, and the design's total known again.
+    run(&mut s, "material.assign", json!({"bodies": ["BoltBody"], "material": "Steel"}));
+    let root = run(&mut s, "component.properties", json!({"component": "root"}));
+    assert_eq!(root["total"]["mass_status"], "measured", "{root}");
+    assert!(root["total"]["mass_g"].as_f64().is_some_and(|m| m > 6.48), "{root}");
+    assert!(s.bodies_without_material().is_empty());
+}
+
+/// With the session's `unassigned_material_mass` at `default_density` (the old
+/// behaviour), a body without a material weighs what it always did, at the default material's
+/// density: an M5 × 20 bolt 0.507 g. The result says the mass is assumed, and a warning names
+/// the body. The setting is the session's: starting another design and a scratch copy keep it.
+#[test]
+fn the_old_behaviour_weighs_a_body_without_a_material_at_the_default_density_and_says_assumed() {
+    use crate::schema::mass_properties::UnassignedMaterialMass;
+    use solidcraft_doc::DEFAULT_DENSITY;
+    let mut s = Session { unassigned_material_mass: UnassignedMaterialMass::DefaultDensity, ..Session::default() };
+    let bolt = run(&mut s, "component.create", json!({"name": "Bolt", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 20, "body_name": "BoltBody"}));
+    for r in [
+        run(&mut s, "component.properties", json!({"component": bolt["component"]})),
+        run(&mut s, "occurrence.properties", json!({"occurrence": bolt["occurrence"]})),
+    ] {
+        let body = &r["bodies"][0];
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert_eq!((&body["material"], &body["mass_status"]), (&json!("Default"), &json!("assumed")), "{r}");
+        close(&body["density_g_cm3"], DEFAULT_DENSITY);
+        close(&body["mass_g"], volume * DEFAULT_DENSITY / 1000.0);
+        assert!((body["mass_g"].as_f64().unwrap() - 0.507).abs() < 5e-4, "{r}");
+        assert!(body["inertia_g_mm2"].is_array(), "{r}");
+        assert_eq!(r["total"]["mass_status"], "assumed", "{r}");
+        close(&r["total"]["mass_g"], volume * DEFAULT_DENSITY / 1000.0);
+        assert!(r["total"]["center_of_mass"].is_array() && r["total"]["inertia_g_mm2"].is_array(), "{r}");
+        assert!(warnings(&r).iter().any(|w| w.contains("BoltBody") && w.contains("assumed")), "{r}");
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["BoltBody"], "material": "Steel"}));
+    let steel = run(&mut s, "component.properties", json!({"component": bolt["component"]}));
+    assert_eq!(steel["total"]["mass_status"], "measured", "{steel}");
+    assert!(steel.get("warnings").is_none(), "{steel}");
+    // The session's, not the design's.
+    run(&mut s, "file.new", json!({}));
+    assert_eq!(s.unassigned_material_mass, UnassignedMaterialMass::DefaultDensity);
+    assert_eq!(s.scratch().unassigned_material_mass, UnassignedMaterialMass::DefaultDensity);
+    assert_eq!(Session::default().unassigned_material_mass, UnassignedMaterialMass::Unknown);
+    for setting in UnassignedMaterialMass::ALL {
+        assert_eq!(UnassignedMaterialMass::parse(setting.name()), Some(setting));
+    }
+    assert_eq!(UnassignedMaterialMass::parse("Default_Density"), None);
 }
