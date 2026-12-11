@@ -20,8 +20,11 @@ use crate::body::Body;
 use crate::{KernelError, Result};
 use p21::{Entity, Exchange, Param};
 
-/// Deepest assembly nesting followed.
-const MAX_ASSEMBLY_DEPTH: usize = 32;
+/// Deepest assembly nesting followed: deeper than an import makes components (32 levels), so
+/// the bodies of a part nested deeper still come in, built in place.
+const MAX_ASSEMBLY_DEPTH: usize = 64;
+/// Deepest nesting of mapped items followed.
+const MAX_MAPPED_DEPTH: usize = 32;
 /// Most body instances in one import.
 const MAX_BODIES: usize = 10_000;
 /// Most product occurrences and mapped representations visited (a shared sub-assembly used
@@ -124,12 +127,24 @@ pub enum IssueKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportIssue {
     pub kind: IssueKind,
-    /// The STEP item of the part (`None`: the file as a whole).
+    /// The STEP item of the solid (`None`: the file as a whole).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<u64>,
-    /// The part's name in the file (empty: it has none).
+    /// The part that holds the solid, as its body is named when the solid's own name is a
+    /// placeholder ([`step_part_name`]; empty: a solid outside any product, or the file as a
+    /// whole).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part: String,
+    /// The solid's own name in the file (empty: it has none, or the file as a whole).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub solid: String,
+    /// Product names from the root to the part (empty: a solid outside any product, or the
+    /// file as a whole).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    /// The assembly occurrence (instance) the warning first came at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     /// Faces it concerns: one for a face left out, the count for faces not shown, else 0.
     #[serde(default)]
     pub faces: usize,
@@ -139,23 +154,70 @@ pub struct ImportIssue {
     pub detail: String,
 }
 
-/// What an import made of the file's parts, and its warnings by kind and part.
+/// What an import made of the file's parts, and its warnings by kind and part. Each part is
+/// counted once in `parts` and once in one of `solids`, `surfaces_only`, `missing_faces` and
+/// `refused`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportReport {
     /// Parts (distinct solid items) the file places.
     pub parts: usize,
     /// Parts that came in as closed solids.
     pub solids: usize,
+    /// Parts that came in only as surfaces of the faces that read: no solid could be made of
+    /// them.
+    #[serde(default)]
+    pub surfaces_only: usize,
+    /// Parts that came in as open bodies: faces were left out, or the file's shell does not close.
+    #[serde(default)]
+    pub missing_faces: usize,
+    /// Parts that did not come in: the file's solid could not be read, or the kernel refused it.
+    #[serde(default)]
+    pub refused: usize,
     /// In the order of [`StepImport::warnings`].
     pub issues: Vec<ImportIssue>,
+}
+
+/// Whether a name says nothing about what it names: empty, or a placeholder a file or the
+/// importer gives to something it has no name for ('Body1', 'Solid 2', 'Shell_3', 'Import',
+/// 'Unnamed', '(…)').
+pub fn is_placeholder_name(n: &str) -> bool {
+    let n = n.trim();
+    n.is_empty()
+        || n.starts_with('(')
+        || n.eq_ignore_ascii_case("import")
+        || n.eq_ignore_ascii_case("unnamed")
+        || ["body", "solid", "shell"].iter().any(|prefix| {
+            n.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                && n.get(prefix.len()..)
+                    .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
+        })
+}
+
+/// The name of the part that holds a solid placed at `path` (product names from the root to
+/// the part) by the occurrence `instance`: the nearest product, from the part up, whose name is
+/// not a placeholder, else the occurrence's. A body whose own name is a placeholder takes this
+/// name, and the import's warnings name its part by it.
+pub fn step_part_name<'a>(path: &'a [String], instance: Option<&'a str>) -> Option<&'a str> {
+    path.iter().rev().map(String::as_str).find(|n| !is_placeholder_name(n)).or_else(|| instance.filter(|n| !is_placeholder_name(n)))
 }
 
 /// A warning kept by [`Reader::note`]: what it is about and how often it came.
 struct Noted {
     kind: IssueKind,
-    item: Option<u64>,
+    /// The solid it concerns, where it first came (`None`: the file as a whole).
+    about: Option<About>,
     faces: usize,
     times: usize,
+}
+
+/// The solid a warning concerns: its STEP item, and the part, path and instance it came at.
+#[derive(Clone)]
+struct About {
+    item: u64,
+    /// [`step_part_name`] of `path` (empty: a solid outside any product).
+    part: String,
+    path: Vec<String>,
+    instance: Option<String>,
 }
 
 /// A solid the walk found, converted later.
@@ -274,9 +336,9 @@ struct Reader {
     colors: HashMap<u64, [f32; 3]>,
     /// Opacity of styled items with a transparency (1 = opaque).
     opacity: HashMap<u64, f32>,
-    /// Items that gave no part: reported once when the file could not be read, else (the
-    /// body could not be made) at every instance, as the message says.
-    unreadable: HashMap<u64, Option<String>>,
+    /// Items that gave no part, and why (the file's solid could not be read, or its body not
+    /// made): each later instance says so again, so the warning counts the instances.
+    unreadable: HashMap<u64, (IssueKind, String)>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
     /// second copy of the whole import for nothing.
     once: HashSet<u64>,
@@ -366,10 +428,20 @@ impl Reader {
         false
     }
 
-    /// `item`'s part is not in the design: the kernel refuses its B-rep, for `why`.
-    fn refused(&mut self, item: u64, why: &str) {
-        let label = self.label(item);
-        self.note(IssueKind::Refused, Some(item), 0, format!("{label}: not imported: {why}"));
+    /// The part `about` concerns is not in the design, for `why`: the file's solid could not be
+    /// read (`NotImported`), or the kernel refuses its B-rep (`Refused`).
+    fn not_imported(&mut self, kind: IssueKind, about: About, why: &str) {
+        let label = self.label(&about);
+        self.note(kind, Some(about), 0, format!("{label}: not imported: {why}"));
+    }
+
+    /// `item`, placed by `batch`, already gave no part at an earlier instance: this instance
+    /// says so too. False when it is not such an item.
+    fn not_imported_again(&mut self, item: u64, batch: usize) -> bool {
+        let Some((kind, why)) = self.unreadable.get(&item).cloned() else { return false };
+        let about = self.about(item, batch);
+        self.not_imported(kind, about, &why);
+        true
     }
 
     /// A warning about the file as a whole.
@@ -377,15 +449,37 @@ impl Reader {
         self.note(IssueKind::File, None, 0, msg);
     }
 
-    /// A warning of `kind` about `item`'s part (`faces`: the faces it concerns), counted when it
-    /// comes again.
-    fn note(&mut self, kind: IssueKind, item: Option<u64>, faces: usize, msg: impl Into<String>) {
-        self.warnings.entry(msg.into()).or_insert(Noted { kind, item, faces, times: 0 }).times += 1;
+    /// A warning of `kind` about the solid `about` concerns (`faces`: the faces it concerns),
+    /// counted when it comes again.
+    fn note(&mut self, kind: IssueKind, about: Option<About>, faces: usize, msg: impl Into<String>) {
+        self.warnings.entry(msg.into()).or_insert(Noted { kind, about, faces, times: 0 }).times += 1;
     }
 
-    /// The part's own name in the file (empty: it has none).
-    fn part_name(&self, item: u64) -> String {
+    /// The solid's own name in the file (empty: it has none).
+    fn solid_name(&self, item: u64) -> String {
         self.ex.get(item).and_then(|e| e.params().first()).and_then(Param::as_str).unwrap_or("").trim().to_string()
+    }
+
+    /// What a warning about `item`, placed by the batch `batch`, concerns: the solid, its part,
+    /// and where in the file's assembly it sits.
+    fn about(&self, item: u64, batch: usize) -> About {
+        let (path, instance) = self.batches.get(batch).map(|b| (b.path.clone(), b.instance.clone())).unwrap_or_default();
+        // A part whose names are all placeholders goes by its own product's name.
+        let part = step_part_name(&path, instance.as_deref()).or(path.last().map(String::as_str)).unwrap_or_default().to_string();
+        About { item, part, path, instance }
+    }
+
+    /// How a warning names the solid `about` concerns: by its part, with its own name and its
+    /// STEP id (`part 'Bracket' (solid 'Body1', #12)`), since many files give every part's solid
+    /// the same name; a solid outside any product by its own name, else its id.
+    fn label(&self, about: &About) -> String {
+        let (item, name) = (about.item, self.solid_name(about.item));
+        match (about.part.as_str(), name.as_str()) {
+            ("", "") => format!("solid #{item}"),
+            ("", name) => format!("solid '{name}'"),
+            (part, "") => format!("part '{part}' (solid #{item})"),
+            (part, name) => format!("part '{part}' (solid '{name}', #{item})"),
+        }
     }
 
     fn index(&mut self) {
@@ -664,14 +758,9 @@ impl Reader {
         mapped.map(|rep| self.rep_closure(&[rep])).unwrap_or_default()
     }
 
-    fn label(&self, item: u64) -> String {
-        let name = self.part_name(item);
-        if name.is_empty() { format!("solid #{item}") } else { format!("solid '{name}'") }
-    }
-
     /// Bodies of a representation's items (following mapped items), placed by `m`.
     fn rep_bodies(&mut self, rep: u64, m: &M4, path: &[String], product: &str, instance: Option<&str>, out: &mut Vec<usize>, depth: usize) {
-        if depth > MAX_ASSEMBLY_DEPTH {
+        if depth > MAX_MAPPED_DEPTH {
             self.warn("mapped items nested too deeply");
             return;
         }
@@ -787,16 +876,13 @@ impl Reader {
         for i in first..last {
             self.made.push(None);
             let Some(p) = self.plan.get(i) else { continue };
-            let (item, units) = (p.item, p.units);
-            let placement = self.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
+            let (item, units, batch) = (p.item, p.units, p.batch);
+            let placement = self.batches.get(batch).map_or(IDENTITY, |b| b.m);
             if reading.contains(&item) {
                 sources.push((i, item, placement, None));
                 continue;
             }
-            if let Some(again) = self.unreadable.get(&item) {
-                if let Some(msg) = again.clone() {
-                    self.refused(item, &msg);
-                }
+            if self.not_imported_again(item, batch) {
                 continue;
             }
             let source = match self.oriented.get(&item) {
@@ -812,6 +898,7 @@ impl Reader {
         // Reading and orienting new parts is shared out between the workers.
         let mut prepared: Vec<Option<_>> = parallel::bodies(&ex, &jobs, self.workers).into_iter().map(Some).collect();
         for (i, item, placement, job) in sources {
+            let Some((units, placed_by)) = self.plan.get(i).map(|p| (p.units, p.batch)) else { continue };
             let made = match job {
                 Some(j) => match prepared.get_mut(j).and_then(Option::take) {
                     Some(made) => made,
@@ -820,42 +907,42 @@ impl Reader {
                 // A later instance of a part read in this window: as it would be in the next
                 // window, after its first instance.
                 None => {
-                    if let Some(again) = self.unreadable.get(&item) {
-                        if let Some(msg) = again.clone() {
-                            self.refused(item, &msg);
-                        }
+                    if self.not_imported_again(item, placed_by) {
                         continue;
                     }
                     let source = match self.oriented.get(&item) {
                         Some(part) => parallel::Source::Oriented(part.clone()),
-                        None => match self.plan.get(i) {
-                            Some(p) => parallel::Source::Item { item, units: p.units },
-                            None => continue,
-                        },
+                        None => parallel::Source::Item { item, units },
                     };
                     parallel::prepare(&ex, &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item) })
                 }
             };
             let Some(e) = ex.get(item) else { continue };
-            let Some(batch) = self.plan.get(i).and_then(|p| self.batches.get(p.batch)) else { continue };
+            let Some(batch) = self.batches.get(placed_by) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
+            let about = self.about(item, placed_by);
+            let label = self.label(&about);
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
                     // What the read of the item found, reported once.
                     if let Some(failed) = read {
-                        let label = self.label(item);
                         if let Some(why) = &part.refused {
-                            self.note(IssueKind::ImportedAsSurfaces, Some(item), 0, format!("{label}: imported as surfaces: {why}"));
+                            self.note(IssueKind::ImportedAsSurfaces, Some(about.clone()), 0, format!("{label}: imported as surfaces: {why}"));
                         }
                         for f in &failed {
                             let (kind, faces, f) = match f {
                                 parallel::Note::LeftOut(f) => (IssueKind::FaceLeftOut, 1, f),
                                 parallel::Note::Repaired(f) => (IssueKind::Repaired, 0, f),
                             };
-                            self.note(kind, Some(item), faces, format!("{label}: {f}"));
+                            self.note(kind, Some(about.clone()), faces, format!("{label}: {f}"));
                         }
                         if !part.closed && part.refused.is_none() {
-                            self.note(IssueKind::OpenBody, Some(item), 0, format!("{label}: imported as an open body (the shell is not closed)"));
+                            self.note(
+                                IssueKind::OpenBody,
+                                Some(about.clone()),
+                                0,
+                                format!("{label}: imported as an open body (the shell is not closed)"),
+                            );
                         }
                     }
                     if !self.once.contains(&item) {
@@ -868,9 +955,9 @@ impl Reader {
                     if self.unmeshed_checked.insert(item) && missing > 0 {
                         self.note(
                             IssueKind::FacesNotShown,
-                            Some(item),
+                            Some(about.clone()),
                             missing,
-                            format!("solid '{name}': {missing} face(s) could not be meshed and are not shown"),
+                            format!("{label}: {missing} face(s) could not be meshed and are not shown"),
                         );
                     }
                     if let Some(slot) = self.made.get_mut(i) {
@@ -910,8 +997,8 @@ impl Reader {
                         && let Some(refused) = body.smlib_refusal()
                     {
                         let at = refused.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
-                        let msg = format!("solid '{name}': needs repair before it can be modelled: {}{at}", refused.why);
-                        self.note(IssueKind::NeedsRepair, Some(item), usize::from(refused.face.is_some()), msg);
+                        let msg = format!("{label}: needs repair before it can be modelled: {}{at}", refused.why);
+                        self.note(IssueKind::NeedsRepair, Some(about), usize::from(refused.face.is_some()), msg);
                     }
                     self.bodies.push(ImportedBody {
                         name,
@@ -927,15 +1014,11 @@ impl Reader {
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {
-                    if read {
-                        let label = self.label(item);
-                        self.note(IssueKind::NotImported, Some(item), 0, format!("{label}: not imported: {msg}"));
-                    } else {
-                        self.refused(item, &msg);
-                    }
+                    let kind = if read { IssueKind::NotImported } else { IssueKind::Refused };
+                    self.not_imported(kind, about, &msg);
                     // Later instances don't read the item again.
                     if !self.oriented.contains_key(&item) {
-                        self.unreadable.insert(item, (!read).then_some(msg));
+                        self.unreadable.insert(item, (kind, msg));
                     }
                 }
             }
@@ -943,25 +1026,44 @@ impl Reader {
         true
     }
 
-    /// The warnings (worded as `warnings`, in their order) by kind and part, and how many of the
-    /// file's parts came in as closed solids.
+    /// The warnings (worded as `warnings`, in their order) by kind and part, and what came in of
+    /// the file's parts.
     fn report(&self, warnings: &[String]) -> ImportReport {
         let parts = self.plan.iter().map(|p| p.item).collect::<HashSet<_>>().len();
-        let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
+        // Each part as it came in (every body of a part is made the same way); a part with no
+        // body did not come in.
+        let mut came: HashMap<u64, &ImportedBody> = HashMap::new();
+        for b in &self.bodies {
+            came.entry(b.source_item).or_insert(b);
+        }
+        let count = |f: fn(&ImportedBody) -> bool| came.values().filter(|&&b| f(b)).count();
         let issues = self
             .warnings
             .values()
             .zip(warnings)
-            .map(|(n, detail)| ImportIssue {
-                kind: n.kind,
-                item: n.item,
-                part: n.item.map(|i| self.part_name(i)).unwrap_or_default(),
-                faces: n.faces,
-                times: n.times,
-                detail: detail.clone(),
+            .map(|(n, detail)| {
+                let about = n.about.as_ref();
+                ImportIssue {
+                    kind: n.kind,
+                    item: about.map(|a| a.item),
+                    part: about.map(|a| a.part.clone()).unwrap_or_default(),
+                    solid: about.map(|a| self.solid_name(a.item)).unwrap_or_default(),
+                    path: about.map(|a| a.path.clone()).unwrap_or_default(),
+                    instance: about.and_then(|a| a.instance.clone()),
+                    faces: n.faces,
+                    times: n.times,
+                    detail: detail.clone(),
+                }
             })
             .collect();
-        ImportReport { parts, solids, issues }
+        ImportReport {
+            parts,
+            solids: count(|b| b.closed && b.refused.is_none()),
+            surfaces_only: count(|b| b.refused.is_some()),
+            missing_faces: count(|b| !b.closed && b.refused.is_none()),
+            refused: parts.saturating_sub(came.len()),
+            issues,
+        }
     }
 
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices, leaving out
