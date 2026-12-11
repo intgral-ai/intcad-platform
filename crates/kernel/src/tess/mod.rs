@@ -1029,21 +1029,22 @@ fn plan_face(
     // Ruppert refinement.
     let polys: Vec<&[[f64; 2]]> = ranges.iter().filter_map(|r| uvs.get(r.clone())).collect();
     let step = [h / speed[0], h / speed[1]];
-    let delaunay = || {
+    let planar = matches!(s, EvalSurface::Plane { .. });
+    let delaunay = || -> Result<_> {
         let seeds = cdt::lattice(bbox, step, &polys, speed);
         let eval = |u: f64, v: f64| s.derivs(u, v).map(|(p, su, sv)| (p, su.cross(sv).normalized()));
         let sag = cdt::Sag { eval: &eval, tol, h, turn: rules.turn, scale: speed };
-        let fill = cdt::Fill {
-            seeds: &seeds,
-            refine: Some((sag, MAX_REFINE)),
-            shape: !matches!(s, EvalSurface::Plane { .. }),
-            lenient: lenient == Lenient::Yes,
-        };
-        cdt::triangulate(&uvs, &ranges, fill).ok_or_else(|| fail("boundary crosses itself"))
+        let fill = cdt::Fill { seeds: &seeds, refine: Some((sag, MAX_REFINE)), shape: !planar, lenient: lenient == Lenient::Yes };
+        let (extra, mut triangles) = cdt::triangulate(&uvs, &ranges, fill).ok_or_else(|| fail("boundary crosses itself"))?;
+        if planar {
+            // After CDT refinement, keep the planar output order stable when
+            // rounding changes only which triangle the triangulator visits first.
+            triangles.sort_unstable();
+        }
+        Ok((extra, triangles))
     };
     // Planar and curved faces alike: a structured grid where the boundary runs along the
     // parameter box (a rectangle, a cylinder half), a Coons grid on four corners, else Delaunay.
-    let planar = matches!(s, EvalSurface::Plane { .. });
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     let (extra, triangles) = if lenient == Lenient::Yes {
         delaunay()?

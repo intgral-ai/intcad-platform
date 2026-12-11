@@ -77,6 +77,23 @@ impl Brep {
         core::edge_face_distance(self.core(), edge, face)
     }
 
+    /// Whether `p` lies on face `face` (in the body's face order) within `tolerance` mm, by the
+    /// exact point-in-face classifier at the projection onto its exact surface.
+    pub fn point_on_face(&self, face: usize, p: [f64; 3], tolerance: f64) -> Result<bool> {
+        core::point_on_face(self.core(), face, p, tolerance)
+    }
+
+    /// Exact crossings of the whole line through `through` along `direction` with face `face`
+    /// within its trim: `(parameter, point)` ordered along the line.
+    pub fn face_line_hits(&self, face: usize, through: [f64; 3], direction: [f64; 3]) -> Result<Vec<(f64, [f64; 3])>> {
+        core::face_line_hits(self.core(), face, through, direction)
+    }
+
+    /// The exact bounding box of face `face` in the body's face order: `[min, max]`.
+    pub fn face_bounds(&self, face: usize) -> Result<([f64; 3], [f64; 3])> {
+        core::face_bounds(self.core(), face)
+    }
+
     /// Total area of every face, each counted once, so sheets and open shells too.
     pub fn area(&self, relative_accuracy: f64) -> Result<f64> {
         core::area(self.core(), relative_accuracy)

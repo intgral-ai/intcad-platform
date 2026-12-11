@@ -1150,3 +1150,63 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
         assert_eq!(names(&Document::from_json(&doc.to_json()).unwrap()), first, "reopened");
     }
 }
+
+#[test]
+fn an_oblique_spline_wall_keeps_its_smooth_patch() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use std::f64::consts::FRAC_1_SQRT_2;
+
+    let oblique = Plane { origin: Vec3::new(1.3, 4.8, 2.1), x: Vec3::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.), y: Vec3::Z };
+    let p = Vec2::new;
+    let chain = vec![
+        Seg2::Cubic { p0: p(0., 0.), p1: p(1., 1.), p2: p(2., 3.), p3: p(3., 3.) },
+        Seg2::Cubic { p0: p(3., 3.), p1: p(4., 3.), p2: p(5., 2.), p3: p(6., 2.) },
+    ];
+    for plane in [Plane::XY, oblique] {
+        for height in [20., 25.] {
+            let body = crate::kernel::extrude_sheet(&plane, &[chain.clone()], 0., height).unwrap();
+            assert_eq!(body.face_count(), 2);
+            assert_eq!(crate::project3d::smooth_patch(&body, 0), [0, 1], "{plane:?}, height {height}");
+        }
+    }
+}
+
+#[test]
+fn a_spline_with_varying_normals_cannot_bridge_a_crease() {
+    use crate::project3d::{normals_in_cone, ruling_normals};
+    use solidcore_record::Vec3;
+    use solidcore_record::brep::{Curve2, Surface};
+
+    let linear = vec![0., 0., 1., 1.];
+    let pcurve = |points| Curve2::Spline { knots: linear.clone(), points };
+    let full = pcurve(vec![[0., 0.], [0., 1.]]);
+    let ends = [Vec3::ZERO, Vec3::Y];
+    let normals = |s: &Surface, c: &Curve2| ruling_normals(s, c, [0., 1.], ends, true);
+    let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+    // Along u = 0 the edge is straight, but the first transversal differences
+    // vary as v(1-v)(1-2v). Endpoints and midpoint alone miss the varying normal.
+    let points = (0..4).map(|u| (0..4).map(|v| [u as f64, v as f64 / 3., if u == 1 { [0.0, 1.0, -1.0, 0.0][v] } else { 0.0 }]).collect()).collect();
+    let surface = Surface::Spline { u_knots: knots.clone(), v_knots: knots, points };
+    assert!(normals(&surface, &full).is_none());
+
+    let patch = |corner| Surface::Spline {
+        u_knots: linear.clone(),
+        v_knots: linear.clone(),
+        points: vec![vec![[0., 0., 0.], [0., 1., 0.]], vec![[1., 0., 0.], corner]],
+    };
+    let flat = patch([1., 1., 0.]);
+    let reference = normals(&flat, &full).unwrap();
+    assert!(normals(&flat, &pcurve(vec![[0.5, 0.], [0.5, 1.]])).is_none(), "interior trim");
+    assert!(normals(&flat, &pcurve(vec![[0., 0.], [0., 0.5]])).is_none(), "partial ruling");
+    assert!(!normals_in_cone(reference, normals(&patch([1., 1., 0.05]), &full).unwrap(), 1.), "crease at one end");
+    assert!(!normals_in_cone(reference, normals(&patch([-1., 1., 0.]), &full).unwrap(), 1.), "the normal flips through zero");
+    assert!(normals(&patch([0., 2., 0.]), &full).is_none(), "the endpoint normal is zero");
+
+    let weighted = |last| Surface::RationalSpline {
+        u_knots: linear.clone(),
+        v_knots: linear.clone(),
+        homogeneous: vec![vec![[0., 0., 0., 2.], [0., 2., 0., 2.]], vec![[3., 0., 0., 3.], [last, last, 0., last]]],
+    };
+    assert!(normals_in_cone(reference, normals(&weighted(3.), &full).unwrap(), 1.), "weights can vary across the ruling");
+    assert!(normals(&weighted(4.), &full).is_none(), "weights vary along the neighboring row");
+}

@@ -61,10 +61,10 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -82,6 +82,133 @@ struct ControlledSubmission<'a> {
 }
 
 type StagedReport<'a> = (ValidationReport, Vec<(String, &'a [u8])>);
+
+/// What a successful pin attempt found. Refusals and storage failures are `PinError`, so a
+/// caller that only checks `is_ok()` (the original regression test) sees every refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PinOutcome {
+    Pinned,
+    AlreadyTerminal,
+}
+
+/// The guard events a test can observe: whether the acquisition actually contended and then
+/// succeeded. Test-only, because only the test hooks read it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardEvent {
+    Contended,
+    Acquired,
+}
+
+/// Why a pin attempt did not succeed. Missing backing and identity mismatches are refusals; a
+/// storage failure keeps the store's own actionable code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PinError {
+    MissingBacking(String),
+    IdentityMismatch(String),
+    Storage(ValidationError),
+}
+
+/// The candidate store's cross-port guard: the native OS advisory lock on
+/// `<candidateRoot>/.pin-cleanup.lock` serializes other processes, and a reclaimable per-root
+/// in-process mutex serializes ports in one process (the platform's advisory locks can behave as
+/// process-scoped, so two handles in one process are not relied on to exclude each other).
+/// Only the same candidate root is serialized; the registry keeps `Weak` entries and prunes them
+/// on every insert, so a finished workspace does not leak a mutex. The lock file is opened and
+/// locked in place, never truncated, replaced or renamed.
+///
+/// A crashed or unwinding holder releases both locks: the OS drops the file lock when its
+/// process exits, and the in-process guard drops on unwind. That does not repair a partial
+/// update between the two pin writes or the sweep's two removals; recovery is the existing
+/// reconcile/purge logic's job. Network filesystems are not qualified. Direct callers of
+/// `solidcraft_io::candidate::{pin,unpin,cleanup}` do not take this guard; cooperating ports
+/// must share the same store and candidate-root pair.
+const CANDIDATE_GUARD_FILE: &str = ".pin-cleanup.lock";
+static PROCESS_CANDIDATE_GUARDS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn process_candidate_guard(root: &Path) -> Arc<Mutex<()>> {
+    let map = PROCESS_CANDIDATE_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(root).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let guard = Arc::new(Mutex::new(()));
+    map.insert(root.to_path_buf(), Arc::downgrade(&guard));
+    guard
+}
+// Test-only ordering hooks at the two real critical-section boundaries. They are compiled out of
+// production and are thread-local, so a sibling test can never trip them.
+#[cfg(test)]
+thread_local! {
+    static PIN_START_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> = const { std::cell::RefCell::new(None) };
+    static PIN_AFTER_INPUTS_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> = const { std::cell::RefCell::new(None) };
+    static CLEANUP_GUARDED_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> = const { std::cell::RefCell::new(None) };
+    static GUARD_EVENT_HOOK: std::cell::RefCell<Option<Arc<dyn Fn(GuardEvent) + Send + Sync>>> = const { std::cell::RefCell::new(None) };
+    static MARKER_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn run_pin_start_hook() {
+    let hook = PIN_START_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_pin_after_inputs_hook() {
+    let hook = PIN_AFTER_INPUTS_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_cleanup_guarded_hook() {
+    let hook = CLEANUP_GUARDED_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_pin_start_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    PIN_START_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn set_pin_after_inputs_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    PIN_AFTER_INPUTS_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn set_cleanup_guarded_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    CLEANUP_GUARDED_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_guard_event_hook(event: GuardEvent) {
+    let hook = GUARD_EVENT_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook(event);
+    }
+}
+
+#[cfg(test)]
+fn set_guard_event_hook(hook: Option<Arc<dyn Fn(GuardEvent) + Send + Sync>>) {
+    GUARD_EVENT_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn take_marker_fault() -> bool {
+    MARKER_FAULT.with(|slot| slot.replace(false))
+}
+
+#[cfg(test)]
+fn set_marker_fault(armed: bool) {
+    MARKER_FAULT.with(|slot| slot.set(armed));
+}
 
 /// A monotonic-enough wall clock, injectable so expiry and deadlines are deterministic in tests.
 pub trait Clock: Send + Sync {
@@ -506,7 +633,14 @@ impl ValidationPort {
             }
             return Err(error);
         }
-        self.pin_run(&run_id, &candidate.candidate_id)?;
+        match self.pin_run(&run_id, &candidate.candidate_id) {
+            Ok(PinOutcome::Pinned) => {}
+            // A worker finished the run between publishing it and this pin: return its result.
+            Ok(PinOutcome::AlreadyTerminal) => return self.submit_result(&run_id, candidate, profile),
+            Err(PinError::MissingBacking(message)) => return Err(ValidationError::invalid_candidate(message)),
+            Err(PinError::IdentityMismatch(message)) => return Err(ValidationError::invalid_request(message)),
+            Err(PinError::Storage(error)) => return Err(error),
+        }
         self.submit_result(&run_id, candidate, profile)
     }
 
@@ -595,44 +729,134 @@ impl ValidationPort {
         Ok(SubmitResult { run_id: run_id.into(), state, candidate: candidate.clone(), profile: profile.clone() })
     }
 
-    fn pin_run(&self, run_id: &str, candidate_id: &str) -> Result<()> {
-        let _guard = self.pins.lock().map_err(|_| ValidationError::internal("validation pin lock was poisoned"))?;
-        self.pin_run_unlocked(run_id, candidate_id)
+    /// Run the pin state change under the shared candidate-store guard.
+    fn with_candidate_guard<T>(&self, run: impl FnOnce() -> T) -> Result<T> {
+        std::fs::create_dir_all(&self.candidate_root)
+            .map_err(|error| ValidationError::internal(format!("the candidate store lock directory could not be created: {error}")))?;
+        let root = std::fs::canonicalize(&self.candidate_root)
+            .map_err(|error| ValidationError::internal(format!("the candidate store lock path could not be resolved: {error}")))?;
+        let process = process_candidate_guard(&root);
+        let _process = match process.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                run_guard_event_hook(GuardEvent::Contended);
+                process.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(CANDIDATE_GUARD_FILE))
+            .map_err(|error| ValidationError::internal(format!("the candidate store lock file could not be opened: {error}")))?;
+        file.lock().map_err(|error| ValidationError::internal(format!("the candidate store lock could not be taken: {error}")))?;
+        #[cfg(test)]
+        run_guard_event_hook(GuardEvent::Acquired);
+        let out = run();
+        let _ = file.unlock();
+        Ok(out)
     }
 
-    /// A replay of an already admitted run may find its candidate expired. The original run is
-    /// still returned; only pin it when the inputs are still there.
+    fn pin_run(&self, run_id: &str, candidate_id: &str) -> std::result::Result<PinOutcome, PinError> {
+        #[cfg(test)]
+        run_pin_start_hook();
+        let _pins = self.pins.lock().map_err(|_| PinError::Storage(ValidationError::internal("validation pin lock was poisoned")))?;
+        match self.with_candidate_guard(|| self.pin_run_unlocked(run_id, candidate_id)) {
+            Ok(result) => result,
+            Err(error) => Err(PinError::Storage(error)),
+        }
+    }
+
+    /// A replay of an already admitted run may find its candidate expired or its run finished.
+    /// The original run is still returned; only pin it when the run is current and its inputs
+    /// are still there. A storage failure is not swallowed here.
     fn pin_recovered(&self, run_id: &str, candidate_id: &str) -> Result<()> {
         match self.pin_run(run_id, candidate_id) {
-            Err(error) if error.code == ErrorCode::InvalidCandidate => Ok(()),
-            other => other,
+            Ok(PinOutcome::Pinned | PinOutcome::AlreadyTerminal) | Err(PinError::MissingBacking(_)) => Ok(()),
+            Err(PinError::IdentityMismatch(message)) => Err(ValidationError::invalid_request(message)),
+            Err(PinError::Storage(error)) => Err(error),
         }
     }
 
-    fn pin_run_unlocked(&self, run_id: &str, candidate_id: &str) -> Result<()> {
-        // A concurrent cleanup may have removed the candidate before this pin took the lock.
-        if !self.candidate_root.join(format!("{candidate_id}.zip")).is_file() {
-            return Err(ValidationError::invalid_candidate("the candidate inputs are no longer available"));
+    fn write_candidate_marker(&self, candidate_id: &str) -> Result<()> {
+        #[cfg(test)]
+        if take_marker_fault() {
+            return Err(ValidationError::invalid_candidate("injected candidate marker write failure"));
         }
+        solidcraft_io::candidate::pin(&self.candidate_root, candidate_id).map_err(|error| ValidationError::invalid_candidate(error.to_string()))
+    }
+
+    fn pin_run_unlocked(&self, run_id: &str, candidate_id: &str) -> std::result::Result<PinOutcome, PinError> {
+        // The records are read under the same guard as cleanup's purge, so a run whose terminal
+        // records were purged cannot gain a pin afterwards. Missing records are a missing
+        // backing, not a storage failure; corrupt or unreadable records propagate.
+        let admission = match self.store.read_optional_json::<AdmissionRecord>(&self.store.admission_path(run_id), 1 << 20).map_err(|error| {
+            PinError::Storage(ValidationError::new(error.code, format!("run {run_id} admission record could not be read: {error}")))
+        })? {
+            Some(admission) => admission,
+            None => return Err(PinError::MissingBacking(format!("run {run_id} has no admission record to pin its candidate"))),
+        };
+        if admission.run_id != run_id || admission.candidate.candidate_id != candidate_id {
+            return Err(PinError::IdentityMismatch(format!("run {run_id} is not admitted for candidate {candidate_id}")));
+        }
+        let state =
+            match self.store.read_optional_json::<StateRecord>(&self.store.state_path(run_id), 64 << 10).map_err(|error| {
+                PinError::Storage(ValidationError::new(error.code, format!("run {run_id} state record could not be read: {error}")))
+            })? {
+                Some(state) => state,
+                None => return Err(PinError::MissingBacking(format!("run {run_id} has no state record to pin its candidate"))),
+            };
+        if state.run_id != run_id {
+            return Err(PinError::IdentityMismatch(format!("run {run_id} has a state record for another run")));
+        }
+        if state.state.is_terminal() {
+            return Ok(PinOutcome::AlreadyTerminal);
+        }
+        let inputs = self.candidate_root.join(format!("{candidate_id}.zip"));
+        match std::fs::metadata(&inputs) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(PinError::MissingBacking(format!(
+                    "the candidate inputs for run {run_id} at {} are not a regular file",
+                    inputs.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PinError::MissingBacking(format!("the candidate inputs for run {run_id} are no longer at {}", inputs.display())));
+            }
+            Err(error) => {
+                return Err(PinError::Storage(ValidationError::internal(format!(
+                    "the candidate inputs for run {run_id} at {} could not be inspected: {error}",
+                    inputs.display()
+                ))));
+            }
+        }
+        #[cfg(test)]
+        run_pin_after_inputs_hook();
         let first = self.store.pinned_runs(candidate_id).is_empty();
         if first {
-            solidcraft_io::candidate::pin(&self.candidate_root, candidate_id)
-                .map_err(|error| ValidationError::invalid_candidate(error.to_string()))?;
+            let marker = self.candidate_root.join(format!("{candidate_id}.pin"));
+            self.write_candidate_marker(candidate_id).map_err(|error| {
+                PinError::Storage(ValidationError::internal(format!("the candidate marker at {} could not be written: {error}", marker.display())))
+            })?;
         }
         match self.store.write_run_pin(candidate_id, run_id) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(PinOutcome::Pinned),
             Err(error) => {
                 if first && self.store.pinned_runs(candidate_id).is_empty() {
                     let _ = solidcraft_io::candidate::unpin(&self.candidate_root, candidate_id);
                 }
-                Err(error)
+                Err(PinError::Storage(error))
             }
         }
     }
 
     fn unpin_run(&self, run_id: &str, candidate_id: &str) -> Result<()> {
-        let _guard = self.pins.lock().map_err(|_| ValidationError::internal("validation pin lock was poisoned"))?;
-        self.unpin_run_unlocked(run_id, candidate_id)
+        let _pins = self.pins.lock().map_err(|_| ValidationError::internal("validation pin lock was poisoned"))?;
+        self.with_candidate_guard(|| self.unpin_run_unlocked(run_id, candidate_id))?
     }
 
     fn unpin_run_unlocked(&self, run_id: &str, candidate_id: &str) -> Result<()> {
@@ -902,15 +1126,31 @@ impl ValidationPort {
                 self.commit_report(&run_id, report, ValidationState::InfrastructureError)?;
                 continue;
             }
-            if let Err(error) = self.pin_run(&run_id, &admission.candidate.candidate_id) {
-                let report = self.recovery_report(
-                    &admission,
-                    &profile,
-                    ValidationState::InfrastructureError,
-                    Some(ValidationError::invalid_candidate(format!("the candidate inputs could not be pinned: {error}"))),
-                );
-                self.commit_report(&run_id, report, ValidationState::InfrastructureError)?;
-                continue;
+            match self.pin_run(&run_id, &admission.candidate.candidate_id) {
+                Ok(PinOutcome::Pinned) => {}
+                // Another worker finished the run after it was queued here: skip it.
+                Ok(PinOutcome::AlreadyTerminal) => continue,
+                Err(PinError::MissingBacking(message)) => {
+                    let report = self.recovery_report(
+                        &admission,
+                        &profile,
+                        ValidationState::InfrastructureError,
+                        Some(ValidationError::invalid_candidate(message)),
+                    );
+                    self.commit_report(&run_id, report, ValidationState::InfrastructureError)?;
+                    continue;
+                }
+                Err(PinError::IdentityMismatch(message)) => {
+                    let report = self.recovery_report(
+                        &admission,
+                        &profile,
+                        ValidationState::InfrastructureError,
+                        Some(ValidationError::invalid_request(message)),
+                    );
+                    self.commit_report(&run_id, report, ValidationState::InfrastructureError)?;
+                    continue;
+                }
+                Err(PinError::Storage(error)) => return Err(error),
             }
             let worker = WorkerRecord {
                 schema_version: RECORD_SCHEMA.into(),
@@ -1165,8 +1405,13 @@ impl ValidationPort {
     /// Remove completed records and unpinned candidate inputs older than the retention window.
     /// Active jobs and their pins are never evicted.
     pub fn cleanup(&self, now_ms: u64) -> usize {
-        let Ok(_guard) = self.pins.lock() else { return 0 };
-        self.cleanup_locked(now_ms)
+        let Ok(_pins) = self.pins.lock() else { return 0 };
+        self.with_candidate_guard(|| {
+            #[cfg(test)]
+            run_cleanup_guarded_hook();
+            self.cleanup_locked(now_ms)
+        })
+        .unwrap_or(0)
     }
 
     fn cleanup_locked(&self, now_ms: u64) -> usize {
@@ -1179,8 +1424,8 @@ impl ValidationPort {
     /// Remove expired records and their per-run pins, leaving candidate files for `cleanup`'s
     /// explicit candidate sweep.
     fn purge_records(&self, now_ms: u64) -> usize {
-        let Ok(_guard) = self.pins.lock() else { return 0 };
-        self.purge_records_locked(now_ms)
+        let Ok(_pins) = self.pins.lock() else { return 0 };
+        self.with_candidate_guard(|| self.purge_records_locked(now_ms)).unwrap_or(0)
     }
 
     fn purge_records_locked(&self, now_ms: u64) -> usize {

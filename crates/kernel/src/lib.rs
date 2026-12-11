@@ -161,6 +161,7 @@ pub use blend::{
     names_largest_fit, tangent_chain, with_fit_note,
 };
 pub use blend_corner::fillet_radii;
+pub use blend_smlib::blend_pick_edge;
 pub use blend_variable::{RadiusSpline, Taper, fillet_chord, fillet_tapered, fillet_variable, fillet_variable_points, fillet_variable_spline, taper};
 pub use body::{
     Body, CapSignature, DISPLAY_ANGLE, DisplayShare, EdgeInfo, FaceInfo, FacePaint, FaceSource, MeshTolerance, Paint, PointClass, Refusal,
@@ -218,7 +219,10 @@ pub use sew::{EdgeSpec, FaceSpec, SurfSpec, sew, sew_touching};
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::stop::{Stop, stopped};
 pub use solidcraft_smlib::trace as smlib_trace;
-pub use splitface::{SplitTool, split_body, split_faces, split_faces_with_map};
+pub use splitface::{
+    SplitTool, body_height_bounds, face_height_bounds, face_line_hits, face_split_if_on_face, has_cap_at, point_on_face, split_body, split_faces,
+    split_faces_with_map,
+};
 pub use step::step_export;
 pub use step_in::{
     ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepNode, StepReading, is_placeholder_name, step_cache_alive, step_import,
@@ -226,7 +230,7 @@ pub use step_in::{
 };
 pub use step_out::{ExportBody, ExportProduct, StepHeader, step_export_bodies, step_export_products};
 pub use surface_extend::{ExtendLimit, ExtendMode, ExtendOptions, extend_surface};
-pub use surface_kind::{EdgeCircle, FaceSurface, edge_circle, face_surface};
+pub use surface_kind::{EdgeCircle, FaceSurface, edge_circle, face_surface, face_surface_label};
 pub use surface_offset::offset_surface;
 pub use surface_ruled::{Ruled, RuledCorners, RuledMode, ruled_far_handles, ruled_surface, ruled_surface_with};
 pub use surface_trim::{TrimKeep, mutual_trim, trim, trim_keep};
@@ -298,6 +302,14 @@ impl KernelError {
             Some(m) => KernelError::Internal(format!("{context}: {m}")),
             None => KernelError::Failed(format!("{context}: {e}")),
         }
+    }
+}
+
+impl KernelError {
+    /// Whether this is a cancellation (the SMLib wrapper's canonical `"<call>: cancelled"`).
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, KernelError::Failed(m) if m.ends_with(": cancelled"))
     }
 }
 
