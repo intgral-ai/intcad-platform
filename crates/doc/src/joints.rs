@@ -944,6 +944,9 @@ pub struct Solution {
     pub dof: BTreeMap<u64, usize>,
     /// Occurrences fixed in place (grounded, or the root's).
     pub fixed: Vec<u64>,
+    /// Temporary root of a floating chain, as (occurrence, joint). It is not grounded.
+    #[serde(skip)]
+    pub anchor: Option<(u64, u64)>,
 }
 
 /// Joint values by joint id.
@@ -1970,7 +1973,12 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             loop_dof(&tree, &closing, asm, &vals, &mut dof);
         }
         for o in &doc.occurrences {
-            dof.entry(o.id).or_insert(6);
+            if sol.anchor.is_some() && sol.fixed.binary_search(&o.id).is_err() {
+                // The relative solve holds the anchor, but the chain can move freely as a whole.
+                dof.insert(o.id, 6);
+            } else {
+                dof.entry(o.id).or_insert(6);
+            }
         }
     } else {
         dof.clear();
@@ -2044,14 +2052,15 @@ fn build<'a>(doc: &'a Document, st: &ModelState, vals: &Values, sol: &mut Soluti
         placed.insert(o.id, occurrence_world(doc, o.id));
         dof.insert(o.id, 0);
     }
+    sol.fixed = placed.keys().copied().collect();
     let involved: BTreeSet<u64> = joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
     if !involved.iter().any(|o| placed.contains_key(o))
         && let Some(j) = joints.first()
     {
         placed.insert(j.a.occurrence, occurrence_world(doc, j.a.occurrence));
         dof.insert(j.a.occurrence, 0);
+        sol.anchor = Some((j.a.occurrence, j.id));
     }
-    sol.fixed = placed.keys().copied().collect();
     let mut tree =
         // Every joint's values are known, suppressed ones too (their motion links still set values).
         Tree { joints: asm.joints.iter().map(|j| (j.id, j)).collect(), frames, fixed: placed.clone(), parent: BTreeMap::new(), order: Vec::new() };

@@ -38,11 +38,11 @@ pub static COMMANDS: &[CommandSpec] = &[
          is none, or a half turn where that turns b less, so faces that already meet stay as they are); name?; quiet?: bool (leave \
          out dof and fixed). An expression (text) is \
          kept with the joint and worked out again whenever the design changes, so the joint follows the parameters it names; a joint whose \
-         expression no longer works out (a parameter deleted) is left out of the solve with the reason in its errors",
+         expression no longer works out (a parameter deleted) is left out of the solve with the reason in its errors. `anchored` names the temporary base of a floating chain when the solver uses one",
     ),
     CommandSpec::new("joint.as_built", "As-Built Joint", as_built).at("SOLID", "ASSEMBLE").icon("as_built").params(
         "type, a: occurrence, b: occurrence (stay where they are); at?: joint origin (default: b's origin) — the joint's frame; one on a or b is kept on its face or hole there, so the joint follows it as the design changes; \
-         name?; limits?: [[min, max] | null…]; quiet?: bool",
+         name?; limits?: [[min, max] | null…]; quiet?: bool; anchored: temporary base of a floating chain, when used",
     ),
     CommandSpec::new("joint.rigid_group", "Rigid Group", rigid_group).at("SOLID", "ASSEMBLE").icon("rigid_group").params("occurrences: [ids or names] (move together, as they are)"),
     CommandSpec::new("joint.drive", "Drive Joints", drive).at("SOLID", "ASSEMBLE").icon("drive").params(
@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          closed loop follow, and the motion stops where the loop can no longer close → stopped_by_loop); quiet?: bool (leave out dof \
          and fixed) → values: [{name, value, unit: deg|mm, limits}] as joint.list gives them; requested: the values asked for, in the same form; \
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
-         travel follows its turn; a limit; contact; a closed loop); moved: whether any occurrence moved; \
+         travel follows its turn; a limit; contact; a closed loop); moved: whether any occurrence moved; anchored: temporary base of a floating chain, when used; \
          reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded → unconnected: \
          the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo)",
     ),
@@ -97,7 +97,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("joint.delete", "Delete Joint", delete).icon("delete").params("joint: id|name (or origin: name, link: index)"),
     CommandSpec::new("joint.list", "List Joints", list).icon("list").noundo().params(
         "→ joints (type, occurrences, values, limits; expressions: {offset?, angle?, values?} when they were typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] \
-         (joint chains joined to nothing grounded: the solver places none of them, so driving them moves nothing)",
+         (chains joined to nothing grounded); anchored: [{occurrence, joint}] names the temporary base if one floating chain is solved relative to itself",
     ),
     CommandSpec::new("joint.inspect", "Inspect Joint", inspect::inspect).icon("inspect").noundo().params(
         "joint?: id|name (default: every joint) → joints: [{id, name, type, suppressed, visible, flip, offset (mm), angle (deg), values: as joint.list \
@@ -285,14 +285,21 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
     Some((format!("{name} is not connected to anything grounded (ground it, or join it to a grounded part)"), Some(name)))
 }
 
-/// Joint chains joined to nothing grounded, which the solver places none of: each chain's
-/// occurrences and joints, by name.
+/// A joint in the chain being solved relative to a temporary base.
+fn temporary_anchor(s: &Session, sol: &joints::Solution, joint: u64) -> Option<String> {
+    let (anchor, _) = sol.anchor?;
+    let j = s.doc.assembly.joints.iter().find(|j| j.id == joint && !j.suppressed)?;
+    let in_chain = sol.world.contains_key(&j.a.occurrence) && sol.world.contains_key(&j.b.occurrence);
+    (in_chain && !sol.errors.iter().any(|e| e.0 == joint)).then(|| occurrence_name(s, anchor))
+}
+
+/// Joint chains joined to nothing grounded: each chain's occurrences and joints, by name.
 fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<Value> {
-    let placed = |o: u64| o == 0 || sol.world.contains_key(&o);
+    let grounded = |o: u64| sol.fixed.binary_search(&o).is_ok() || (sol.anchor.is_none() && sol.world.contains_key(&o));
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     let mut next: BTreeMap<u64, Vec<(u64, &Joint)>> = BTreeMap::new();
     for j in s.doc.assembly.joints.iter().filter(|j| !j.suppressed && !errors.contains(&j.id)) {
-        if !placed(j.a.occurrence) && !placed(j.b.occurrence) {
+        if !grounded(j.a.occurrence) && !grounded(j.b.occurrence) {
             next.entry(j.a.occurrence).or_default().push((j.b.occurrence, j));
             next.entry(j.b.occurrence).or_default().push((j.a.occurrence, j));
         }
@@ -779,6 +786,9 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     let mut out = sol_json(&sol, p);
     out["joint"] = json!(id);
     out["name"] = json!(name);
+    if let Some(anchor) = temporary_anchor(s, &sol, id) {
+        out["anchored"] = json!(anchor);
+    }
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
@@ -1075,6 +1085,9 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     out["stopped_by_loop"] = r["stopped_by_loop"].clone();
     let moved = super::motion::moved(&before, &super::motion::positions(s)).next().is_some();
     out["moved"] = json!(moved);
+    if let Some(anchor) = temporary_anchor(s, &sol, id) {
+        out["anchored"] = json!(anchor);
+    }
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         out["requested"] = json!(named_values(j, &requested));
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
@@ -1776,6 +1789,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     out["links"] = json!(links);
     out["origins"] = json!(origins);
     out["floating"] = json!(floating_chains(s, &sol));
+    out["anchored"] = json!(sol.anchor.into_iter().map(|(occurrence, joint)| json!({"occurrence": occurrence, "joint": joint})).collect::<Vec<_>>());
     Ok(out)
 }
 
