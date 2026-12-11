@@ -1254,6 +1254,37 @@ fn an_impossible_edit_to_a_tree_joint_keeps_all_part_poses_and_names_it() {
     assert_impossible_edit_keeps_poses("Crank pin");
 }
 
+/// Suppresses `joint` of the four-bar, edits it so the loop can't close, then unsuppresses it:
+/// every part stays where it was and the one conflict names the unsuppressed joint, in the
+/// unsuppress's answer, a later solve and the joint list.
+fn assert_impossible_unsuppress_keeps_poses(joint: &str) {
+    let (mut s, _, _) = four_bar();
+    let parts = ["Ground", "Crank", "Coupler", "Rocker"].map(|name| occ(&s, name));
+    let poses = |s: &Session| parts.map(|id| solidcraft_doc::joints::occurrence_world(&s.doc, id));
+    run(&mut s, "joint.edit", json!({"joint": joint, "suppressed": true}));
+    let edited = run(&mut s, "joint.edit", json!({"joint": joint, "offset": 3}));
+    assert_eq!(edited["conflicts"].as_array().map(Vec::len), Some(0), "editing suppressed {joint}: {edited}");
+    let before = poses(&s);
+    let unsuppressed = run(&mut s, "joint.edit", json!({"joint": joint, "suppressed": false}));
+    for result in [unsuppressed, run(&mut s, "joint.solve", json!({})), run(&mut s, "joint.list", json!({}))] {
+        let after = poses(&s);
+        let worst = before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(worst < 1e-12, "unsuppressing {joint} changed a part transform by {worst}: {result}");
+        assert_eq!(result["conflicts"].as_array().map(Vec::len), Some(1), "{result}");
+        assert_eq!(result["conflicts"][0]["name"], joint, "{result}");
+    }
+}
+
+#[test]
+fn unsuppressing_an_impossible_closing_joint_keeps_all_part_poses_and_names_it() {
+    assert_impossible_unsuppress_keeps_poses("Rocker pin");
+}
+
+#[test]
+fn unsuppressing_an_impossible_tree_joint_keeps_all_part_poses_and_names_it() {
+    assert_impossible_unsuppress_keeps_poses("Crank pin");
+}
+
 /// A loop locked rigid can't move at all: driving its crank stops at once.
 #[test]
 fn a_locked_loop_does_not_move() {
