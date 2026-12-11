@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("joint.motion_link", "Motion Link", motion_link)
         .at("SOLID", "ASSEMBLE")
         .icon("motion_link")
-        .params("a, b: joints; ratio (b = ratio · a + offset): b's units per a's (mm per deg for an angle driving a distance); offset?: in b's units (deg for an angle, mm for a distance, or an expression); ia?, ib?: value indices (default 0)"),
+        .params("a, b: joints; ratio (b = ratio · a + offset): b's units per a's (mm per deg for an angle driving a distance); offset?: in b's units (deg for an angle, mm for a distance, or an expression); ia?, ib?: value indices (default 0); link?: index (replace that motion link) → link, ratio"),
     CommandSpec::new("joint.gear", "Gear", gear).at("SOLID", "ASSEMBLE").icon("gear").params(
         "a, b: joints that turn (revolute), b driven by a; ra, rb: the gears' pitch radii (or tooth counts): mm, an expression, or \
          {circle: [x,y,z], occurrence?}: the round face there, its radius (read again whenever the design changes, so the ratio follows \
@@ -1111,7 +1111,7 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         let angle = j.kind.is_angle(i);
         let shown = |v: f64| expr::round_reported(if angle { v.to_degrees() } else { v });
         let name = names.get(i).copied().unwrap_or("value");
-        let why = if let Some(l) = s.doc.assembly.links.iter().find(|l| l.b == j.id && l.ib == i) {
+        let why = if let Some(l) = s.doc.assembly.links.iter().rfind(|l| l.b == j.id && l.ib == i) {
             let coupling = match &l.coupling {
                 Some(joints::Coupling::Gear { .. }) => " (gears)",
                 Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
@@ -1265,9 +1265,12 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
     };
     let ratio = ratio * ratio_scale(s, a, ia, b, ib);
-    s.doc_mut().assembly.links.push(MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new() });
-    let sol = resolve(s);
-    Ok(sol_json(&sol, p))
+    if !ratio.is_finite() || !offset.is_finite() {
+        return Err(bad(cmd, "motion link ratio and offset must be finite"));
+    }
+    let link = MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new() };
+    let replace = validate_motion_link(s, p, cmd, &link)?;
+    Ok(store_motion_link(s, p, link, replace))
 }
 
 /// A coupling length: a number (mm), an expression (kept as typed, so it follows the
@@ -1470,6 +1473,20 @@ fn cam_profile(s: &Session, p: &Value, cmd: &str) -> Result<CamProfile> {
 /// sizes, its offset leaving b where it is (the teeth mesh as they are now), for a new link and
 /// one put in place of another alike.
 fn couple(s: &mut Session, p: &Value, cmd: &str, mut l: MotionLink) -> Result<Value> {
+    let replace = validate_motion_link(s, p, cmd, &l)?;
+    (l.ratio, l.lift) =
+        joints::coupling_values(&s.doc, &s.model.state(), &l).unwrap_or(Ok((l.ratio, Vec::new()))).map_err(|e| bad(cmd, e.to_string()))?;
+    let vals = joints::joint_values(&s.doc.assembly);
+    let value = |id: u64, i: usize| vals.get(&id).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
+    // Gears stay in mesh at the pose they are in, including when replacing a link.
+    l.offset = value(l.b, l.ib) - MotionLink { offset: 0.0, ..l.clone() }.follow(value(l.a, l.ia));
+    if !l.offset.is_finite() {
+        return Err(bad(cmd, "the coupling gives the driven joint no value where it is"));
+    }
+    Ok(store_motion_link(s, p, l, replace))
+}
+
+fn validate_motion_link(s: &Session, p: &Value, cmd: &str, link: &MotionLink) -> Result<Option<usize>> {
     let links = &s.doc.assembly.links;
     let replace = match p.get("link") {
         None => None,
@@ -1480,33 +1497,57 @@ fn couple(s: &mut Session, p: &Value, cmd: &str, mut l: MotionLink) -> Result<Va
     if replace.is_none() && links.len() >= joints::MAX_JOINTS {
         return Err(bad(cmd, "too many motion links"));
     }
-    let others: Vec<&MotionLink> = links.iter().enumerate().filter(|(i, _)| Some(*i) != replace).map(|(_, k)| k).collect();
     let name = |id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone()).unwrap_or_default();
-    if others.iter().any(|k| (k.b, k.ib) == (l.b, l.ib)) {
-        return Err(bad(cmd, format!("{} already follows a motion link: couple it the other way round (as a)", name(l.b))));
-    }
-    // The values that set a's, back through the links: b among them would make a cycle.
-    let mut at = (l.a, l.ia);
-    for _ in 0..=others.len() {
-        if at == (l.b, l.ib) {
-            return Err(bad(cmd, format!("{} already drives {} through motion links", name(l.b), name(l.a))));
+    let target = (link.b, link.ib);
+    let mut drivers: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    // The links other than the one replaced that drive the value already: one is named with how
+    // to replace it; a design saved with several names the ones to delete first.
+    let mut writers = Vec::new();
+    for (i, other) in links.iter().enumerate().filter(|(i, _)| Some(*i) != replace) {
+        let key = (other.b, other.ib);
+        if key == target {
+            writers.push((i, name(other.a)));
         }
-        match others.iter().find(|k| (k.b, k.ib) == at) {
-            Some(k) => at = (k.a, k.ia),
-            None => break,
+        drivers.entry(key).or_default().push((other.a, other.ia));
+    }
+    let driven = name(link.b);
+    match (writers.as_slice(), replace) {
+        ([], _) => {}
+        ([(i, from)], Some(_)) => {
+            return Err(bad(
+                cmd,
+                format!("{driven} is also driven by motion link {i} (from {from}): delete it first (joint.delete with `link: {i}`)"),
+            ));
+        }
+        ([(i, from)], None) => {
+            return Err(bad(cmd, format!("{driven} is already driven by motion link {i} (from {from}): pass `link: {i}` to replace it")));
+        }
+        (several, _) => {
+            let named: Vec<String> = several.iter().map(|(i, from)| format!("{i} (from {from})")).collect();
+            return Err(bad(
+                cmd,
+                format!(
+                    "{driven} is already driven by motion links {}: delete all but one first (joint.delete with its `link`)",
+                    named.join(" and ")
+                ),
+            ));
         }
     }
-    (l.ratio, l.lift) =
-        joints::coupling_values(&s.doc, &s.model.state(), &l).unwrap_or(Ok((l.ratio, Vec::new()))).map_err(|e| bad(cmd, e.to_string()))?;
-    let vals = joints::joint_values(&s.doc.assembly);
-    let value = |id: u64, i: usize| vals.get(&id).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
-    // New or put in place of another (turned the other way, a ring gear now), b keeps where it
-    // is: the gears stay in mesh at the pose they are in. (A radius edited in the design keeps
-    // the offset instead, so the gears turn from where they meshed when they were coupled.)
-    l.offset = value(l.b, l.ib) - MotionLink { offset: 0.0, ..l.clone() }.follow(value(l.a, l.ia));
-    if !l.offset.is_finite() {
-        return Err(bad(cmd, "the coupling gives the driven joint no value where it is"));
+    // Check every upstream path, including designs saved with several drivers for one value.
+    let mut pending = vec![(link.a, link.ia)];
+    let mut visited = BTreeSet::new();
+    while let Some(at) = pending.pop() {
+        if at == target {
+            return Err(bad(cmd, format!("{} already drives {} through motion links", name(link.b), name(link.a))));
+        }
+        if visited.insert(at) {
+            pending.extend(drivers.get(&at).into_iter().flatten().copied());
+        }
     }
+    Ok(replace)
+}
+
+fn store_motion_link(s: &mut Session, p: &Value, l: MotionLink, replace: Option<usize>) -> Value {
     let shown = l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib);
     let doc = s.doc_mut();
     let index = match replace {
@@ -1525,7 +1566,7 @@ fn couple(s: &mut Session, p: &Value, cmd: &str, mut l: MotionLink) -> Result<Va
     let mut out = sol_json(&sol, p);
     out["link"] = json!(index);
     out["ratio"] = json!(shown);
-    Ok(out)
+    out
 }
 
 fn is_angle(s: &Session, joint: u64, i: usize) -> bool {
@@ -1728,7 +1769,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             out
         })
         .collect();
-    let links: Vec<Value> = s.doc.assembly.links.iter().map(|l| link_json(s, &st, l)).collect();
+    let links: Vec<Value> = s.doc.assembly.links.iter().enumerate().map(|(i, l)| link_json(s, &st, i, l)).collect();
     let origins: Vec<Value> = s.doc.assembly.origins.iter().map(|o| json!({"name": o.name, "occurrence": o.origin.occurrence})).collect();
     let mut out = sol_json(&sol, p);
     out["joints"] = json!(js);
@@ -1740,7 +1781,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A motion link as `joint.list` and `joint.inspect` give it: ratio per degree, offset in b's
 /// units, a coupling's definition (and why it can't be worked out), a cam's lift in place of a ratio.
-fn link_json(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> Value {
+fn link_json(s: &Session, st: &solidcraft_doc::ModelState, index: usize, l: &MotionLink) -> Value {
     let angle = is_angle(s, l.b, l.ib);
     let offset = if angle { l.offset.to_degrees() } else { l.offset };
     let ratio = l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib);
@@ -1757,6 +1798,10 @@ fn link_json(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> Va
     {
         o.remove("ratio");
         o.insert("lift".into(), lift_json(l, angle));
+    }
+    if let Some((later, _)) = s.doc.assembly.links.iter().enumerate().skip(index + 1).rfind(|(_, other)| (other.b, other.ib) == (l.b, l.ib)) {
+        let override_message = format!("overridden by motion link {later}");
+        v["error"] = json!(v["error"].as_str().map_or(override_message.clone(), |e| format!("{e}; {override_message}")));
     }
     v
 }
