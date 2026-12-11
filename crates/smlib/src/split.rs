@@ -46,6 +46,15 @@ impl Brep {
         r
     }
 
+    /// Whether every one of `edges` (indices in `part`'s SMLib edge order) has its native curve
+    /// on face `face` of this body within `tolerance` mm: the kernel's exact whole-interval
+    /// curve-on-face predicate. `false` for a curve off the surface or outside the trim in any
+    /// subinterval; a missing edge, curve or interval, or an unsupported classification, is an
+    /// error. An empty `edges` is [`Error::Argument`], never a certification.
+    pub fn edges_on_face(&self, part: &Brep, face: usize, edges: &[usize], tolerance: f64) -> Result<bool> {
+        core::split::edges_on_face(self.core(), part.core(), face, edges, tolerance)
+    }
+
     /// The manifold solid `self` cut in two by the sheet `sheet` as it is (its faces joined edge
     /// to edge; it must cross the body to cut it), as [`Brep::split_body`] cuts it: its faces'
     /// surfaces turned to agree with face `face`'s (in SMLib's face order), the part behind that

@@ -319,3 +319,28 @@ fn nearby_holes_far_from_the_origin_keep_a_centre_each() {
     let twice = vec![(a, SnapKind::End, rim(a)), (a + Vec3::new(1e-9, 0.0, 0.0), SnapKind::End, rim(a))];
     assert_eq!(crate::snap::merged(twice, "Body1").len(), 1);
 }
+
+/// Snap takes a face's centres, middle and ends from the stored label's shape only. A fillet
+/// round stored as a RationalSpline that measurement may recognise as a torus still offers no
+/// observation-derived snap points, and snap never runs the recognition.
+#[test]
+fn a_stored_spline_round_offers_no_observation_snap_points() {
+    use solidcraft_kernel::{FaceSurface, face_surface, face_surface_label};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [20, 20, 10], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[25, 20, 10]], "radius": 3}));
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let m = b.mesh();
+    let n = m.tri_face.iter().map(|f| *f as usize + 1).max().unwrap();
+    let face = (0..n)
+        .find(|&f| face_surface_label(&b.body, f).is_none() && matches!(face_surface(&b.body, f), Some(FaceSurface::Torus { .. })))
+        .expect("the round is stored as a spline and observes as a torus");
+    let p = m.triangles.iter().zip(&m.tri_face).find(|(_, tf)| **tf as usize == face).and_then(|(t, _)| m.tri(t)).unwrap()[0];
+    let pick = sel(json!({"type": "face", "body": b.name, "index": face, "point": p}));
+    crate::cmd::measure_sel::OBSERVATIONS.with(|c| c.set(0));
+    let points = snap_points(&s, &pick);
+    assert!(points.is_empty(), "the stored spline's triangle fallback offers no snap points: {points:?}");
+    assert_eq!(crate::cmd::measure_sel::OBSERVATIONS.with(std::cell::Cell::get), 0, "snap must not run the observation query");
+}

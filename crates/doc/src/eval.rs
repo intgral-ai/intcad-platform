@@ -3165,7 +3165,7 @@ fn apply_traced_with(
     let tools = if op == Operation::Intersect { intersection_tool_union(tools)? } else { tools };
     // Participants: the feature's own targets, else its explicit participants, else the bodies
     // of its component (and what it made itself): other components are left alone.
-    let targets: &[String] = if targets.is_empty() { &f.participants } else { targets };
+    let targets = if targets.is_empty() { &f.participants } else { targets };
     let all = targets.len() == 1 && targets.first().is_some_and(|t| t == "*");
     let named = !all && !targets.is_empty();
     let mut target_idx: Vec<usize> = if all {
@@ -3686,7 +3686,7 @@ fn faces_through(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<
             }
         }
         for (f, (d, facet)) in near {
-            let (exact, off) = match kernel::face_surface(&b.body, f as usize) {
+            let (exact, off) = match kernel::face_surface_label(&b.body, f as usize) {
                 Some(kernel::FaceSurface::Plane { normal, point }) => (Some(*normal), Some((p - point).dot(normal).abs())),
                 Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) => {
                     let v = p - origin;
@@ -4064,7 +4064,14 @@ fn blend_bodies(st: &ModelState, f: &Feature, body: &Option<crate::BodyName>, pt
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
 /// A name that no longer finds exactly its edge fails the blend, asking for the edge to be picked
 /// again; so does a name a build stored for the wrong body (see `trusted_edge_name`).
-fn blend_edges_on(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize], warning: &mut Option<String>) -> Result<Vec<Vec3>> {
+fn blend_edges_on(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    idx: &[usize],
+    warning: &mut Option<String>,
+    recover_renamed: bool,
+) -> Result<Vec<Vec3>> {
     let pick = |i: usize| edges.get(i).map(|p| p.0).unwrap_or(Vec3::ZERO);
     if !f.edge_names.iter().any(|n| !n.is_empty()) {
         let pts: Vec<Vec3> = idx.iter().map(|i| pick(*i)).collect();
@@ -4090,17 +4097,17 @@ fn blend_edges_on(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &
             }
             continue;
         };
-        let hit =
-            trusted_edge_name(f, i, p).and_then(|n| crate::naming::locate_edge(mb, n, p).ok()).ok_or_else(|| DocError::reselect(stored.as_str()))?;
-        if let Some(note) = hit.note(stored) {
-            notes.push(note);
-        }
         // The body changed since the pick: the pick may now sit at an end of the edge.
         let moved = f.edge_refs.get(i).is_some_and(|r| {
             let now = mb.mesh().bounds();
             let tight = (mb.body.size() * 2e-3).max(1e-3);
             now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
         });
+        let locate = if recover_renamed && !moved { crate::name_lookup::locate_blend_edge } else { crate::naming::locate_edge };
+        let hit = trusted_edge_name(f, i, p).and_then(|n| locate(mb, n, p).ok()).ok_or_else(|| DocError::reselect(stored.as_str()))?;
+        if let Some(note) = hit.note(stored) {
+            notes.push(note);
+        }
         out.push(if moved { off_the_ends(mb, hit.edge, hit.point) } else { hit.point });
     }
     if out.is_empty() {
@@ -5213,18 +5220,120 @@ fn feature_tools_with_constructor(
                 let c = pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64);
                 ss.plane.to_world(c)
             };
+            let curved = curved_face_exact(&tst, to_face, Some(n))?;
             let from = match extent.from {
-                Some(p) => height_at(&tst, object_face(&tst, from_name, p.0, Some(n)), &ss.plane, centre, p.0),
+                Some(p) => {
+                    let from_face = object_face(&tst, from_name, p.0, Some(n));
+                    if curved.is_some() && extent.taper.is_none() {
+                        if let Some((bi, fi)) = from_face {
+                            let b = tst.bodies.get(bi).ok_or_else(|| DocError::Invalid("the From object has no body".into()))?;
+                            match kernel::face_surface(&b.body, fi) {
+                                Some(kernel::FaceSurface::Plane { normal, point }) if Vec3::from(normal).cross(n).len() < 1e-6 => {
+                                    certify_point_on_face(&b.body, fi, p.0, "From")?;
+                                    (point - ss.plane.origin).dot(n)
+                                }
+                                _ => {
+                                    return Err(DocError::Invalid(
+                                        "a slanted or non-planar From face is not supported on the certified route; use a From plane parallel to the sketch or a Distance"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                        } else {
+                            exact_height_along(ss.plane.origin, n, p.0)?
+                        }
+                    } else {
+                        height_at(&tst, from_face, &ss.plane, centre, p.0)
+                    }
+                }
                 None => 0.0,
             };
+            let mut travel = 0.0f64;
             let d = match extent.to {
                 Some(p) => {
                     let off = match &extent.to_offset {
                         Some(e) => val(vals, e, Kind::Length)?,
                         None => 0.0,
                     };
-                    let h = height_at(&tst, to_face, &ss.plane, centre, p.0);
+                    // A nonzero To offset on the certified non-square route is not supported at
+                    // this pin (upstream splits at the original face; the offset only feeds the
+                    // nominal depth). Refuse before any legacy fallback, including the sphere
+                    // exception. The square-planar path keeps its existing offset behavior.
+                    if curved.is_some() && extent.taper.is_none() && off != 0.0 {
+                        return Err(DocError::Invalid(
+                            "a To offset on a curved or slanted face is not supported yet; use offset 0 or a Distance".into(),
+                        ));
+                    }
+                    let certified = curved.is_some() && extent.taper.is_none();
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                    let h = if certified {
+                        let (bi, fi) = to_face.ok_or_else(|| DocError::Invalid("the To object has no face".into()))?;
+                        let b = tst.bodies.get(bi).ok_or_else(|| DocError::Invalid("the To object has no body".into()))?;
+                        certify_point_on_face(&b.body, fi, p.0, "To")?;
+                        let pick = exact_height_along(ss.plane.origin, n, p.0)?;
+                        let hits = kernel::face_line_hits(&b.body, fi, centre, n)?;
+                        let on_face = b.body.record().tolerance;
+                        let along = hits.iter().find(|(t, _)| *t > on_face).copied();
+                        let against = hits.iter().rev().find(|(t, _)| *t < -on_face).copied();
+                        let level = |(_, q): (f64, Vec3)| exact_height_along(ss.plane.origin, n, q);
+                        let mut candidates: Vec<(f64, Vec3, f64)> = Vec::new();
+                        if let Some(hit) = along {
+                            candidates.push((level(hit)?, hit.1, 1.0));
+                        }
+                        if let Some(hit) = against {
+                            candidates.push((level(hit)?, hit.1, -1.0));
+                        }
+                        if candidates.is_empty() {
+                            // A sheet-metal tool is a thin wall whose partial-depth To face can
+                            // run parallel to the extrusion (a wall the centre line never
+                            // crosses). The exact query succeeded but found no crossing of the
+                            // selected face; component-scoped sheet eligibility (the feature's
+                            // targets, else its participants, else its component's bodies, with
+                            // "*" resolved) permits the certified pick level. The solid
+                            // certified route refuses instead. This is separate from the
+                            // tool-grouping `sheet` flag, which keeps base/v7 behavior.
+                            let feature_targets = crate::plain(targets);
+                            let allow_sheet_pick_level = more::any_eligible_sheet(f, st, &feature_targets);
+                            if !allow_sheet_pick_level {
+                                return Err(DocError::Invalid(
+                                    "the profile centre's path does not meet the selected face; pick a face the extrusion reaches or use a Distance"
+                                        .into(),
+                                ));
+                            }
+                            travel = if pick >= start { 1.0 } else { -1.0 };
+                            pick
+                        } else {
+                            // The pick is placed on the face by the document, so its stored level
+                            // can differ from the ideal pick by the face-finding tolerance; that
+                            // error must not turn an exact midpoint into an arbitrary choice.
+                            let ambiguity = on_face.max((b.body.size() * 1e-3).max(1e-3));
+                            if candidates.len() == 2
+                                && ((candidates[0].0 - pick).abs() - (candidates[1].0 - pick).abs()).abs() <= ambiguity
+                                && candidates[0].2 != candidates[1].2
+                            {
+                                return Err(DocError::Invalid(
+                                    "the exact crossings on both sides are equally near the pick; pick a face wholly on one side or use a Distance"
+                                        .into(),
+                                ));
+                            }
+                            let chosen = candidates
+                                .iter()
+                                .min_by(|a, b| (a.0 - pick).abs().total_cmp(&(b.0 - pick).abs()).then_with(|| b.2.total_cmp(&a.2)))
+                                .ok_or_else(|| DocError::Invalid("no exact crossing".into()))?;
+                            if (chosen.0 - start).abs() <= on_face {
+                                return Err(DocError::Invalid(
+                                    "cannot establish that the To face stays beyond the start; pick a face wholly on one side or use a Distance"
+                                        .into(),
+                                ));
+                            }
+                            // Travel is from the start to the chosen exact level, not the sign
+                            // of the hit measured from the profile centre (upstream's to - start).
+                            travel = if chosen.0 >= start { 1.0 } else { -1.0 };
+                            chosen.0
+                        }
+                    } else {
+                        height_at(&tst, to_face, &ss.plane, centre, p.0)
+                    };
                     // Past the face by the offset, in the direction travelled.
                     let to = h + if h >= start { off } else { -off };
                     if (to - start).abs() < 1e-9 {
@@ -5301,6 +5410,17 @@ fn feature_tools_with_constructor(
                     Some(e) => val(vals, e, Kind::Length)?,
                     None => 0.0,
                 };
+            // A second distance on the certified route would choose a signed side this route does
+            // not model; refuse any nonzero value exactly.
+            if curved.is_some()
+                && extent.taper.is_none()
+                && let Some(e) = &extent.distance2
+                && val(vals, e, Kind::Length)? != 0.0
+            {
+                return Err(DocError::Invalid(
+                    "a To object with a nonzero second distance is not supported on a curved or slanted face; use a Distance".into(),
+                ));
+            }
             // To Object gives a signed distance from the start: one side only.
             let direction = if extent.to.is_some() { crate::Direction::Positive } else { extent.direction };
             let (a, b) = extent_sides(vals, extent, d, direction)?;
@@ -5308,17 +5428,21 @@ fn feature_tools_with_constructor(
             let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
             // To a curved (or slanted) face: run right through the target body, then keep what
             // lies before its surface (the tool less the body, the piece at the start).
-            let curved = curved_face(&tst, to_face, Some(n));
-            if let Some(bi) = curved
+            if let Some((bi, _)) = curved
+                && let Some((_, fi)) = to_face
                 && let Some(tb) = tst.bodies.get(bi)
             {
-                let m = tb.mesh();
-                let hs: Vec<f64> = m.positions.iter().map(|q| (*q - ss.plane.origin).dot(n) - off).collect();
+                // Reach past the selected face's exact bound, start-relative along the explicit
+                // direction; no display data.
+                let (fmin, fmax) = kernel::face_height_bounds(&tb.body, fi, &ss.plane)?;
+                let (bmin, bmax) = kernel::body_height_bounds(&tb.body, &ss.plane)?;
+                let (hmin, hmax) = (fmin.min(bmin), fmax.max(bmax));
                 let margin = tb.body.size() * 0.05 + 1.0;
-                if hi > 0.0 {
-                    hi = hs.iter().cloned().fold(hi, f64::max) + margin;
-                } else {
-                    lo = hs.iter().cloned().fold(lo, f64::min) - margin;
+                let start_level = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+                if travel > 0.0 {
+                    hi = hi.max(hmax - start_level + margin);
+                } else if travel < 0.0 {
+                    lo = lo.min(hmin - start_level - margin);
                 }
             }
             extrude_within_reach([lo + off, hi + off])?;
@@ -5346,9 +5470,13 @@ fn feature_tools_with_constructor(
                     tools = vec![Traced::step(one, &tools.iter().collect::<Vec<_>>())];
                 }
             }
-            if let Some(tb) = curved.and_then(|bi| tst.bodies.get(bi)) {
-                let start = if hi > 0.0 { lo + off } else { hi + off };
-                tools = trim_to_body(tools, tb, |q: Vec3| ((q - ss.plane.origin).dot(n) - start).abs())?;
+            if let Some((bi, freeform)) = curved
+                && let Some(tb) = tst.bodies.get(bi)
+                && let Some((_, fi)) = to_face
+            {
+                let start = if travel >= 0.0 { lo + off } else { hi + off };
+                let far = if travel >= 0.0 { hi + off } else { lo + off };
+                tools = trim_to_face(tools, tb, fi, &ss.plane, start, far, freeform)?;
             }
             // A join's profile grows into the material it joins; its sketch plane and depth as drawn
             // still serve a join into sheet metal (`sheet_join`), which takes the sketch's regions.
@@ -6476,7 +6604,7 @@ const MAX_PROBED_FACES: usize = 32;
 fn round_face_axes(body: &Body, max: usize) -> Vec<(Vec3, Vec3)> {
     let mut lines = Vec::new();
     for face in 0..body.face_count().min(max) {
-        match kernel::face_surface(body, face) {
+        match kernel::face_surface_label(body, face) {
             Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) => lines.push((origin, Vec3::from(axis))),
             Some(kernel::FaceSurface::Cone { apex, axis, .. }) => lines.push((apex, Vec3::from(axis))),
             Some(kernel::FaceSurface::Torus { center, axis, .. }) => lines.push((center, Vec3::from(axis))),
@@ -6963,6 +7091,58 @@ fn curved_face(st: &ModelState, face: Option<(usize, usize)>, n: Option<Vec3>) -
     (!planar).then_some(bi)
 }
 
+/// The Extrude To-Object route's exact form of [`curved_face`]: body and face existence are
+/// validated first; then the stored analytic surface decides. A plane square to `n` is the
+/// planar fast path; every other valid face (another analytic kind, a slanted plane, or a
+/// freeform face not proved square-planar) takes the certified split route. The second member
+/// says the face is freeform, where a failed certified split is a refusal, never a whole-body
+/// trim.
+fn curved_face_exact(st: &ModelState, face: Option<(usize, usize)>, n: Option<Vec3>) -> Result<Option<(usize, bool)>> {
+    let Some((bi, fi)) = face else { return Ok(None) };
+    let b = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("the To object has no body".into()))?;
+    if fi >= b.body.face_count() {
+        return Err(DocError::Invalid(format!("the To object has no face {fi}")));
+    }
+    match kernel::face_surface(&b.body, fi) {
+        Some(kernel::FaceSurface::Plane { normal, .. }) => {
+            let planar = match n {
+                Some(n) => Vec3::from(normal).cross(n).len() < 1e-6,
+                None => true,
+            };
+            Ok((!planar).then_some((bi, false)))
+        }
+        Some(_) => Ok(Some((bi, false))),
+        None => Ok(Some((bi, true))),
+    }
+}
+
+/// The signed level of an exact point along `n` from a sketch plane's origin. The certified
+/// To route uses the user's exact picked point; the legacy route keeps `height_at`'s mesh
+/// raycast. A non-finite point or plane origin is an error.
+fn exact_height_along(origin: Vec3, n: Vec3, point: Vec3) -> Result<f64> {
+    if !(origin.is_finite() && n.is_finite() && point.is_finite()) {
+        return Err(DocError::Invalid("the To point or sketch plane is not finite".into()));
+    }
+    Ok((point - origin).dot(n))
+}
+
+/// Certify that the exact point `p` lies on trimmed face `face` of `body`, within the pick
+/// tolerance the selection uses. The SMLib point classifier is exact: closest surface point and
+/// the face's trim. Otherwise the certified route refuses.
+fn certify_point_on_face(body: &Body, face: usize, p: Vec3, which: &str) -> Result<()> {
+    let tol = (body.size() * 1e-3).max(1e-3);
+    let on = match kernel::point_on_face(body, face, p, tol) {
+        Ok(on) => on,
+        Err(e @ kernel::KernelError::Internal(_)) => return Err(e.into()),
+        Err(e) if e.is_cancelled() => return Err(e.into()),
+        Err(e) => return Err(DocError::Invalid(format!("the {which} point cannot be checked on its face: {e}"))),
+    };
+    if !on {
+        return Err(DocError::Invalid(format!("the {which} point is not on the selected face; pick a point on that face")));
+    }
+    Ok(())
+}
+
 /// The body at `p` when the face there is not planar.
 fn curved_target_any(st: &ModelState, p: Vec3) -> Option<usize> {
     curved_face(st, face_at(st, p, None), None)
@@ -6988,6 +7168,51 @@ fn trim_to_body(tools: Vec<Traced>, target: &ModelBody, dist_to_start: impl Fn(V
                 out.push(Traced { body: lump, lineage });
             }
         }
+    }
+    if out.is_empty() {
+        return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
+    }
+    Ok(out)
+}
+
+/// Tools run to a curved To face, one construction chosen by the exact on-face test, not by a
+/// failed attempt: the kernel's [`kernel::face_split_if_on_face`] splits each tool's prism at the
+/// face's extended surface and says whether its section lies wholly on the face. When every
+/// tool's does, those pieces (the one that starts at `start`, whether that lies in air or inside
+/// the target's material) are the result; otherwise the tool is trimmed to the target body
+/// ([`trim_to_body`], as a profile only partly over the face always was), refused when a piece
+/// still has its end cap at `far`.
+fn trim_to_face(tools: Vec<Traced>, target: &ModelBody, face: usize, plane: &Plane, start: f64, far: f64, freeform: bool) -> Result<Vec<Traced>> {
+    let mut out = Vec::new();
+    let mut on_face = true;
+    for t in &tools {
+        let parts = match kernel::face_split_if_on_face(&t.body, &target.body, face, plane, start, far) {
+            Ok(Some(parts)) => parts,
+            Ok(None) => {
+                on_face = false;
+                if freeform {
+                    return Err(DocError::Invalid(
+                        "Cannot split the extrusion at the selected freeform face; choose another To face or use a Distance".into(),
+                    ));
+                }
+                break;
+            }
+            Err(e @ kernel::KernelError::Internal(_)) => return Err(e.into()),
+            Err(e) if e.is_cancelled() => return Err(e.into()),
+            Err(e) => {
+                let what = if freeform { "selected freeform face" } else { "selected face" };
+                return Err(DocError::Invalid(format!("Cannot split the extrusion at the {what}; choose another To face or use a Distance ({e})")));
+            }
+        };
+        out.extend(parts.into_iter().map(|part| Traced::step(part, &[t])));
+    }
+    if !on_face {
+        let n = plane.normal();
+        let trimmed = trim_to_body(tools, target, |q: Vec3| ((q - plane.origin).dot(n) - start).abs())?;
+        if trimmed.iter().any(|t| kernel::has_cap_at(&t.body, plane, far, far - start)) {
+            return Err(DocError::Invalid("the profile reaches past the To face".into()));
+        }
+        return Ok(trimmed);
     }
     if out.is_empty() {
         return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
@@ -7814,10 +8039,19 @@ fn eval_feature(
                 _ => false,
             };
             let mut blended = Vec::new();
+            // A sequential blend can resolve its next pick on a body already changed by
+            // the previous pick. Legacy recovery only proves the edge on the input body.
+            let recover_renamed = edges.len() == 1
+                && st.bodies.iter().filter(|b| !b.body.is_mesh()).take(2).count() == 1
+                && match &f.kind {
+                    FeatureKind::Fillet { style: crate::FilletStyle::Constant, fit: crate::FilletFit::Exact, setbacks, .. } => setbacks.is_empty(),
+                    FeatureKind::Chamfer { .. } => true,
+                    _ => false,
+                };
             for (ti, idx) in &groups {
                 let Some(mb) = st.bodies.get(*ti) else { return Err(DocError::Invalid("body".into())) };
                 let mut w = None;
-                let edges = blend_edges_on(mb, f, edges, idx, &mut w)?;
+                let edges = blend_edges_on(mb, f, edges, idx, &mut w, recover_renamed)?;
                 let picked = edges.len();
                 let edges = if chain { kernel::tangent_chain(&mb.body, &edges)? } else { edges };
                 if let Some(w) = w {
@@ -9158,5 +9392,45 @@ mod named_face_lookup_tests {
         assert_eq!(on_copy.note(&name), None);
         assert!(crate::naming::locate_face(&st, &name, Vec3::new(15.0, 5.0, 30.0)).is_none());
         assert_eq!(crate::name_lookup::locate_face_on_body(&st, Some("Part1"), &name, Vec3::new(15.0, 5.0, 30.0)).map(|hit| hit.body), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod exact_height_tests {
+    use super::*;
+
+    /// The certified To level uses the exact picked point's signed distance, including small
+    /// positive and negative levels near the start plane; non-finite input fails closed.
+    #[test]
+    fn the_exact_to_level_keeps_the_sign_near_the_start() {
+        let (origin, n) = (Vec3::new(0.0, 0.0, 10.0), Vec3::Z);
+        assert!((exact_height_along(origin, n, Vec3::new(0.0, 0.0, 10.01)).unwrap() - 0.01).abs() < 1e-12);
+        assert!((exact_height_along(origin, n, Vec3::new(0.0, 0.0, 9.99)).unwrap() + 0.01).abs() < 1e-12);
+        assert!(exact_height_along(origin, n, Vec3::new(0.0, 0.0, f64::NAN)).is_err());
+    }
+    /// The exact point-in-face certification accepts a point on the trim and rejects a point on
+    /// the plane but outside the trimmed face, or inside the body.
+    #[test]
+    fn a_point_off_the_trim_is_not_on_the_face() {
+        let b = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = (0..b.face_count()).find(|i| b.planar_face(*i).is_some_and(|p| (p.origin.z - 30.0).abs() < 1e-9)).unwrap();
+        assert!(certify_point_on_face(&b, top, Vec3::new(5.0, 5.0, 30.0), "To").is_ok());
+        assert!(certify_point_on_face(&b, top, Vec3::new(20.0, 5.0, 30.0), "To").is_err(), "outside the trim");
+        assert!(certify_point_on_face(&b, top, Vec3::new(5.0, 5.0, 20.0), "To").is_err(), "inside the body");
+    }
+
+    /// A stopped point certification keeps its kernel cancellation identity instead of becoming
+    /// an ordinary invalid-input refusal.
+    #[test]
+    fn a_cancelled_point_certification_is_a_cancellation() {
+        let b = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let top = (0..b.face_count()).find(|i| b.planar_face(*i).is_some_and(|p| (p.origin.z - 30.0).abs() < 1e-9)).unwrap();
+        let stop = solidcraft_kernel::Stop::new();
+        stop.stop();
+        let r = stop.within(|| certify_point_on_face(&b, top, Vec3::new(5.0, 5.0, 30.0), "To"));
+        match r {
+            Err(DocError::Kernel(k)) => assert!(k.is_cancelled(), "{k:?}"),
+            other => panic!("a stopped certification became {other:?}"),
+        }
     }
 }

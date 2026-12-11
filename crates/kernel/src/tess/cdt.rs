@@ -373,7 +373,7 @@ fn region(cdt: &Cdt, slits: &std::collections::HashSet<(FixedVertexHandle, Fixed
 /// Seeds for a face: an equilateral (hexagonal) lattice over the parameter box `bbox` with
 /// side `step` in each parameter (rows `step[1]·√3/2` apart, every other row shifted half a
 /// step), keeping the points inside the region bounded by the loops (even–odd, so holes are
-/// out) and at least [`CLEARANCE`] of a side from the boundary in the metric `scale`.
+/// out) and farther than [`CLEARANCE`] of a side from the boundary in the metric `scale`.
 pub(crate) fn lattice(bbox: [(f64, f64); 2], step: [f64; 2], polys: &[&[[f64; 2]]], scale: [f64; 2]) -> Vec<[f64; 2]> {
     let mut out = Vec::new();
     scan(bbox, step, polys, scale, &mut |q| {
@@ -478,11 +478,14 @@ impl Clearance {
             return false;
         }
         let p = [p[0] * self.scale[0], p[1] * self.scale[1]];
-        let (cx, cy) = ((p[0] / self.r).floor() as i64, (p[1] / self.r).floor() as i64);
-        for x in cx - 1..=cx + 1 {
-            for y in cy - 1..=cy + 1 {
+        // The staggered row starts half a step from a box edge. Resolve ties
+        // after projection roundoff without changing the index's bucket size.
+        let limit = self.r * (1.0 + 1e-12);
+        let cells = |v: f64| (((v - limit) / self.r).floor() as i64)..=(((v + limit) / self.r).floor() as i64);
+        for x in cells(p[0]) {
+            for y in cells(p[1]) {
                 let Some(segs) = self.cells.get(&(x, y)) else { continue };
-                if segs.iter().any(|(a, b)| dist_to_segment(p, *a, *b) < self.r) {
+                if segs.iter().any(|(a, b)| dist_to_segment(p, *a, *b) <= limit) {
                     return true;
                 }
             }
@@ -565,6 +568,18 @@ mod tests {
         let near = |p: [f64; 2]| seeds.iter().filter(|q| ((q[0] - p[0]).hypot(q[1] - p[1]) - 1.0).abs() < 1e-9).count();
         assert!(seeds.iter().any(|p| near(*p) == 6));
         assert!(seeds.iter().all(|p| seeds.iter().all(|q| p == q || (q[0] - p[0]).hypot(q[1] - p[1]) > 1.0 - 1e-9)));
+    }
+
+    #[test]
+    fn lattice_keeps_clearance_ties_out_after_a_translation() {
+        let step = 5.116668478476311;
+        for lo in [7.298373876248846, 7.298373876248857] {
+            let hi = lo + 20.0;
+            let outer = [[lo, 0.0], [hi, 0.0], [hi, 10.0], [lo, 10.0]];
+            let seeds = lattice([(lo, hi), (0.0, 10.0)], [step, step], &[&outer], [1.0, 1.0]);
+            assert!(!seeds.is_empty(), "interior seeds must remain");
+            assert!(seeds.iter().all(|p| p[0] - lo > 0.5 * step + 1e-12), "a seed at half a step from the left edge must be excluded: {seeds:?}");
+        }
     }
 
     #[test]

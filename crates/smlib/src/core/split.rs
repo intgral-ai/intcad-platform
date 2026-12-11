@@ -17,6 +17,7 @@
 
 use std::sync::PoisonError;
 
+use super::with_body;
 use solidcore::EntityRef;
 use solidcore::boolean::api_brep::boolean_with_options;
 use solidcore::boolean::merge::MergeOptions;
@@ -48,6 +49,7 @@ use solidcore::topology::brep::p10::merge_curves_on_surface_through_surface;
 use solidcore::topology::brep::planar_section::face_planar_section_curves;
 use solidcore::topology::brep_cache::CacheObject;
 use solidcore::topology::edge::NotifyEnv;
+use solidcore::topology::face::curve_on_strict::curve_lies_on_face_strict;
 use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::{Brep, EdgeId, FaceId};
 
@@ -504,4 +506,52 @@ pub(crate) fn split_body_by_sheet(body: &Body, sheet: &Body, face: usize) -> Res
         })
     })??;
     Ok(r.map(|(b, f)| (Body::new(b), Body::new(f))))
+}
+
+/// Whether every one of `edges` (indices in `part`'s SMLib edge order) has its native curve on
+/// face `face` of `target` within `tolerance`: the kernel's exact whole-interval curve-on-face
+/// predicate, on the part's own kernel curve, cloned in the target's kernel call. An empty
+/// `edges` is not a certification (the caller refuses an empty section); a missing edge, curve or
+/// interval, or any error from the predicate, is an error.
+pub(crate) fn edges_on_face(target: &Body, part: &Body, face: usize, edges: &[usize], tolerance: f64) -> Result<bool> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    if edges.is_empty() {
+        return Err(Error::Argument);
+    }
+    // Two phases: clone the part's curves and intervals under the part lock, release it, then
+    // classify under the target lock. The same body as both operands therefore cannot deadlock,
+    // and two calls with reversed operands cannot hold each other's locks.
+    let part_guard = part.0.lock().map_err(|_| Error::Internal("edges_on_face: the part body is poisoned".into()))?;
+    let part_b: &solidcore::Brep = &part_guard;
+    let solid = |e: solidcore::SolidError| Error::Solidcore(format!("split::edges_on_face: {e}"));
+    let part_edges = brep_p1::edges(part_b, None).map_err(solid)?;
+    let mut curves = Vec::with_capacity(edges.len());
+    for &e in edges {
+        let Some(&pe) = part_edges.get(e) else {
+            return Err(Error::Argument);
+        };
+        let data = part_b.edge(pe).map_err(solid)?;
+        let interval = data.interval;
+        if !(interval.max() > interval.min()) {
+            return Err(Error::Argument);
+        }
+        let Some(curve) = data.curve.as_ref() else {
+            return Err(Error::Argument);
+        };
+        curves.push((curve.clone_for_evaluation().map_err(solid)?, interval));
+    }
+    drop(part_guard);
+    with_body("edges_on_face", target, |k, b| {
+        let Some(&f) = brep_p1::faces(b, None)?.get(face) else {
+            return Err(solidcore::SolidError::invalid_input("split::edges_on_face", "the target has no such face"));
+        };
+        for (curve, interval) in &curves {
+            if !curve_lies_on_face_strict(k, b, f, curve, *interval, tolerance)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }
