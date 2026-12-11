@@ -95,7 +95,7 @@ const NO_KERNEL: [&str; 14] = [
     "hold_a_kernel",
 ];
 
-const ANSWERING: [&str; 63] = [
+const ANSWERING: [&str; 68] = [
     "set_dump_dir",
     "current_call",
     "crash_test",
@@ -127,6 +127,10 @@ const ANSWERING: [&str; 63] = [
     "split_faces",
     "split_body",
     "split_body_by_sheet",
+    "edges_on_face",
+    "point_on_face",
+    "face_line_hits",
+    "face_bounds",
     "untrim_face",
     "extend_sheet",
     "face_points",
@@ -159,6 +163,7 @@ const ANSWERING: [&str; 63] = [
     "loft_to_point",
     "screw_sweep",
     "screw_sweep_radial",
+    "record_torus",
 ];
 
 /// Every `pub fn` of the files that hold the crate's kernel entry points is accounted for.
@@ -243,6 +248,10 @@ fn every_entry_point_answers() {
     let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
     let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
     says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
+    says("edges_on_face", a.edges_on_face(&a, 0, &[0], 1e-6));
+    says("point_on_face", a.point_on_face(0, top[0], 1e-6));
+    says("face_line_hits", a.face_line_hits(0, top[0], p(0.0, 0.0, 1.0)));
+    says("face_bounds", a.face_bounds(0));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("face_points", a.face_points());
@@ -278,6 +287,14 @@ fn every_entry_point_answers() {
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
     says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
     says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
+    // A clamped degree-2 3 x 3 rational net reaches the torus fit (and answers None or its own
+    // refusal); a plane is refused before any kernel call.
+    let torus_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let torus_net = vec![vec![[0.0, 0.0, 0.0, 1.0]; 3]; 3];
+    let stored = solidcore_record::brep::Surface::RationalSpline { u_knots: torus_knots.clone(), v_knots: torus_knots, homogeneous: torus_net };
+    says("record_torus", record_torus(&stored, 1e-5));
+    let plane = solidcore_record::brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    says("record_torus", record_torus(&plane, 1e-5));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

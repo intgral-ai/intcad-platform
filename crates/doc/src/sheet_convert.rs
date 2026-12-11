@@ -53,7 +53,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::{Mesh, Ring, UnitVec3};
-use solidcraft_kernel::{Body, FaceSurface, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, face_surface_label};
 
 use super::{FlatWork, ReliefOverride, RuleValues, SheetBody, SheetFlange, base_flange, polys_cross, signed_area, snap};
 use crate::{DocError, ModelBody, Result, apply_point, mat_inverse};
@@ -107,7 +107,7 @@ fn turn<T>(per_edge: &mut [T]) {
 /// The circle (centre in `plane` coordinates, radius) of face `f` when it is a round wall
 /// standing square on the plane: a cylinder about the plane's normal `n`.
 pub(crate) fn round_wall(body: &Body, plane: &Plane, n: Vec3, f: u32) -> Option<(Vec2, f64)> {
-    match face_surface(body, f as usize)? {
+    match face_surface_label(body, f as usize)? {
         FaceSurface::Cylinder { origin, axis, radius } if axis.cross(n).len() < 1e-6 => Some((plane.to_local(origin), radius)),
         _ => None,
     }
@@ -197,7 +197,7 @@ fn joined_lines(segs: impl IntoIterator<Item = Seg2>, tol: f64) -> Vec<Seg2> {
 /// exactly, as a plate's are (an arc where one runs along a round wall standing square on the
 /// face): the outer one is the outline, the others are its holes.
 fn outline(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Result<Face> {
-    let Some(FaceSurface::Plane { normal: n, point }) = face_surface(b, f) else {
+    let Some(FaceSurface::Plane { normal: n, point }) = face_surface_label(b, f) else {
         return err("not supported yet: curved faces in a converted sheet (only planar faces convert)");
     };
     let plane = Plane::from_normal(point, n).ok_or_else(|| DocError::Invalid("a face of the body has no plane".into()))?;
@@ -291,7 +291,7 @@ fn outline(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Result<Face> {
 /// The face straight through the material behind planar face `f`, when it is parallel to it,
 /// and how far behind it lies.
 fn behind(b: &Body, mesh: &Mesh, f: usize) -> Option<(usize, f64)> {
-    let Some(FaceSurface::Plane { normal: n, point: o }) = face_surface(b, f) else { return None };
+    let Some(FaceSurface::Plane { normal: n, point: o }) = face_surface_label(b, f) else { return None };
     // The face most of it looks through to, from points in its largest triangles: a few of them
     // may look at the floor of a label engraved in the other skin.
     let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).len();
@@ -310,7 +310,7 @@ fn behind(b: &Body, mesh: &Mesh, f: usize) -> Option<(usize, f64)> {
         }
     }
     let g = seen.iter().max_by(|x, y| x.1.total_cmp(&y.1))?.0;
-    let Some(FaceSurface::Plane { normal, point }) = face_surface(b, g) else { return None };
+    let Some(FaceSurface::Plane { normal, point }) = face_surface_label(b, g) else { return None };
     (normal.dot(n) < -1.0 + 1e-9).then_some((g, (o - point).dot(n)))
 }
 
@@ -363,7 +363,7 @@ fn chamfer_at(mb: &ModelBody, mesh: &Mesh, p: Vec3, tol: f64, near: f64) -> Opti
         return None;
     }
     let strip = outline(b, mesh, f, tol).ok()?;
-    let plane = |g: usize| match face_surface(b, g) {
+    let plane = |g: usize| match face_surface_label(b, g) {
         Some(FaceSurface::Plane { normal, .. }) => Some(normal),
         _ => None,
     };
@@ -395,7 +395,7 @@ fn chamfer_at(mb: &ModelBody, mesh: &Mesh, p: Vec3, tol: f64, near: f64) -> Opti
 /// along a straight edge parallel to its axis on either side, the two planes crossing in a line
 /// (a bend between 0 and 180°). Other faces along it (the walls of a notch) don't count.
 fn bend_cylinder(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Option<Chamfer> {
-    let Some(FaceSurface::Cylinder { origin, axis, .. }) = face_surface(b, f) else { return None };
+    let Some(FaceSurface::Cylinder { origin, axis, .. }) = face_surface_label(b, f) else { return None };
     let mut sides: Vec<(usize, Vec3)> = Vec::new();
     for (line, faces) in mesh.edges.iter().zip(&mesh.edge_faces) {
         let g = match *faces.as_slice() {
@@ -409,7 +409,7 @@ fn bend_cylinder(b: &Body, mesh: &Mesh, f: usize, tol: f64) -> Option<Chamfer> {
             continue;
         }
         // Tangent: the plane's normal is the cylinder's there, square to the axis.
-        let Some(FaceSurface::Plane { normal: n, .. }) = face_surface(b, g) else { continue };
+        let Some(FaceSurface::Plane { normal: n, .. }) = face_surface_label(b, g) else { continue };
         let radial = (p - origin) - axis * (p - origin).dot(axis);
         if radial.normalized().is_some_and(|out| n.dot(out).abs() >= 1.0 - 1e-6) {
             sides.push((g, *n));
@@ -442,7 +442,7 @@ fn without_chamfers(b: &Body, mut face: Face, g: usize, chamfers: &[Chamfer], to
         } else {
             continue;
         };
-        let Some(FaceSurface::Plane { normal: n, point: o }) = face_surface(b, other) else {
+        let Some(FaceSurface::Plane { normal: n, point: o }) = face_surface_label(b, other) else {
             return err("the face across a chamfer picked as a bend is not flat");
         };
         let m = face.pts.len();
@@ -1015,7 +1015,7 @@ pub fn convert_body(
                     .map(|g| *g as usize)
                     .filter(|g| {
                         !walls.contains(g)
-                            && matches!(face_surface(b, *g), Some(FaceSurface::Plane { normal, .. }) if normal.dot(face.n) > 1.0 - 1e-9)
+                            && matches!(face_surface_label(b, *g), Some(FaceSurface::Plane { normal, .. }) if normal.dot(face.n) > 1.0 - 1e-9)
                     })
                     .filter(|g| {
                         let (lo, hi) = span(*g, face);

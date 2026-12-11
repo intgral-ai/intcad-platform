@@ -390,7 +390,7 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
 /// along the axis and side read from `mesh` (the body's tessellation, whose faces are the
 /// body's). `None` when the face is not part of a cylinder, or has no triangles.
 pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
+    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface_label(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
 }

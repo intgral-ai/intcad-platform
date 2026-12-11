@@ -240,7 +240,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         let (selected, index) = candidates.first().copied().ok_or_else(|| bad(cmd, "no target face"))?;
         let name = selected.definition_name();
         let body = &selected.body;
-        match solidcraft_kernel::face_surface(body, index) {
+        match solidcraft_kernel::face_surface_label(body, index) {
             Some(solidcraft_kernel::FaceSurface::Plane { .. }) => {
                 targets = vec![name.to_owned()];
                 None
