@@ -13,6 +13,13 @@
 //! a quarter line and its form spans four; a torus face's tube likewise starts from its tube start
 //! ([`tube_turned`], [`tube_quarters`]).
 //!
+//! An end within the angle its tolerance makes of a quarter line is on that line ([`on_lines`]),
+//! for an edge as for a face and by the same rule, so a circle's form and its face's still agree
+//! there, and no form keeps a sliver of a quarter past it (a knot span far shorter than the
+//! tolerance, which a kernel's trim of the arc can refuse). A whole turn whose start is that near
+//! a line is the four quarters from it, whether [`turn_quarters`] counts them or a face's form or
+//! a closed edge's spans them.
+//!
 //! A circle or ellipse is the arcs (an ellipse scaled by its radii, which keeps it exact: its
 //! parameter is the eccentric angle). A cylinder or cone is the arcs times a degree-1 line along the
 //! axis; a sphere the arcs times arcs of latitude (from `−π/2` to `π/2`); a torus the arcs times
@@ -54,18 +61,41 @@ pub fn angle(s: f64) -> f64 {
     q * FRAC_PI_2 + quarter_psi(s - q)
 }
 
+/// The quarter line nearest angle `a` when `a` lies within `reach` of it, else `a`.
+fn on_line(a: f64, reach: f64) -> f64 {
+    let line = (a / FRAC_PI_2).round() * FRAC_PI_2;
+    if (a - line).abs() <= reach { line } else { a }
+}
+
+/// An angle interval's ends, each on the quarter line within `reach` of it ([`on_line`]): a
+/// boundary that lies within its tolerance of a quarter's end needs no part of the quarter past
+/// it. An interval narrower than that beside a line would have both ends on the line and no
+/// width left; then only the end that lies nearer the line is put on it, and the other stays
+/// where it is, so the interval loses at most `reach` of its width.
+fn on_lines([a0, a1]: [f64; 2], reach: f64) -> [f64; 2] {
+    let (s0, s1) = (on_line(a0, reach), on_line(a1, reach));
+    if s1 > s0 {
+        [s0, s1]
+    } else if (s0 - a0).abs() < (s1 - a1).abs() {
+        [s0, a1]
+    } else {
+        [a0, s1]
+    }
+}
+
+/// Whether an angle interval goes once round, to rounding.
+fn whole_turn([a0, a1]: [f64; 2]) -> bool {
+    a1 - a0 >= TAU * (1.0 - 1e-9)
+}
+
 /// The quarters an angle interval needs: the first one and how many. An end within `reach` (an
-/// angle) of a quarter's end is on it: a face whose boundary lies within its tolerance of a
-/// quarter's end needs no part of the quarter past it.
-fn quarters([a0, a1]: [f64; 2], reach: f64) -> Option<(f64, usize)> {
+/// angle) of a quarter's end is on it ([`on_lines`]).
+fn quarters(a: [f64; 2], reach: f64) -> Option<(f64, usize)> {
+    let [a0, a1] = a;
     if !(a0.is_finite() && a1.is_finite() && a1 > a0 && a1 - a0 <= TAU * (1.0 + 1e-9)) {
         return None;
     }
-    let on_end = |a: f64| {
-        let end = (a / FRAC_PI_2).round() * FRAC_PI_2;
-        if (a - end).abs() <= reach { end } else { a }
-    };
-    let (a0, a1) = (on_end(a0), on_end(a1));
+    let [a0, a1] = on_lines(a, reach);
     let q0 = quarter_of(a0);
     let q1 = (a1 / FRAC_PI_2 - SLACK).ceil();
     let n = (q1 - q0).max(1.0) as usize;
@@ -73,12 +103,14 @@ fn quarters([a0, a1]: [f64; 2], reach: f64) -> Option<(f64, usize)> {
 }
 
 /// A face's quarters along an angle direction and its domain there: a whole turn is exactly
-/// four quarters from the one it starts in (the form closes on itself, so it is periodic and the
-/// face's seam uses lie a period apart), anything less the quarters it needs ([`quarters`], ends
-/// within `reach` of a quarter's end on it).
+/// four quarters (the form closes on itself, so it is periodic and the face's seam uses lie a
+/// period apart) from the quarter line its start lies within `reach` of, as [`quarters`] puts it
+/// and so [`turn_quarters`] counts four, else from the quarter it starts in (a turn that
+/// [`turn_quarters`] counts as five, whose frame is turned first); anything less the quarters
+/// it needs ([`quarters`], ends within `reach` of a quarter's end on it).
 fn face_quarters(a: [f64; 2], reach: f64) -> Option<((f64, usize), [f64; 2])> {
-    if a[1] - a[0] >= TAU * (1.0 - 1e-9) {
-        let q0 = quarter_of(a[0]);
+    if whole_turn(a) {
+        let q0 = quarter_of(on_line(a[0], reach));
         return Some(((q0, 4), [q0, q0 + 4.0]));
     }
     let grid = quarters(a, reach)?;
@@ -182,25 +214,37 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
 
 /// The NURBS form of a line, circle or ellipse edge and its interval in the form's parameter;
 /// `None` for another kind, or an arc of more than one turn.
-pub fn curve(c: &Curve, [t0, t1]: [f64; 2]) -> Option<(Curve, [f64; 2])> {
+pub fn curve(c: &Curve, t: [f64; 2]) -> Option<(Curve, [f64; 2])> {
+    curve_within(c, t, 0.0)
+}
+
+/// [`curve`] for an edge whose ends lie within `tolerance` (mm) of its vertices: an end within
+/// the angle `tolerance` makes on the conic's larger radius of a quarter's end is on it
+/// ([`on_lines`]), so the form's ends move by no more than `tolerance`, the reach a face of the
+/// same radius takes ([`reaches`]).
+fn curve_within(c: &Curve, [t0, t1]: [f64; 2], tolerance: f64) -> Option<(Curve, [f64; 2])> {
     match c {
         Curve::Line { start, end } => {
             let (a, d) = (v3(*start), v3(*end) - v3(*start));
             let (p0, p1) = (a + d * t0, a + d * t1);
             Some((Curve::Spline { knots: vec![t0, t0, t1, t1], points: vec![[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]] }, [t0, t1]))
         }
-        Curve::Circle { frame, radius } => conic(frame, [*radius; 2], [t0, t1]),
-        Curve::Ellipse { frame, radii } => conic(frame, *radii, [t0, t1]),
+        Curve::Circle { frame, radius } => conic(frame, [*radius; 2], [t0, t1], reach_on(tolerance, radius.abs())),
+        Curve::Ellipse { frame, radii } => conic(frame, *radii, [t0, t1], reach_on(tolerance, radii[0].abs().max(radii[1].abs()))),
         _ => None,
     }
 }
 
-fn conic(frame: &Frame, [rx, ry]: [f64; 2], t: [f64; 2]) -> Option<(Curve, [f64; 2])> {
+/// A circle or ellipse's form on the quarters its interval `t` needs, ends within `reach` of a
+/// quarter's end on it. A whole turn on four quarters (its start that near a quarter line) is
+/// all four, as a face's ([`face_quarters`]): its two ends stay one point.
+fn conic(frame: &Frame, [rx, ry]: [f64; 2], t: [f64; 2], reach: f64) -> Option<(Curve, [f64; 2])> {
     let (o, x, y, _) = axes(frame)?;
-    let grid = quarters(t, 0.0)?;
+    let grid = quarters(t, reach)?;
     let (knots, pts) = arcs(grid.0, grid.1);
     let homogeneous = pts.iter().map(|([c, s], w)| hom(o + x * (rx * c) + y * (ry * s), *w)).collect();
-    Some((Curve::RationalSpline { knots, homogeneous }, params(t, grid)))
+    let interval = if grid.1 == 4 && whole_turn(t) { [grid.0, grid.0 + 4.0] } else { params(t, grid) };
+    Some((Curve::RationalSpline { knots, homogeneous }, interval))
 }
 
 /// The NURBS form of a cylinder, cone, sphere or torus face over `domain` (in the label's
@@ -210,12 +254,16 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
+/// The angle `tolerance` (mm) makes on a circle of `radius`; none without both.
+fn reach_on(tolerance: f64, radius: f64) -> f64 {
+    if tolerance > 0.0 && radius > 0.0 && radius.is_finite() { tolerance / radius } else { 0.0 }
+}
+
 /// The angles `tolerance` (mm) makes along a face's two directions ([`surface_within`]): on the
 /// widest circle of the face about the axis (over `v`, the height of a cylinder or cone), and on
 /// a sphere's meridian or a torus's tube.
 fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
-    // The angle `tolerance` makes on a circle of `radius`.
-    let reach = |radius: f64| if tolerance > 0.0 && radius > 0.0 && radius.is_finite() { tolerance / radius } else { 0.0 };
+    let reach = |radius: f64| reach_on(tolerance, radius);
     match s {
         Surface::Cylinder { radius, .. } => (reach(radius.abs()), 0.0),
         Surface::Cone { radius_at_origin, half_angle, .. } => {
@@ -230,7 +278,8 @@ fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
 
 /// How many quarters a cylinder, cone, sphere or torus face over `[u, v]` (its box on the label,
 /// as for [`surface_within`]) spans about the axis on its frame's quarter grid: five when the face
-/// does not start on a quarter line and more than three quarters are left to it. A face of less
+/// does not start on a quarter line (or within the angle `tolerance` makes of one, where its form
+/// starts: [`face_quarters`]) and more than three quarters are left to it. A face of less
 /// than one turn then has a form past one turn (a NURBS that covers part of its surface twice); a
 /// whole turn has a form of four quarters from the one it starts in, which ends short of the
 /// face's seam, so the seam's second use lies off the form. [`turned`] puts its start on a quarter
@@ -514,7 +563,8 @@ fn revolution_frame(h: &[[f64; 4]], origin: [f64; 3], axis: [f64; 3]) -> Option<
 
 /// An edge's label and NURBS form: a circle about the axis of one of `frames` (the cylinder,
 /// cone, sphere and torus faces it bounds) is labelled on that frame ([`on_frame`]), so its form
-/// lies on that face's quarter grid; a circle or ellipse then has its form ([`curve`]). The label
+/// lies on that face's quarter grid; a circle or ellipse then has its form ([`curve`]), an end
+/// within the angle `tol` makes of a quarter's end on it, as a face's within `tol` is. The label
 /// with its interval, and the form with its own; `None` for an arc of more than one turn.
 pub fn edge<'a>(
     c: &Curve,
@@ -541,7 +591,7 @@ pub fn edge_on<'a>(
         .or_else(|| tori.iter().find_map(|t| on_tube(c, interval, t, tol)))
         .unwrap_or_else(|| (c.clone(), interval));
     let form = match label {
-        Curve::Circle { .. } | Curve::Ellipse { .. } => Some(curve(&label, iv)?),
+        Curve::Circle { .. } | Curve::Ellipse { .. } => Some(curve_within(&label, iv, tol)?),
         _ => None,
     };
     Some((label, iv, form))
