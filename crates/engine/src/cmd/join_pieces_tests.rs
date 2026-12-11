@@ -175,10 +175,11 @@ fn hidden_bodies_are_out_of_scope() {
     assert_eq!(crate::shown_scope(&s), Some(Vec::new()), "nothing shown");
 }
 
-/// The reviewed Cylinder/Sphere case is refused safely: the preview fails, the document is not
-/// changed, and modeling, undo and saving still work afterwards.
+/// The tangent Cylinder/Sphere point contact is a Join Apart: the two solids touch at one
+/// point and stay separate pieces. The preview adds no body to the document, and modeling,
+/// undo and saving still work afterwards.
 #[test]
-fn a_refused_cyl_sphere_join_leaves_the_document_unchanged() {
+fn a_tangent_cyl_sphere_join_is_apart_and_leaves_the_document_unchanged() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [22.5, 12.5, 2.5], "axis": [1, 0, 0], "radius": 11.25, "height": 5, "body_name": "Base"}));
     let before = s.model.state();
@@ -187,18 +188,123 @@ fn a_refused_cyl_sphere_join_leaves_the_document_unchanged() {
     let before_body_counter = before.body_counter;
     let before_sketches = before.sketches.len();
     let sphere = vec![("solid.sphere".to_string(), json!({"center": [10, 2.5, 0], "radius": 12.5, "operation": "join", "targets": ["Base"]}))];
-    assert_eq!(addition(&s, &sphere, false), None, "the reviewed Cylinder/Sphere Join is refused");
+    assert_eq!(addition(&s, &sphere, false), Some(Addition::Apart), "the tangent Cylinder/Sphere Join is Apart (two separate pieces)");
     let after = s.model.state();
     assert_eq!(after.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), before_names);
     assert_eq!(after.threads.len(), before_threads);
     assert_eq!(after.body_counter, before_body_counter);
     assert_eq!(after.sketches.len(), before_sketches);
     assert_eq!(&after.reserved_body_names, &before.reserved_body_names);
-    // Continue modeling, undo and save after the refusal.
+    // Continue modeling, undo and save after the point-contact Join.
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "join", "targets": ["Base"]}));
     run(&mut s, "edit.undo", json!({}));
     let path = std::env::temp_dir().join(format!("sc-cyl-sphere-{}.solidcraft", std::process::id()));
     run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
-    assert!(path.is_file(), "the document saves after the refusal");
+    assert!(path.is_file(), "the document saves after the point-contact Join");
+    let _ = std::fs::remove_file(path);
+}
+
+/// A Join naming a missing target is refused during command validation, before its tool is
+/// built or the Join is evaluated: the specific invalid-target error is returned, and the
+/// serialized document, undo/redo history and selection are unchanged. (The evaluation-failure
+/// control below covers an Intersect whose arguments pass validation.)
+#[test]
+fn a_join_naming_a_missing_target_is_refused_at_command_validation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [22.5, 12.5, 2.5], "axis": [1, 0, 0], "radius": 11.25, "height": 5, "body_name": "Base"}));
+    s.selection = vec![crate::Sel::Body { name: "Base".into() }];
+    let params = json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "join", "targets": ["Missing"]});
+    // The tool itself builds: the same box with New Body succeeds.
+    let mut probe = s.scratch();
+    run(&mut probe, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "new"}));
+    let doc_before = serde_json::to_vec(&*s.doc).expect("serialize the document");
+    let undo_before = s.undo.len();
+    let redo_before = s.redo.len();
+    let selection_before = s.selection.clone();
+    let err = s.execute("solid.box", &params).expect_err("the missing target must fail the Join");
+    assert!(err.to_string().contains("`targets` must list existing bodies"), "specific Join error: {err}");
+    assert_eq!(serde_json::to_vec(&*s.doc).expect("serialize the document"), doc_before, "document bytes unchanged");
+    assert_eq!(s.undo.len(), undo_before, "undo history unchanged");
+    assert_eq!(s.redo.len(), redo_before, "redo history unchanged");
+    assert_eq!(s.selection, selection_before, "selection unchanged");
+    assert!(!s.selection.is_empty(), "selection is still nonempty");
+}
+
+/// The second failure control reaches the boolean evaluation an Intersect runs, not command
+/// validation: the target exists and the tool builds, but an Intersect of a disjoint tool leaves
+/// nothing of the named target, so evaluation refuses with the empty-intersection error. The
+/// session has both undo and redo history and a nonempty selection, and none of the document
+/// bytes, histories, selection or bodies change.
+#[test]
+fn a_boolean_evaluation_failure_leaves_the_document_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Tool", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Spare", "operation": "new"}));
+    // Undo the spare so both history stacks stay nonempty, and Base and Tool remain to evaluate.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.undo.is_empty() && !s.redo.is_empty(), "undo and redo are both nonempty: undo {}, redo {}", s.undo.len(), s.redo.len());
+    let before_names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let before_count = s.model.state().bodies.len();
+    assert_eq!(before_names, ["Base", "Tool"], "the target and its would-be tool exist before the failing command");
+    s.selection = vec![crate::Sel::Body { name: "Base".into() }];
+    let params = json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "intersect", "targets": ["Base"]});
+    // The tool itself builds and the target is valid: the failure is evaluation of the empty result.
+    let mut probe = s.scratch();
+    run(&mut probe, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 10, 1], "operation": "new"}));
+    let doc_before = serde_json::to_vec(&*s.doc).expect("serialize the document");
+    let undo_before = s.undo.len();
+    let redo_before = s.redo.len();
+    let selection_before = s.selection.clone();
+    let err = s.execute("solid.box", &params).expect_err("the empty intersection must fail at evaluation");
+    assert!(
+        err.to_string().contains("the intersection is empty: nothing of `Base` would remain; check that the profile overlaps the body"),
+        "specific evaluation error: {err}"
+    );
+    assert_eq!(serde_json::to_vec(&*s.doc).expect("serialize the document"), doc_before, "document bytes unchanged");
+    assert_eq!(s.undo.len(), undo_before, "undo history unchanged");
+    assert_eq!(s.redo.len(), redo_before, "redo history unchanged");
+    assert_eq!(s.selection, selection_before, "selection unchanged");
+    assert!(!s.selection.is_empty(), "selection is still nonempty");
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), before_names, "body names unchanged");
+    assert_eq!(s.model.state().bodies.len(), before_count, "body count unchanged");
+}
+
+/// The committed tangent Cylinder/Sphere Join saves and reopens as exactly the two bodies it
+/// makes: the cylinder and the sphere, one lump each, with the analytic volumes. Names, lump
+/// counts and volumes all survive the round trip.
+#[test]
+fn a_tangent_cyl_sphere_join_round_trips_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [22.5, 12.5, 2.5], "axis": [1, 0, 0], "radius": 11.25, "height": 5, "body_name": "Base"}));
+    run(&mut s, "solid.sphere", json!({"center": [10, 2.5, 0], "radius": 12.5, "operation": "join", "targets": ["Base"]}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Base", "Base (1)"], "the Join Apart leaves the cylinder and the sphere as two named bodies");
+    let lumps: Vec<usize> = s.model.state().bodies.iter().map(|b| b.body.lumps().expect("each body is one solid lump").len()).collect();
+    assert_eq!(lumps, [1, 1], "one lump each, no lump error");
+    let volumes: Vec<f64> =
+        s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).expect("mass properties of each body").volume).collect();
+    let analytic = [std::f64::consts::PI * 11.25f64.powi(2) * 5.0, 4.0 / 3.0 * std::f64::consts::PI * 12.5f64.powi(3)];
+    for ((name, volume), expected) in names.iter().zip(&volumes).zip(&analytic) {
+        assert!(volume.is_finite() && *volume > 0.0, "{name}: volume {volume} is not finite and positive");
+        assert!((volume - expected).abs() <= 1e-6 * expected.abs().max(1.0), "{name}: volume {volume}, analytic {expected}");
+    }
+    let path = std::env::temp_dir().join(format!("sc-cyl-sphere-round-trip-{}.solidcraft", std::process::id()));
+    run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
+    assert!(path.is_file(), "the joined document saves");
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let state = reopened.model.state();
+    assert_eq!(state.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), names, "body names after reopen");
+    assert_eq!(
+        state.bodies.iter().map(|b| b.body.lumps().expect("each reopened body is one solid lump").len()).collect::<Vec<_>>(),
+        lumps,
+        "lump counts after reopen"
+    );
+    let reopened_volumes: Vec<f64> =
+        state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).expect("mass properties after reopen").volume).collect();
+    for ((before, now), name) in volumes.iter().zip(&reopened_volumes).zip(&names) {
+        assert!((before - now).abs() <= 1e-6 * before.abs().max(1.0), "{name}: volume after reopen: {before} -> {now}");
+    }
     let _ = std::fs::remove_file(path);
 }

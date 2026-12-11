@@ -974,6 +974,9 @@ pub struct Solution {
     pub values: BTreeMap<u64, Vec<f64>>,
     /// Joints that disagree with the placement found through others: (joint id, name, why).
     pub conflicts: Vec<(u64, String, String)>,
+    /// All joints around each reported loop conflict, keyed by the closing joint.
+    #[serde(skip)]
+    pub conflict_loops: BTreeMap<u64, Vec<String>>,
     /// Joints that could not be applied (bad origin…): (joint id, name, why).
     pub errors: Vec<(u64, String, String)>,
     /// Remaining degrees of freedom per occurrence (6 = free, 0 = fixed): how many independent
@@ -983,6 +986,9 @@ pub struct Solution {
     pub dof: BTreeMap<u64, usize>,
     /// Occurrences fixed in place (grounded, or the root's).
     pub fixed: Vec<u64>,
+    /// Temporary root of a floating chain, as (occurrence, joint). It is not grounded.
+    #[serde(skip)]
+    pub anchor: Option<(u64, u64)>,
 }
 
 /// Joint values by joint id.
@@ -1388,6 +1394,22 @@ fn loop_groups(tree: &Tree, closing: &[u64], asm: &Assembly, linked: &BTreeSet<(
 /// independent loops). None for a joint between an occurrence and itself (only a hand-edited file
 /// has one), which is only checked.
 fn one_loop(tree: &Tree, id: u64, asm: &Assembly, linked: &BTreeSet<(u64, usize)>) -> Option<(BTreeSet<u64>, BTreeSet<(u64, usize)>)> {
+    let around = loop_joints(tree, id)?;
+    let mut touches = link_chains(asm, tree, &around, linked).0;
+    touches.extend(around.iter().filter_map(|id| tree.joints.get(id)).flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))));
+    Some((around, touches))
+}
+
+/// Whether the parts, where they are now, meet `joint` with the values it holds (measured at the
+/// joint, as a loop conflict is). A joint that can't be stepped through counts as met.
+fn met_where_placed(doc: &Document, tree: &Tree, joint: u64, vals: &Values) -> bool {
+    let (Some(j), Some(frames)) = (tree.joints.get(&joint), tree.frames.get(&joint)) else { return true };
+    let Some(want) = tree.step(joint, true, &occurrence_world(doc, j.a.occurrence), vals) else { return true };
+    let (dt, da) = mismatch(&mat_mul(&want, &frames.b), &mat_mul(&occurrence_world(doc, j.b.occurrence), &frames.b));
+    dt <= CONFLICT_MM && da <= CONFLICT_RAD
+}
+
+fn loop_joints(tree: &Tree, id: u64) -> Option<BTreeSet<u64>> {
     let j = tree.joints.get(&id)?;
     if j.a.occurrence == j.b.occurrence {
         return None;
@@ -1395,9 +1417,7 @@ fn one_loop(tree: &Tree, id: u64, asm: &Assembly, linked: &BTreeSet<(u64, usize)
     let side = |occ: u64| -> BTreeSet<u64> { tree.path(occ).1.iter().map(|(k, _)| *k).collect() };
     let mut around: BTreeSet<u64> = side(j.a.occurrence).symmetric_difference(&side(j.b.occurrence)).copied().collect();
     around.insert(id);
-    let mut touches = link_chains(asm, tree, &around, linked).0;
-    touches.extend(around.iter().filter_map(|id| tree.joints.get(id)).flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))));
-    Some((around, touches))
+    Some(around)
 }
 
 /// The values to move in a group of loops with more than the solver moves at once (a frame of
@@ -1971,14 +1991,24 @@ pub fn solve_holding(doc: &Document, st: &ModelState, held: &Held) -> Solution {
     solve_holding_with_analysis(doc, st, held, Analysis::DegreesOfFreedom)
 }
 
-/// Place occurrences and check constraints with the requested diagnostic work. Placement-only
-/// solves still close and check every loop, respect held values and limits, and report errors;
-/// they leave `Solution::dof` empty rather than returning the spanning tree's approximate count.
-pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
+/// One solve over a tree that leaves the `deferred` joints to close loops where it can, and the
+/// joints it would defer next (`defer`, worked out when `decide`): those of a loop that can't
+/// close that the parts' current places don't meet with the `start` values.
+struct Attempt<'a> {
+    sol: Solution,
+    vals: Values,
+    tree: Tree<'a>,
+    closing: Vec<u64>,
+    placed: BTreeMap<u64, Mat>,
+    dof: BTreeMap<u64, usize>,
+    defer: BTreeSet<u64>,
+}
+
+fn attempt<'a>(doc: &'a Document, st: &ModelState, held: &Held, start: &Values, deferred: &BTreeSet<u64>, decide: bool) -> Attempt<'a> {
     let asm = &doc.assembly;
     let mut sol = Solution::default();
-    let mut vals = joint_values(asm);
-    let Built { tree, mut placed, closing, mut dof } = build(doc, st, &vals, &mut sol);
+    let mut vals = start.clone();
+    let Built { tree, mut placed, closing, dof } = build_with_deferred(doc, st, &vals, &mut sol, deferred);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
         (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
@@ -1986,30 +2016,81 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             placed = tree.place(&vals);
         }
     }
+    // Past the loops the solver closes, nothing is deferred either.
+    let decide = decide && closing.len() <= MAX_CLOSING;
+    let closing_set: BTreeSet<u64> = closing.iter().copied().collect();
+    // Whether each loop joint is met where the parts are, found once however many loops share it.
+    let mut unmet: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut defer = BTreeSet::new();
     for id in &closing {
         let Some(j) = tree.joints.get(id) else { continue };
         let (Some(ta), Some(tb)) = (placed.get(&j.a.occurrence), placed.get(&j.b.occurrence)) else { continue };
         let (Some(want), Some(frames)) = (tree.step(*id, true, ta, &vals), tree.frames.get(id)) else { continue };
         // Measured at the joint, where the loop solver closes it.
         let (dt, da) = mismatch(&mat_mul(&want, &frames.b), &mat_mul(tb, &frames.b));
-        if dt > CONFLICT_MM || da > CONFLICT_RAD {
-            sol.conflicts.push((
-                j.id,
-                j.name.clone(),
-                format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()),
-            ));
+        let why = if dt > CONFLICT_MM || da > CONFLICT_RAD {
+            format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees())
         } else if stuck.contains(id) {
-            // It meets there, but the loop would have to come apart on the way (a rocker
-            // driven a full turn ends where it started).
-            sol.conflicts.push((j.id, j.name.clone(), "the loop can't stay closed on the way to these values".into()));
+            // The loop meets at the destination but would have to open on the way.
+            "the loop can't stay closed on the way to these values".into()
+        } else {
+            continue;
+        };
+        if let Some(members) = loop_joints(&tree, *id) {
+            if decide {
+                for m in members.iter().filter(|m| !closing_set.contains(m)) {
+                    if *unmet.entry(*m).or_insert_with(|| !met_where_placed(doc, &tree, *m, start)) {
+                        defer.insert(*m);
+                    }
+                }
+            }
+            sol.conflict_loops.insert(*id, members.iter().filter_map(|id| tree.joints.get(id).map(|j| j.name.clone())).collect());
         }
+        sol.conflicts.push((j.id, j.name.clone(), why));
     }
+    Attempt { sol, vals, tree, closing, placed, dof, defer }
+}
+
+/// Place occurrences and check constraints with the requested diagnostic work. Placement-only
+/// solves still close and check every loop, respect held values and limits, and report errors;
+/// they leave `Solution::dof` empty rather than returning the spanning tree's approximate count.
+pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
+    let asm = &doc.assembly;
+    let stored = joint_values(asm);
+    let none = BTreeSet::new();
+    let mut tried = attempt(doc, st, held, &stored, &none, held.is_empty());
+    // A joint in a loop that can't close, which the parts' current places don't meet, closes it
+    // instead of placing them: one just added, changed or unsuppressed (or saved unmet) then
+    // moves nothing and is the one reported. Driven values choose as a solve not driving them
+    // does, from where the drive started, so the pose a drive checks is the one it leaves.
+    let defer = if held.is_empty() {
+        std::mem::take(&mut tried.defer)
+    } else if tried.sol.conflicts.is_empty() {
+        BTreeSet::new()
+    } else {
+        let mut start = stored.clone();
+        for (&(id, i), &from) in held {
+            if let Some(slot) = start.get_mut(&id).and_then(|q| q.get_mut(i)) {
+                *slot = from;
+            }
+        }
+        attempt(doc, st, &Held::new(), &start, &none, true).defer
+    };
+    if !defer.is_empty() {
+        tried = attempt(doc, st, held, &stored, &defer, false);
+    }
+    let Attempt { mut sol, vals, tree, closing, mut placed, mut dof, .. } = tried;
     if analysis == Analysis::DegreesOfFreedom {
         if !closing.is_empty() {
             loop_dof(&tree, &closing, asm, &vals, &mut dof);
         }
         for o in &doc.occurrences {
-            dof.entry(o.id).or_insert(6);
+            if sol.anchor.is_some() && sol.fixed.binary_search(&o.id).is_err() {
+                // The relative solve holds the anchor, but the chain can move freely as a whole.
+                dof.insert(o.id, 6);
+            } else {
+                dof.entry(o.id).or_insert(6);
+            }
         }
     } else {
         dof.clear();
@@ -2043,6 +2124,10 @@ struct Built<'a> {
 /// ones; with neither involved, the first joint's A side) and the joints left over, which close
 /// loops. Joints whose origins can't be resolved go to `sol.errors`; `sol.fixed` is set.
 fn build<'a>(doc: &'a Document, st: &ModelState, vals: &Values, sol: &mut Solution) -> Built<'a> {
+    build_with_deferred(doc, st, vals, sol, &BTreeSet::new())
+}
+
+fn build_with_deferred<'a>(doc: &'a Document, st: &ModelState, vals: &Values, sol: &mut Solution, deferred: &BTreeSet<u64>) -> Built<'a> {
     let asm = &doc.assembly;
     let joints: Vec<&Joint> = asm.joints.iter().filter(|j| !j.suppressed).take(MAX_JOINTS).collect();
     // Joint frames in component coordinates (errors leave the joint out). An origin several joints
@@ -2083,14 +2168,15 @@ fn build<'a>(doc: &'a Document, st: &ModelState, vals: &Values, sol: &mut Soluti
         placed.insert(o.id, occurrence_world(doc, o.id));
         dof.insert(o.id, 0);
     }
+    sol.fixed = placed.keys().copied().collect();
     let involved: BTreeSet<u64> = joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
     if !involved.iter().any(|o| placed.contains_key(o))
         && let Some(j) = joints.first()
     {
         placed.insert(j.a.occurrence, occurrence_world(doc, j.a.occurrence));
         dof.insert(j.a.occurrence, 0);
+        sol.anchor = Some((j.a.occurrence, j.id));
     }
-    sol.fixed = placed.keys().copied().collect();
     let mut tree =
         // Every joint's values are known, suppressed ones too (their motion links still set values).
         Tree { joints: asm.joints.iter().map(|j| (j.id, j)).collect(), frames, fixed: placed.clone(), parent: BTreeMap::new(), order: Vec::new() };
@@ -2113,40 +2199,54 @@ fn build<'a>(doc: &'a Document, st: &ModelState, vals: &Values, sol: &mut Soluti
             at.entry(j.b.occurrence).or_default().push(j);
         }
     }
-    while let Some(occ) = queue.pop_front() {
-        let Some(t) = placed.get(&occ).copied() else { continue };
-        for j in at.get(&occ).map(Vec::as_slice).unwrap_or_default() {
-            if used.contains(&j.id) || !tree.frames.contains_key(&j.id) {
-                continue;
+    for prefer_older in [true, false] {
+        if !prefer_older {
+            // Several overlapping loops can defer enough edges to cut a path. Use those
+            // edges only to reach parts that the remaining joints could not place.
+            if !deferred
+                .iter()
+                .filter_map(|id| tree.joints.get(id))
+                .any(|j| placed.contains_key(&j.a.occurrence) != placed.contains_key(&j.b.occurrence))
+            {
+                break;
             }
-            let (other, from_a) = if j.a.occurrence == occ {
-                (j.b.occurrence, true)
-            } else if j.b.occurrence == occ {
-                (j.a.occurrence, false)
-            } else {
-                continue;
-            };
-            if placed.contains_key(&other) {
-                continue;
-            }
-            let Some(m) = tree.step(j.id, from_a, &t, vals) else { continue };
-            used.insert(j.id);
-            placed.insert(other, m);
-            tree.parent.insert(other, (occ, j.id, from_a));
-            tree.order.push(other);
-            let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
-            for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
-                match sources.get(&v) {
-                    Some(from) => common.extend(from.iter().copied()),
-                    None if shared.contains(&v) => {
-                        common.insert(v);
-                    }
-                    None => own += 1,
+            queue.extend(placed.keys().copied());
+        }
+        while let Some(occ) = queue.pop_front() {
+            let Some(t) = placed.get(&occ).copied() else { continue };
+            for j in at.get(&occ).map(Vec::as_slice).unwrap_or_default() {
+                if used.contains(&j.id) || !tree.frames.contains_key(&j.id) || (prefer_older && deferred.contains(&j.id)) {
+                    continue;
                 }
+                let (other, from_a) = if j.a.occurrence == occ {
+                    (j.b.occurrence, true)
+                } else if j.b.occurrence == occ {
+                    (j.a.occurrence, false)
+                } else {
+                    continue;
+                };
+                if placed.contains_key(&other) {
+                    continue;
+                }
+                let Some(m) = tree.step(j.id, from_a, &t, vals) else { continue };
+                used.insert(j.id);
+                placed.insert(other, m);
+                tree.parent.insert(other, (occ, j.id, from_a));
+                tree.order.push(other);
+                let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
+                for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
+                    match sources.get(&v) {
+                        Some(from) => common.extend(from.iter().copied()),
+                        None if shared.contains(&v) => {
+                            common.insert(v);
+                        }
+                        None => own += 1,
+                    }
+                }
+                dof.insert(other, own + common.len());
+                moved_by.insert(other, (own, common));
+                queue.push_back(other);
             }
-            dof.insert(other, own + common.len());
-            moved_by.insert(other, (own, common));
-            queue.push_back(other);
         }
     }
     // Joints that close loops: the solve moves the loops' values to meet them, then checks they

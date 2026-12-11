@@ -22,10 +22,9 @@ release or a grant of rights to redistribute assets.
   checkout. Follow its relative links to the current topic. Read the
   [repository workflow](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/)
   at `docs/system/repository-workflow.md` in that checkout. Read any relevant
-  proposal or documentation PR. For documentation routing, use the
-  [Wiki design](https://intcad-doc-wiki-staging.up.railway.app/proposals/documentation-wiki-v1-design/)
-  at `docs/proposals/documentation-wiki-v1-design.md`, including its
-  supersession notice. A proposal is not implementation evidence.
+  proposal or documentation PR. For documentation routing, follow the
+  [documentation lifecycle and publication rules](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/#documentation-lifecycle-and-publication).
+  A proposal is not implementation evidence.
 - Before writing or reviewing maintained technical documentation, read the
   [documentation maintenance standard](https://github.com/intgral-ai/intcad-doc/blob/main/docs/system/repository-workflow.md#documentation-navigability-standard).
   In the handoff, name the sections reviewed and evidence checked, and report
@@ -92,6 +91,23 @@ Desktop build, launch, and packaging do not apply here. For a
 root-instructions-only change, check the diff and referenced paths; no Rust
 build or workflow dispatch is needed. Use a separate Cargo target directory
 for concurrent builds.
+
+The [full-workspace gate](.github/workflows/workspace-full.yml) is separate
+from manual save/reopen qualification. It runs by manual dispatch, or when a
+same-repository pull request carrying `full-workspace` is labeled, updated,
+or reopened. It runs on Linux x86_64, Windows x86_64, and macOS arm64. Each
+target runs the locked, offline, unfiltered
+`cargo test --locked --offline --profile ci --workspace --no-fail-fast`
+(the workflow adds `--target` for the host). `tests/KNOWN_FAILING_TESTS` is
+an enforced ledger: every listed test must still run and fail on every
+target, and the complement run must be clean. The gate runs each listed
+test alone and requires a normal test failure. An unlisted failure, a listed
+test that passes, or a crash fails the gate. Remove a ledger entry in the
+same change that makes its test pass. The bind job records the three
+results for one head SHA and run attempt; the macOS crash-report artifact
+is diagnostic only. The gate sets `PROPTEST_CASES=0`: property tests replay
+committed regression seeds without drawing new inputs, and fixed `#[test]`
+cases run as before.
 
 ## Shared: Review and handoff
 

@@ -556,6 +556,29 @@ fn a_cylinder_side_section_is_its_circle() {
     assert!((len - TAU * 5.0).abs() < 1e-4, "{len} against {}", TAU * 5.0);
 }
 
+/// The same cylinder side section, at radii whose section speed and cylinder seam
+/// parameter round to different ulps: the kernel's iso-curve drop used to leave the
+/// seam's other image in the solutions and add the same circle a second time (two
+/// coincident circles, twice the length). Every radius must still section once.
+#[test]
+fn a_cylinder_side_section_is_one_circle_at_every_radius_rounding() {
+    for delta in -32_i64..=32 {
+        let radius = f64::from_bits((5.0_f64.to_bits() as i64 + delta) as u64);
+        let got = timed("section", move || {
+            let b = make_cylinder([0.0; 3], radius, 10.0).unwrap();
+            face_section(&b, [radius, 0.0, 5.0], 0.01, [0.0, 0.0, 3.0], [0.0, 0.0, 1.0], 1e-7)
+        })
+        .unwrap();
+        assert_eq!(got.len(), 1, "radius {radius:?}: {got:?}");
+        let p = samples(&got, 2000);
+        for q in p.iter().flatten() {
+            assert!(((q[0] * q[0] + q[1] * q[1]).sqrt() - radius).abs() < 1e-6 && (q[2] - 3.0).abs() < 1e-9, "radius {radius:?}: {q:?}");
+        }
+        let len = length(&p);
+        assert!((len - TAU * radius).abs() < 1e-4, "radius {radius:?}: {len} against {}", TAU * radius);
+    }
+}
+
 /// The plane x = 5 through the top of a 10 mm box: the line (5, 0, 10)-(5, 10, 10) across it.
 #[test]
 fn a_box_top_section_is_the_line_across_it() {

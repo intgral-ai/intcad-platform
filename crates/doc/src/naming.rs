@@ -1163,7 +1163,7 @@ fn roomiest(m: &Mesh, only: Option<usize>) -> Vec<Option<(f64, Vec3)>> {
 /// of a curved face lies inside it by its sag), as far as that stays well inside the triangle.
 fn spot(b: &ModelBody, index: usize, roomiest: Option<(f64, Vec3)>) -> Option<FaceSpot> {
     let (radius, centre) = roomiest?;
-    let surface = solidcraft_kernel::face_surface(&b.body, index);
+    let surface = solidcraft_kernel::face_surface_label(&b.body, index);
     let point = surface.and_then(|s| s.nearest(centre)).filter(|q| q.dist(centre) <= radius * 0.5).unwrap_or(centre);
     Some(FaceSpot { point, surface })
 }

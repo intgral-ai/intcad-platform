@@ -1,6 +1,7 @@
 //! 3D sketch curves from the model: curves projected onto faces (on their display meshes), the
 //! bodies and faces an intersection curve is taken on, and spun profiles.
 
+use solidcore_record::brep as b;
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
@@ -8,18 +9,216 @@ use solidcraft_sketch::LinkSource;
 
 use crate::eval::ModelState;
 
-/// The body of a body or face reference, and the face (its index in the body's face order) for a
-/// face reference: the face nearest its point, on the named body or else the nearest body.
-pub(crate) fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, Option<usize>)> {
+/// A whole body or the exact surface patch containing the picked face.
+pub(crate) fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, Option<Vec<usize>>)> {
     match src {
         LinkSource::Body { body } => Some((st.body(body)?, None)),
         LinkSource::Face { body, at } => {
             let b = st.body(body).or_else(|| st.bodies.iter().min_by(|x, y| dist_to(&x.mesh(), *at).total_cmp(&dist_to(&y.mesh(), *at))))?;
             let (f, _, _) = crate::project::nearest_face(&b.mesh(), *at)?;
-            Some((b, usize::try_from(f).ok()))
+            Some((b, Some(smooth_patch(&b.body, usize::try_from(f).ok()?))))
         }
         _ => None,
     }
+}
+
+/// A fitted spline's wall can have a face per span. Join those spans for intersection
+/// only when both exact surfaces meet tangentially; display seam flags do not decide.
+pub(crate) fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
+    use crate::kernel::{ContinuityTolerances, MIN_SAMPLES, SeamVerdict, seam_diagnostics};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let record = body.record();
+    if !record.faces.get(face).is_some_and(|f| matches!(f.surface, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. })) {
+        return vec![face];
+    }
+    let tolerances = ContinuityTolerances::default();
+    // A face used more than once has no unique shell orientation for this proof.
+    let mut shell_faces = vec![None; record.faces.len()];
+    for (shell, s) in record.shells.iter().enumerate() {
+        if let b::Shell::Faces { faces, .. } = s {
+            for f in faces {
+                if let Some(slot) = shell_faces.get_mut(f.face as usize) {
+                    *slot = Some(if slot.is_none() { Some((shell, f.forward)) } else { None });
+                }
+            }
+        }
+    }
+    let sides: BTreeMap<_, _> = record
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(i, edge)| {
+            let [a, b] = edge.uses.as_slice() else { return None };
+            let [ia, ib] = [a.face as usize, b.face as usize];
+            let (sa, fa) = shell_faces.get(ia).copied().flatten().flatten()?;
+            let (sb, fb) = shell_faces.get(ib).copied().flatten().flatten()?;
+            if ia == ib || sa != sb {
+                return None;
+            }
+            let ends = straight_edge_ends(edge)?;
+            let side = |use_ref: &b::EdgeUseRef, forward| {
+                let f = record.faces.get(use_ref.face as usize)?;
+                let b::Loop::Edges { edges } = f.loops.get(use_ref.r#loop as usize)? else { return None };
+                let e = edges.get(use_ref.position as usize)?;
+                // Do not grow into analytic faces through a separately stored NURBS form.
+                if e.edge as usize != i || f.nurbs.is_some() {
+                    return None;
+                }
+                Some((ruling_normals(&f.surface, &e.pcurve, edge.interval, ends, forward)?, e.forward == forward))
+            };
+            let ((na, along_a), (nb, along_b)) = (side(a, fa)?, side(b, fb)?);
+            (along_a != along_b && normals_in_cone(na, nb, tolerances.angle_deg)).then_some((i, [ia, ib]))
+        })
+        .collect();
+    if sides.is_empty() {
+        return vec![face];
+    }
+    let edges: Vec<_> = sides.keys().copied().collect();
+    let Ok(report) = seam_diagnostics(body, &edges, MIN_SAMPLES, tolerances) else { return vec![face] };
+    let mut adjacent = BTreeMap::<usize, Vec<usize>>::new();
+    for seam in
+        report.seams.iter().filter(|s| s.stations.len() == MIN_SAMPLES && matches!(s.verdict, SeamVerdict::Smooth | SeamVerdict::CurvatureJump))
+    {
+        if let Some([a, b]) = sides.get(&seam.edge) {
+            adjacent.entry(*a).or_default().push(*b);
+            adjacent.entry(*b).or_default().push(*a);
+        }
+    }
+    let mut patch = BTreeSet::from([face]);
+    let mut pending = vec![face];
+    while let Some(current) = pending.pop() {
+        for &next in adjacent.get(&current).into_iter().flatten() {
+            if patch.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    patch.into_iter().collect()
+}
+
+fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn linear_span(n: usize, knots: &[f64]) -> Option<[f64; 2]> {
+    match *knots {
+        [a, b, c, d] if n == 2 && a == b && c == d && (d - a).is_finite() && a < d => Some([a, d]),
+        _ => None,
+    }
+}
+
+fn straight_edge_ends(edge: &b::Edge) -> Option<[Vec3; 2]> {
+    match edge.parameters() {
+        b::Curve::Line { start, end } if edge.interval == [0., 1.] => Some([vec3(*start), vec3(*end)]),
+        b::Curve::Spline { knots, points } if linear_span(points.len(), knots)? == edge.interval => {
+            let &[a, b] = points.as_slice() else { return None };
+            Some([vec3(a), vec3(b)])
+        }
+        b::Curve::RationalSpline { knots, homogeneous } if linear_span(homogeneous.len(), knots)? == edge.interval => {
+            let &[a, b] = homogeneous.as_slice() else { return None };
+            let (a, b) = constant_weight_pair(a, b)?;
+            Some([a, b])
+        }
+        _ => None,
+    }
+}
+
+fn constant_weight_pair([ax, ay, az, w]: [f64; 4], [bx, by, bz, wb]: [f64; 4]) -> Option<(Vec3, Vec3)> {
+    (w == wb && w.is_finite() && w > 0.0).then(|| (Vec3::new(ax / w, ay / w, az / w), Vec3::new(bx / w, by / w, bz / w)))
+}
+
+/// Certify a full boundary use, not merely two projecting endpoints (which can be
+/// ambiguous on a folded surface). The clamped transverse boundary uses only its two
+/// outer control rows for the first derivative. Each row is affine along the ruling;
+/// constant weights along each of those rows preserve this, multiplying the transverse
+/// derivative by the same positive ratio at both ends. The unnormalized normal is
+/// therefore an affine combination of the two endpoint cross products up to scale.
+pub(crate) fn ruling_normals(surface: &b::Surface, pcurve: &b::Curve2, interval: [f64; 2], ends: [Vec3; 2], outward: bool) -> Option<[Vec3; 2]> {
+    let b::Curve2::Spline { knots, points } = pcurve else { return None };
+    let &[start, end] = points.as_slice() else { return None };
+    if linear_span(points.len(), knots)? != interval {
+        return None;
+    }
+    let along = if start[0] == end[0] && start[1] != end[1] {
+        1
+    } else if start[1] == end[1] && start[0] != end[0] {
+        0
+    } else {
+        return None;
+    };
+    let across = 1 - along;
+    let prove = |counts: [usize; 2], knots: [&[f64]; 2], at: &dyn Fn(usize, usize) -> Option<[f64; 4]>| {
+        let range = linear_span(counts[along], knots[along])?;
+        let reversed = if [start[along], end[along]] == range {
+            false
+        } else if [end[along], start[along]] == range {
+            true
+        } else {
+            return None;
+        };
+        let k = knots[across];
+        let n = counts[across];
+        let order = k.len().checked_sub(n)?;
+        if order < 2 || n < order {
+            return None;
+        }
+        let low = k[0];
+        let high = k[n];
+        if !low.is_finite() || !high.is_finite() || low >= high {
+            return None;
+        }
+        let (boundary, neighbor, high_side) = if start[across] == low && k[..order].iter().all(|&t| t == low) && k[order] > low {
+            (0, 1, false)
+        } else if start[across] == high && k[n..].iter().all(|&t| t == high) && k[n - 1] < high {
+            (n - 1, n - 2, true)
+        } else {
+            return None;
+        };
+        let pair = |i| {
+            if along == 0 { constant_weight_pair(at(0, i)?, at(1, i)?) } else { constant_weight_pair(at(i, 0)?, at(i, 1)?) }
+        };
+        let (a, b) = pair(boundary)?;
+        let (c, d) = pair(neighbor)?;
+        if ends != if reversed { [b, a] } else { [a, b] } {
+            return None;
+        }
+        let direction = |p: Vec3, q: Vec3| {
+            let d = q - p;
+            // Bound directional error from dividing out weights, subtracting and
+            // normalizing. Refuse poorly conditioned differences of large coordinates.
+            let error = 32. * f64::EPSILON * (p.len().max(q.len()) / d.len());
+            error.is_finite().then_some((d.normalized()?, error))
+        };
+        let (tangent, along_error) = direction(a, b)?;
+        // Convert inward-transverse × increasing-ruler to outward u × v.
+        let sign = if (along == 0) ^ high_side ^ !outward { -1. } else { 1. };
+        let normal = |start, end| {
+            let (transverse, across_error) = direction(start, end)?;
+            let x = transverse.cross(tangent);
+            // Near-parallel partials amplify rounding. Require the cross product
+            // to exceed the estimated vector error by four orders of magnitude.
+            (x.len() > 1e-6_f64.max(1e4 * (along_error + across_error))).then_some(x * sign)?.normalized()
+        };
+        Some([normal(a, c)?, normal(b, d)?])
+    };
+    match surface {
+        b::Surface::Spline { u_knots, v_knots, points } => prove([points.len(), points.first()?.len()], [u_knots, v_knots], &|u, v| {
+            let [x, y, z] = *points.get(u)?.get(v)?;
+            Some([x, y, z, 1.])
+        }),
+        b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            prove([homogeneous.len(), homogeneous.first()?.len()], [u_knots, v_knots], &|u, v| homogeneous.get(u)?.get(v).copied())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn normals_in_cone(a: [Vec3; 2], b: [Vec3; 2], angle_deg: f64) -> bool {
+    // A convex cone contains all positive blends of its rays, excluding zero here.
+    // Using a quarter of the G1 angle as its radius leaves room for rounding.
+    let limit = (angle_deg * 0.25).to_radians().cos();
+    a.into_iter().chain(b).all(|n| n.dot(a[0]) > limit)
 }
 
 fn dist_to(m: &Mesh, p: Vec3) -> f64 {

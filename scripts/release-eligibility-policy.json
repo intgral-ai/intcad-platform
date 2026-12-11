@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "policyVersion": "platform-native-regression-v3",
   "source": {
-    "revision": "bf8988db47105666e33d29a5fad32d4d95d857db",
-    "tree": "deec47961f6b3a7411ac508d4926ddf6be096fa2",
-    "lockSha256": "c70683b9fc8614bbefe38149b2047ee2aae4b49ec9493dfdcd12f8e60253d941"
+    "revision": "e8c576e144d40e69d2875eac7c4b4da5d28adede",
+    "tree": "2efa85c766d2f8210b43e6c76f1912c423da881c",
+    "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1"
   },
   "requiredCases": [
     {"suite": "solidcraft_engine [src/lib.rs]", "case": "cmd::file::tests::design_save_formats_reopen_and_preserve_atomic_backups"},
@@ -12,35 +12,35 @@
     {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir"}
   ],
   "inventoryRun": {
-    "id": 47555050287,
+    "id": 48630557862,
     "attempt": 1,
-    "controller": "744c1344058ff596fc44c728bc0ee8c1078b2ed4",
+    "controller": "16283df159c857a1def40b26ceadc5e5c0d9a7c9",
     "artifacts": {
-      "aarch64-apple-darwin": 15948551617,
-      "x86_64-pc-windows-msvc": 15948609849,
-      "x86_64-unknown-linux-gnu": 15947893405
+      "aarch64-apple-darwin": 16453421451,
+      "x86_64-pc-windows-msvc": 16452379112,
+      "x86_64-unknown-linux-gnu": 16450374196
     }
   },
   "dependencyContexts": {
-    "aarch64-apple-darwin": "d2e7037f9f867f447027824993ece0f9261237cf335ee0679db75eeedfcc8159",
-    "x86_64-pc-windows-msvc": "70ffdac84bae58e753b495657c7cfc3ef168ace48039312c3b155f38c43c6c37",
-    "x86_64-unknown-linux-gnu": "0bfb7e0e7a91aa9f651409156f989e4358170843f1862f114b50e156e7f3e162"
+    "aarch64-apple-darwin": "51de33c2ee34e398cffd0cc8715cbda0d185755ed122ddb24a89e05fb1de155b",
+    "x86_64-pc-windows-msvc": "f2e252dd8c1c3eeae06a2f7ce0446603699bbcb083ebc2a018f3f043701d8e9f",
+    "x86_64-unknown-linux-gnu": "a9131391cd2d0e9b63d9dda409d07f4953e2c20f5beba1325448623f41ae4b18"
   },
   "targets": {
     "aarch64-apple-darwin": {
-      "native-all": {"cases": 6746, "suites": 31, "sha256": "0eac47888674b3945a0966a97cc27a0c0e682f9057a2e0daa6c45accd2abee0e"},
+      "native-all": {"cases": 6855, "suites": 31, "sha256": "74937f4aaba9b97e13feceb9b76a5e74407c10ac7deee75ed69c6d3624e1c830"},
       "native-ignored": {"cases": 30, "suites": 31, "sha256": "bacc35fe2bf9dc3b463d67e2319643dcc5f45a9e09c342c7f65080539f638807"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
     },
     "x86_64-pc-windows-msvc": {
-      "native-all": {"cases": 6696, "suites": 31, "sha256": "3b37ce703bfd4a2252f8703666dae5a0d19bc3fb1d70ba390014bee5b420f531"},
+      "native-all": {"cases": 6804, "suites": 31, "sha256": "ff7172cd954db2c3f1fce2a4bfa2779aaffb676d436212b4a8df70851d74ea15"},
       "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "fe99a655075928d197571b8eafcb30f27a1fda38fdb4ecbaf673382891c4f645"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "fe99a655075928d197571b8eafcb30f27a1fda38fdb4ecbaf673382891c4f645"}
     },
     "x86_64-unknown-linux-gnu": {
-      "native-all": {"cases": 6756, "suites": 31, "sha256": "15f9ce0e2c9cd50a2aecb05a68a5b6ac0ec425fc4582b38ea2bdd01bd47ba456"},
+      "native-all": {"cases": 6865, "suites": 31, "sha256": "984af3df47ef58f78269ccb6f659b07ee596b23ff31146ee765355a7a675afc2"},
       "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
@@ -48,22 +48,22 @@
   },
   "selectionManifests": {
     "aarch64-apple-darwin": {
-      "compile-native.log": {"units": 218, "buildScripts": 26, "rustdoc": 0, "sha256": "5ae62372ef5794d9a833e71448fdcf63104b7e8448f726c56eeb9e3910a85944"},
-      "doc-all.log": {"units": 187, "buildScripts": 26, "rustdoc": 12, "sha256": "a4a3a7d5eb8acb087cc92077d414b3794ea01a9301dc534faff014bf4663bec5"},
-      "compile-supplement-boolean.log": {"units": 64, "buildScripts": 14, "rustdoc": 0, "sha256": "7f77acbb9c04bf0ec32b2b318a0f5afd1d387d6beeab2e460023ad99f8c8d54a"},
-      "compile-supplement-bounds.log": {"units": 178, "buildScripts": 26, "rustdoc": 0, "sha256": "148e46350385e50195ac54314bc4ae608e788375a0247fcf76cfbc6242f08134"}
+      "compile-native.log": {"units": 218, "buildScripts": 26, "rustdoc": 0, "sha256": "ffc99d63a4e550a9856f7e76f5e02573de5ba72049fc599d83f66f49a27b6499"},
+      "doc-all.log": {"units": 187, "buildScripts": 26, "rustdoc": 12, "sha256": "e50a60eb7f9d2924393d37aa8f2dbf12f19fa19a8559613436365c5284d16e38"},
+      "compile-supplement-boolean.log": {"units": 64, "buildScripts": 14, "rustdoc": 0, "sha256": "e8de55c21a9ca0668010f71c35bba572f584b9337fe251e7ffbb8fb8648bb503"},
+      "compile-supplement-bounds.log": {"units": 178, "buildScripts": 26, "rustdoc": 0, "sha256": "6786adab7c5a265cd475f08a4cc68620f53c3d27d23a73c7cb9d98e2ad3ed5e6"}
     },
     "x86_64-pc-windows-msvc": {
-      "compile-native.log": {"units": 211, "buildScripts": 22, "rustdoc": 0, "sha256": "8084139087ca2756cd27802c928123905e78848f013218c69702b6b061e5793f"},
-      "doc-all.log": {"units": 180, "buildScripts": 22, "rustdoc": 12, "sha256": "8d2b995e8c9c74a0b89c0daa9a2ecc0ed6f897dd895f529e95851e4a8789b998"},
-      "compile-supplement-boolean.log": {"units": 63, "buildScripts": 13, "rustdoc": 0, "sha256": "818c08a881dc5dd552209040e786402e780f846aaa166cf1dde7db3d555f5b11"},
-      "compile-supplement-bounds.log": {"units": 172, "buildScripts": 22, "rustdoc": 0, "sha256": "077aa4eb35a2e077001d35ef10ea5fee1ab0548ac6d55c5447d252e1ed8192af"}
+      "compile-native.log": {"units": 211, "buildScripts": 22, "rustdoc": 0, "sha256": "05c52157aef341d3b52cc36579e4d7eb9ab6dc7a0e09752911fce7c444ab77dd"},
+      "doc-all.log": {"units": 180, "buildScripts": 22, "rustdoc": 12, "sha256": "07bb45e32693f16f835def4f35fbcbe11801cf2b5db02a37a1827a1e8b7418de"},
+      "compile-supplement-boolean.log": {"units": 63, "buildScripts": 13, "rustdoc": 0, "sha256": "1568808aeabd4ba6d2b726ec7555ff08c0aedbcd9a66364de12e82327e678bc1"},
+      "compile-supplement-bounds.log": {"units": 172, "buildScripts": 22, "rustdoc": 0, "sha256": "e78a30b0b8971918f151029f6f9fd861a90b5297e9902aa34db9197a3d08df4c"}
     },
     "x86_64-unknown-linux-gnu": {
-      "compile-native.log": {"units": 209, "buildScripts": 23, "rustdoc": 0, "sha256": "881eece67c68f3f3ecf8a56cf0c63d7818ee399028f436114eff4918daae675a"},
-      "doc-all.log": {"units": 178, "buildScripts": 23, "rustdoc": 12, "sha256": "a21253eb1fb994e6084fdf6a996fad8d7b754e09cbc5d837f8666a89b70a0d6b"},
-      "compile-supplement-boolean.log": {"units": 65, "buildScripts": 14, "rustdoc": 0, "sha256": "644d649ac98caa3ce984c24a1fbbca9679a9b20ea68562ba44f7f10d92c5627d"},
-      "compile-supplement-bounds.log": {"units": 170, "buildScripts": 23, "rustdoc": 0, "sha256": "5752d5bd4e79a1c3cad96ac13f1b784bb2de361befd07c75dd845f7e7c7d9ba4"}
+      "compile-native.log": {"units": 209, "buildScripts": 23, "rustdoc": 0, "sha256": "2195e46e10d7effaca3bdfd31901f71b8e3d5b6de4ec522cc160940d236d1f37"},
+      "doc-all.log": {"units": 178, "buildScripts": 23, "rustdoc": 12, "sha256": "cd68f7b2fd1c2e24cca86e0ff222341e193a8fa7ac1c87d3466a4ef4282bc22a"},
+      "compile-supplement-boolean.log": {"units": 65, "buildScripts": 14, "rustdoc": 0, "sha256": "804c015fcee4b4eb8ad2fd5dc06ca0797034fb97e0060e504763fcd0754a0b40"},
+      "compile-supplement-bounds.log": {"units": 170, "buildScripts": 23, "rustdoc": 0, "sha256": "55b889cb3860e25beb34ab55c00cf141273b1ab9738b48fd5b48e65fbb56e224"}
     }
   },
   "ignored": [
