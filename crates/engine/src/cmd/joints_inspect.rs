@@ -41,7 +41,7 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
         .enumerate()
         .filter(|(_, l)| l.a == j.id || l.b == j.id)
         .map(|(i, l)| {
-            let mut v = link_json(s, st, l);
+            let mut v = link_json(s, st, i, l);
             v["index"] = json!(i);
             v["role"] = json!(if l.b == j.id { "driven" } else { "driver" });
             v
