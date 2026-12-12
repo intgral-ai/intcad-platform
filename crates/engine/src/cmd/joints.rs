@@ -767,7 +767,16 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
 /// and it does not move the placement it was picked through. A side on the sub-assembly's own body
 /// is in its definition too; the parts inside are placed through its first placement, so that side
 /// is found through the first placement as well.
-fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin) {
+///
+/// That holds only when both sides are in one placement: picked through the same placements, one
+/// given without a path on a part inside the placement the other is picked through, or one on the
+/// top-level placement's own body and the other on a part placed directly in it. Any other two
+/// sides inside one top-level placement are refused and nothing changes: through two placements of
+/// a sub-assembly nested in it, at different depths in it, or the outer component's own body or one
+/// of its parts against a face picked through a placement inside it. Saved without its path, a face
+/// picked through one placement of a shared sub-assembly would land on its first placement or on
+/// all of them, and one placement of a shared sub-assembly is not moved on its own.
+fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin, cmd: &str) -> Result<()> {
     let anchor = |o: &JointOrigin| match &o.snap {
         Snap::FaceCenter { path, .. } if !path.is_empty() => Some(o.occurrence),
         _ => None,
@@ -781,6 +790,32 @@ fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin) {
                 || s.doc.occurrences.iter().find(|x| x.id == o.occurrence).is_some_and(|x| s.doc.inside_component(x.parent, component_of(s, top)))
         }
     };
+    // The placements a side inside `top` reaches its face through: its path without its part, or
+    // `top` alone for its own body. `None` for a part given without a path.
+    let through = |o: &JointOrigin, top: u64| match &o.snap {
+        Snap::FaceCenter { path, .. } if path.len() > 1 => path.split_last().map(|(_, placements)| placements.to_vec()),
+        Snap::FaceCenter { path, .. } if !path.is_empty() => Some(vec![top]),
+        _ => (o.occurrence == top).then(|| vec![top]),
+    };
+    // Saved on its part, a side picked through a path below `top` keeps its place only when the
+    // other side is in the same placement: reached through the same placements (`top`'s own body
+    // when the part is placed directly in `top`), or a part inside it given without a path.
+    let fits = |side: &JointOrigin, other: &JointOrigin, top: u64| {
+        if !matches!(&side.snap, Snap::FaceCenter { path, .. } if path.len() > 1) {
+            return true;
+        }
+        match (through(side, top), through(other, top)) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            (Some(mine), None) => mine.last().is_some_and(|&placement| {
+                s.doc
+                    .occurrences
+                    .iter()
+                    .find(|x| x.id == other.occurrence)
+                    .is_some_and(|x| s.doc.inside_component(x.parent, component_of(s, placement)))
+            }),
+            (None, _) => true,
+        }
+    };
     let to_leaf = |o: &mut JointOrigin| {
         if let Snap::FaceCenter { path, .. } = &mut o.snap
             && let Some(leaf) = path.last().copied()
@@ -791,6 +826,26 @@ fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin) {
     };
     let (top_a, top_b) = (anchor(a), anchor(b));
     let (inside_a, inside_b) = (top_a.is_some_and(|top| within(b, top)), top_b.is_some_and(|top| within(a, top)));
+    if (inside_a && top_a.is_some_and(|top| !fits(a, b, top))) || (inside_b && top_b.is_some_and(|top| !fits(b, a, top))) {
+        let top = top_a.or(top_b).unwrap_or_default();
+        let label = |o: &JointOrigin| match &o.snap {
+            Snap::FaceCenter { path, .. } if path.len() > 1 => path.iter().map(|id| occurrence_name(s, *id)).collect::<Vec<_>>().join("/"),
+            Snap::FaceCenter { path, .. } if !path.is_empty() => format!("{} (own body)", occurrence_name(s, top)),
+            _ if o.occurrence == top => format!("{} (own body)", occurrence_name(s, top)),
+            _ => format!("{} (without a path)", occurrence_name(s, o.occurrence)),
+        };
+        let (a, b, top) = (label(a), label(b), occurrence_name(s, top));
+        return Err(bad(
+            cmd,
+            format!(
+                "{a} and {b} are both inside {top} but not in one placement in it. A mate there is saved inside a definition, without \
+                 paths, so the faces must be picked through the same placements, or one given without a path must be on a part inside \
+                 the placement the other is picked through, or one must be on {top}'s own body and the other on a part placed directly \
+                 in it; otherwise a face picked through one placement of a shared sub-assembly would land on its first placement, or on \
+                 all of them. Give both faces by name to find each through its components' first placements"
+            ),
+        ));
+    }
     if inside_a {
         to_leaf(a);
     }
@@ -808,6 +863,7 @@ fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin) {
             }
         }
     }
+    Ok(())
 }
 
 /// A joint's two origins on different occurrences (joint.create and joint.edit). Several parts as
@@ -1032,7 +1088,7 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_param(p, cmd)?;
     let mut a = origin_param(s, p.get("a"), cmd)?;
     let mut b = origin_param(s, p.get("b"), cmd)?;
-    internal_sides(s, &mut a, &mut b);
+    internal_sides(s, &mut a, &mut b, cmd)?;
     let id = s.doc_mut().allocate_id()?;
     let name = new_joint_name(s, p);
     let offset = match p.get("offset") {
@@ -1757,7 +1813,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if sides {
         let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
         let (mut new_a, mut new_b) = (a.clone().unwrap_or_else(|| j.a.clone()), b.clone().unwrap_or_else(|| j.b.clone()));
-        internal_sides(s, &mut new_a, &mut new_b);
+        internal_sides(s, &mut new_a, &mut new_b, cmd)?;
         check_sides(&new_a, &new_b, cmd)?;
         if a.is_some() || new_a != j.a {
             a = Some(new_a);

@@ -306,6 +306,146 @@ fn a_part_mated_to_its_subassemblys_own_body_through_either_placement_sits_on_it
     }
 }
 
+/// Cabinet, placed once, with a body of its own above the rest, holds Base and Subassembly twice
+/// (the second moved +100 in X); Subassembly holds Plate and Pin. Returns the session, Cabinet's
+/// placement, Subassembly's two placements, and the Plate, Pin and Base occurrences.
+fn nested_cabinet() -> (Session, u64, [u64; 2], u64, u64, u64) {
+    let mut s = Session::default();
+    let cabinet = run(&mut s, "component.create", json!({"name": "Cabinet"}));
+    let top = cabinet["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 3, "corner": [0, 0, 20]}));
+    let sub = run(&mut s, "component.create", json!({"name": "Subassembly", "parent": cabinet["component"]}));
+    let first = sub["occurrence"].as_u64().unwrap();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": sub["component"]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [9, 4, 10]}));
+    let base = run(&mut s, "component.create", json!({"name": "Base", "parent": cabinet["component"]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 2, "corner": [0, 0, -10]}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": sub["component"], "parent": cabinet["component"], "translate": [100, 0, 0]}))
+        ["occurrence"]
+        .as_u64()
+        .unwrap();
+    (s, top, [first, second], plate, pin, base)
+}
+
+/// The world point of `local` (the coordinates of the part `path` ends at) in that placement.
+fn world_at(s: &Session, path: &[u64], local: [f64; 3]) -> [f64; 3] {
+    let (_, at) = s.doc.path_placement(path).unwrap();
+    let p = solidcraft_doc::apply_point(&at, Vec3::new(local[0], local[1], local[2]));
+    [p.x, p.y, p.z]
+}
+
+/// A mate across two placements of a sub-assembly nested in one top-level placement would have to
+/// move one placement of the shared sub-assembly on its own. It is refused, saying why, and the
+/// design is unchanged: it does not become a mate inside the sub-assembly that both placements
+/// carry. So is a mate from the outer component's own body (given by its placement or by its path),
+/// or from one of its own parts by name, to a face picked through a placement of the sub-assembly
+/// inside it, even through the first placement: those faces are at different depths.
+#[test]
+fn a_mate_across_two_placements_of_a_nested_subassembly_is_refused() {
+    let (mut probe, ..) = nested_cabinet();
+    let base_top = face_name(&mut probe, "Base", Vec3::new(10.0, 5.0, -8.0));
+    assert!(!base_top.is_empty());
+    let mut made = Vec::new();
+    for (how, plate_through) in [
+        ("pin and plate through two placements", 1),
+        ("the cabinet's body and a plate through a placement", 1),
+        ("the cabinet's body by path and a plate through a placement", 1),
+        ("a cabinet part by name and a plate through a placement", 1),
+        ("the cabinet's body and a plate through the first placement", 0),
+    ] {
+        let (mut s, top, placements, plate, pin, base) = nested_cabinet();
+        let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap();
+        let (pin_path, plate_path) = ([top, placements[0], pin], [top, placements[plate_through], plate]);
+        let plate_top = json!({"path": plate_path, "face": world_at(&s, &plate_path, [10.0, 5.0, 4.0])});
+        let own_body = format!("{} (own body)", name(top));
+        let (a, a_label) = match how {
+            "pin and plate through two placements" => {
+                (json!({"path": pin_path, "face": world_at(&s, &pin_path, [10.0, 5.0, 10.0])}), pin_path.map(name).join("/"))
+            }
+            "a cabinet part by name and a plate through a placement" => {
+                (json!({"occurrence": base, "face": base_top}), format!("{} (without a path)", name(base)))
+            }
+            _ if how.contains("by path") => (json!({"path": [top], "face": [10, 5, 20]}), own_body),
+            _ => (json!({"occurrence": top, "face": [10, 5, 20]}), own_body),
+        };
+        let b_label = plate_path.map(name).join("/");
+        let before = s.doc.clone();
+        match s.execute("joint.create", &json!({"name": "Across", "type": "rigid", "flip": true, "a": a, "b": plate_top})) {
+            Ok(reply) => {
+                let joint = run(&mut s, "joint.inspect", json!({"joint": "Across"}));
+                made.push(format!("{how}: made {reply}, {joint}"));
+            }
+            Err(e) => {
+                let error = e.to_string();
+                assert!(error.contains("not in one placement"), "{how}: {error}");
+                assert!(error.contains(&format!("{a_label} and {b_label}")), "{how}: {a_label} and {b_label}: {error}");
+                assert_eq!(s.doc, before, "{how}: refused ({error}) but changed the design");
+            }
+        }
+    }
+    assert!(made.is_empty(), "made instead of refused:\n{}", made.join("\n"));
+}
+
+/// Both faces picked through one placement of a sub-assembly nested in Cabinet, through either
+/// placement, or one by name, still make a mate inside the sub-assembly that both placements
+/// carry, and so does editing one side to a face picked through the other placement. Editing both
+/// sides onto two placements is refused and changes nothing.
+#[test]
+fn a_mate_inside_one_placement_of_a_nested_subassembly_holds_in_both_placements() {
+    let (mut probe, ..) = nested_cabinet();
+    let pin_bottom = face_name(&mut probe, "Pin", Vec3::new(10.0, 5.0, 10.0));
+    assert!(!pin_bottom.is_empty());
+    for (how, through, by_name) in
+        [("through the first placement", 0, false), ("through the second placement", 1, false), ("by name and through the second placement", 1, true)]
+    {
+        let (mut s, top, placements, plate, pin, _) = nested_cabinet();
+        let (pin_path, plate_path) = ([top, placements[through], pin], [top, placements[through], plate]);
+        let a = match by_name {
+            true => json!({"occurrence": pin, "face": pin_bottom}),
+            false => json!({"path": pin_path, "face": world_at(&s, &pin_path, [10.0, 5.0, 10.0])}),
+        };
+        let b = json!({"path": plate_path, "face": world_at(&s, &plate_path, [10.0, 5.0, 4.0])});
+        let made = s.execute("joint.create", &json!({"name": "Seat", "type": "rigid", "flip": true, "a": a, "b": b}));
+        let made = made.unwrap_or_else(|e| panic!("{how}: {e}"));
+        assert_eq!(made["conflicts"], json!([]), "{how}: {made}");
+        assert_eq!(made["errors"], json!([]), "{how}: {made}");
+        let joint = &run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0];
+        for (side, leaf) in [("a", pin), ("b", plate)] {
+            assert_eq!(joint[side]["occurrence"], leaf, "{how}: {joint}");
+            assert_eq!(joint[side]["resolves"], true, "{how}: {joint}");
+            assert!(joint[side]["snap"]["path"].as_array().is_none_or(Vec::is_empty), "{how}: {joint}");
+        }
+        // The pin sits on the plate in both placements.
+        for placement in placements {
+            let bottom = world_at(&s, &[top, placement, pin], [10.0, 5.0, 10.0]);
+            let plate_top = world_at(&s, &[top, placement, plate], [10.0, 5.0, 4.0]);
+            assert!(near(Vec3::new(bottom[0], bottom[1], bottom[2]), Vec3::new(plate_top[0], plate_top[1], plate_top[2])), "{how}: {placement}");
+        }
+        // The pin's saved side is on its part, as a face by name is, so the plate picked again
+        // through the other placement keeps the mate inside the sub-assembly.
+        let other = [top, placements[1 - through], plate];
+        let edited = s.execute("joint.edit", &json!({"joint": "Seat", "b": {"path": other, "face": world_at(&s, &other, [10.0, 5.0, 4.0])}}));
+        assert!(edited.is_ok(), "{how}: {edited:?}");
+        let joint = &run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0];
+        assert_eq!(joint["b"]["occurrence"], plate, "{how}: {joint}");
+        assert!(joint["b"]["snap"]["path"].as_array().is_none_or(Vec::is_empty), "{how}: {joint}");
+        let (pin_path, plate_path) = ([top, placements[0], pin], [top, placements[1], plate]);
+        let before = s.doc.clone();
+        let error = s
+            .execute(
+                "joint.edit",
+                &json!({"joint": "Seat",
+                        "a": {"path": pin_path, "face": world_at(&s, &pin_path, [10.0, 5.0, 10.0])},
+                        "b": {"path": plate_path, "face": world_at(&s, &plate_path, [10.0, 5.0, 4.0])}}),
+            )
+            .map_or_else(|e| e.to_string(), |made| panic!("{how}: the edit onto two placements was made: {made}"));
+        assert!(error.contains("not in one placement"), "{how}: {error}");
+        assert_eq!(s.doc, before, "{how}");
+    }
+}
+
 #[test]
 fn nested_face_mate_keeps_the_selected_parent_and_full_path_after_reopen() {
     let mut s = Session::default();
