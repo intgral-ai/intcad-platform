@@ -131,7 +131,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         name: "Pivot".into(),
         kind: JointKind::Revolute,
         a: JointOrigin { occurrence: 0, snap: Snap::Frame { origin: pick, z: Vec3::Z, x: Some(Vec3::X) } },
-        b: JointOrigin { occurrence, snap: Snap::FaceCenter { pick, face: None, x: Some(XRef::Dir(Vec3::X)) } },
+        b: JointOrigin { occurrence, snap: Snap::FaceCenter { pick, path: Vec::new(), face: None, x: Some(XRef::Dir(Vec3::X)) } },
         values: vec![0.0],
         limits: Vec::new(),
         flip: true,
@@ -145,7 +145,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
     let snapshot = model.clone();
     let work = counted(|| {
         for name in [None, Some(face)] {
-            doc.assembly.joints[0].b.snap = Snap::FaceCenter { pick, face: name, x: Some(XRef::Dir(Vec3::X)) };
+            doc.assembly.joints[0].b.snap = Snap::FaceCenter { pick, path: Vec::new(), face: name, x: Some(XRef::Dir(Vec3::X)) };
             for k in 0..145 {
                 let angle = (k as f64 * 2.5).to_radians();
                 doc.assembly.joints[0].values[0] = angle;
@@ -179,7 +179,7 @@ fn joint_face_measurements_never_follow_a_replaced_body_or_stale_offset() {
     let mut doc = Document::new("replaced joint geometry");
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
-    let origin = JointOrigin { occurrence: 0, snap: Snap::FaceCenter { pick: Vec3::new(0.0, 0.0, 10.0), face: None, x: None } };
+    let origin = JointOrigin { occurrence: 0, snap: Snap::FaceCenter { pick: Vec3::new(0.0, 0.0, 10.0), path: Vec::new(), face: None, x: None } };
     let work = counted(|| {
         joints::resolve_origin(&doc, &state, &origin).unwrap();
     });

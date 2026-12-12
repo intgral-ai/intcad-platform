@@ -37,13 +37,7 @@ fn gone(name: &str) -> DocError {
 /// the nearest of the faces the name finds is taken. Only the component's own bodies: the parts of one STEP import share their face names, and another
 /// part's face of that name can lie nearer the pick than this part's own.
 pub(super) fn named_face<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Vec3, name: &str) -> Result<NamedFace<'a>> {
-    let own = component_bodies(doc, st, component).into_iter().filter_map(|body| {
-        let offset = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
-        let (face, at) = crate::naming::face_on_body(body, name, apply_point(&mat_inverse(&offset)?, pick))?;
-        let point = apply_point(&offset, at);
-        Some((point.dist(pick), NamedFace { body, face, point, offset }))
-    });
-    if let Some((_, nf)) = own.min_by(|(a, _), (b, _)| a.total_cmp(b)) {
+    if let Some(nf) = named_face_on_component(doc, st, component, pick, name) {
         return Ok(nf);
     }
     // On none of them (the face's body has gone to another component since): wherever the name
@@ -56,6 +50,20 @@ pub(super) fn named_face<'a>(doc: &Document, st: &'a ModelState, component: u64,
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset })
+}
+
+/// A path-bound origin can only resolve on the component reached by its path.
+pub(super) fn named_face_on_component<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Vec3, name: &str) -> Option<NamedFace<'a>> {
+    component_bodies(doc, st, component)
+        .into_iter()
+        .filter_map(|body| {
+            let offset = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
+            let (face, at) = crate::naming::face_on_body(body, name, apply_point(&mat_inverse(&offset)?, pick))?;
+            let point = apply_point(&offset, at);
+            Some((point.dist(pick), NamedFace { body, face, point, offset }))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, nf)| nf)
 }
 
 impl NamedFace<'_> {
@@ -265,12 +273,16 @@ fn end_named(b: &ModelBody, face: usize, own: &CylinderFace, name: &str) -> Opti
 
 /// The x axis an x reference gives a frame at `o` (of `component`) with axis `z` (`None`: no
 /// reference).
-pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<&XRef>, o: Vec3) -> Result<Option<Vec3>> {
+pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<&XRef>, o: Vec3, local_only: bool) -> Result<Option<Vec3>> {
     Ok(match x {
         None => None,
         Some(XRef::Dir(d)) => Some(*d),
         Some(XRef::Face { face, pick }) => {
-            let nf = named_face(doc, st, component, pick.unwrap_or(o), face)?;
+            let nf = if local_only {
+                named_face_on_component(doc, st, component, pick.unwrap_or(o), face).ok_or_else(|| gone(face))?
+            } else {
+                named_face(doc, st, component, pick.unwrap_or(o), face)?
+            };
             if let Some((_, n)) = nf.plane()? {
                 Some(n)
             } else if let Some(c) = nf.cylinder() {
@@ -387,7 +399,17 @@ pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -
 /// it belongs to and a point on it in that component's coordinates, for a joint origin given by
 /// a face's name. `Err` says why there is no one such face.
 pub fn named_face_spot(doc: &Document, st: &ModelState, body: Option<&str>, name: &str) -> std::result::Result<(u64, Vec3), String> {
-    let hit = crate::name_lookup::locate_one(st, body, name)?;
+    named_face_spot_in(doc, st, body, name, None)
+}
+
+pub fn named_face_spot_in(
+    doc: &Document,
+    st: &ModelState,
+    body: Option<&str>,
+    name: &str,
+    component: Option<u64>,
+) -> std::result::Result<(u64, Vec3), String> {
+    let hit = crate::name_lookup::locate_one_filtered(st, body, name, |b| component.is_none_or(|c| doc.model_body_component(b) == c))?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
     let spot = crate::naming::face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
     let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);

@@ -617,8 +617,12 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 /// pieces of a split face, or the same face on several bodies): a command that takes a face by
 /// its name has no point to tell the pieces apart by.
 pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<FaceHit, String> {
+    locate_one_filtered(st, body, name, |_| true)
+}
+
+pub(crate) fn locate_one_filtered(st: &ModelState, body: Option<&str>, name: &str, include: impl Fn(&ModelBody) -> bool) -> Result<FaceHit, String> {
     if let Some(n) = body
-        && !st.bodies.iter().any(|b| b.name == n)
+        && !st.bodies.iter().any(|b| b.name == n && include(b))
     {
         return Err(format!("no body `{n}`"));
     }
@@ -626,13 +630,15 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
         if body.is_some_and(|n| n != sheet_body) {
             return Err(format!("`{name}` is a face of `{sheet_body}`"));
         }
-        return sheet_locate(st, name, Vec3::ZERO).map_err(|miss| match miss {
-            Miss::Gone => format!("no face is named `{name}` (`model.faces` lists the names)"),
-            Miss::Several => format!("`{name}` names more than one face (pieces of a split face): give the name of one piece"),
-        });
+        return sheet_locate(st, name, Vec3::ZERO)
+            .and_then(|hit| if st.bodies.get(hit.body).is_some_and(&include) { Ok(hit) } else { Err(Miss::Gone) })
+            .map_err(|miss| match miss {
+                Miss::Gone => format!("no face is named `{name}` (`model.faces` lists the names)"),
+                Miss::Several => format!("`{name}` names more than one face (pieces of a split face): give the name of one piece"),
+            });
     }
     let bodies: Vec<(usize, &ModelBody)> =
-        st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|n| b.name == n)).collect();
+        st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|n| b.name == n) && include(b)).collect();
     // As [`locate_face`]: the names of several bodies are worked out on all cores first.
     if bodies.len() > 1 && legacy_name(name).is_none() {
         naming::warm_names(bodies.iter().map(|(_, b)| *b));

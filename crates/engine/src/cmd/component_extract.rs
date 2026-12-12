@@ -24,6 +24,15 @@ use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.extract";
 
+/// The placements a joint origin is on: every one along a face's occurrence path (picked through
+/// a sub-assembly), else its own.
+fn placements_of(o: &solidcraft_doc::joints::JointOrigin) -> &[u64] {
+    match &o.snap {
+        solidcraft_doc::joints::Snap::FaceCenter { path, .. } if !path.is_empty() => path.as_slice(),
+        _ => std::slice::from_ref(&o.occurrence),
+    }
+}
+
 /// Drop the placements down to and including the extracted component's own from `path`, so it
 /// starts at the new design's root.
 fn local_path(path: &mut Vec<u64>, own: &BTreeSet<u64>) {
@@ -151,7 +160,11 @@ fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTre
         }
     };
     let fix = |o: &mut JointOrigin| {
-        if own.contains(&o.occurrence) {
+        let occurrence = match &o.snap {
+            Snap::FaceCenter { path, .. } => path.last().copied().unwrap_or(o.occurrence),
+            _ => o.occurrence,
+        };
+        if own.contains(&occurrence) {
             let near = match &o.snap {
                 Snap::FaceCenter { pick, .. } | Snap::CircleCenter { pick, .. } | Snap::Edge { pick, .. } => *pick,
                 _ => Vec3::ZERO,
@@ -258,8 +271,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         occurrences.insert(*single, 0);
     }
     if let Some(j) = source.assembly.joints.iter().find(|j| {
-        (inner.contains(&j.a.occurrence) || inner.contains(&j.b.occurrence))
-            && !(occurrences.contains_key(&j.a.occurrence) && occurrences.contains_key(&j.b.occurrence))
+        let on = || placements_of(&j.a).iter().chain(placements_of(&j.b));
+        on().any(|o| inner.contains(o)) && !on().all(|o| occurrences.contains_key(o))
     }) {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
@@ -366,12 +379,12 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     // Joints from the component to the rest of the design stay here, so they are not copied
     let mut scope = Document { assembly: source.assembly.clone(), ..Document::default() };
     let mapped = |o: &u64| sc.occurrences.contains_key(o);
-    scope.assembly.joints.retain(|j| mapped(&j.a.occurrence) && mapped(&j.b.occurrence));
-    scope.assembly.origins.retain(|o| mapped(&o.origin.occurrence));
+    scope.assembly.joints.retain(|j| placements_of(&j.a).iter().chain(placements_of(&j.b)).all(mapped));
+    scope.assembly.origins.retain(|o| placements_of(&o.origin).iter().all(mapped));
     scope.assembly.contact_sets.retain(|c| c.occurrences.iter().all(mapped));
     scope.assembly.exploded.retain(|v| v.moves.iter().all(|(o, _)| mapped(o)));
     let (mut notices, joints) =
-        super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &sc.occurrences, &features, &body_map)?;
+        super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &sc.occurrences, &features, &body_map, &[])?;
     // Extracted joints receive new ids. References to joints outside the extracted part go away.
     for group in &mut part.timeline_groups {
         group.joints = group.joints.iter().filter_map(|id| joints.get(id).copied()).collect();
@@ -430,7 +443,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
             .is_none_or(|(c, folder)| !children.contains(&c) && (c != comp || folder == "bodies"))
     });
     let a = &mut d.assembly;
-    a.joints.retain(|j| !inner.contains(&j.a.occurrence) && !inner.contains(&j.b.occurrence));
+    a.joints.retain(|j| !placements_of(&j.a).iter().chain(placements_of(&j.b)).any(|o| inner.contains(o)));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
     a.studies.retain(|study| study.keys.iter().all(|k| joints.contains(&k.joint)));
@@ -1060,6 +1073,128 @@ mod tests {
         assert_eq!(s.doc.components.len(), components - 1);
         assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.id).collect::<Vec<_>>(), [plate_occ]);
         assert_eq!(shapes(&s), shapes_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A grounded Base, and Sub (placed once) holding Plate, moved inside it: Plate's top face's
+    /// centre is at (20, 5, 4). Base, Sub and Plate's placements.
+    fn sub_with_plate() -> (Session, u64, u64, u64) {
+        let mut s = Session::default();
+        let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "corner": [0, -10, -10], "body_name": "BaseBody"}));
+        let sub = run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "grounded": false}));
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "parent": sub["component"], "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0], "body_name": "PlateBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": plate["occurrence"], "translate": [10, 0, 0]}));
+        (s, base, sub["occurrence"].as_u64().unwrap(), plate["occurrence"].as_u64().unwrap())
+    }
+
+    /// Plate's top face as a joint side: on Plate itself, or picked through Sub's placement.
+    fn plate_top(through_sub: bool, sub: u64, plate: u64) -> Value {
+        if through_sub { json!({"path": [sub, plate], "face": [20, 5, 4]}) } else { json!({"occurrence": plate, "face": [20, 5, 4]}) }
+    }
+
+    /// Seat: a joint from Base's top to Plate's top face.
+    fn seat(s: &mut Session, base: u64, plate_side: Value) {
+        run(
+            s,
+            "joint.create",
+            json!({"name": "Seat", "type": "revolute", "flip": true, "a": {"occurrence": base, "point": [20, 5, -8]}, "b": plate_side}),
+        );
+    }
+
+    /// A joint from outside to a part inside the extracted component would lose its face, whether
+    /// it is on the part or on a face picked through the component's placement: extract refuses,
+    /// naming the joint, and changes nothing.
+    #[test]
+    fn extract_refuses_a_joint_to_a_part_inside_it_on_the_part_or_through_its_placement() {
+        let dir = folder("face-path");
+        let file = dir.join("sub.solidcraft");
+        for through_sub in [false, true] {
+            let (mut s, base, sub, plate) = sub_with_plate();
+            seat(&mut s, base, plate_top(through_sub, sub, plate));
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let err = match s.execute("component.extract", &json!({"component": "Sub", "path": file})) {
+                Ok(out) => panic!("through Sub: {through_sub}: extract went ahead and left Seat behind: {out}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("Seat"), "through Sub: {through_sub}: {err}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "through Sub: {through_sub}");
+            assert!(!file.exists(), "through Sub: {through_sub}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Extracting the part a face picked through a sub-assembly lies on keeps the joint on that
+    /// face: every placement on the path stays, and the face is named on the linked bodies.
+    #[test]
+    fn extract_of_the_part_at_the_end_of_a_face_path_keeps_the_joint_on_its_face() {
+        let dir = folder("face-path-part");
+        let (mut s, base, sub, plate) = sub_with_plate();
+        seat(&mut s, base, plate_top(true, sub, plate));
+        let seat_b = |s: &mut Session| run(s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0]["b"].clone();
+        let at = |side: &Value| [0, 1, 2].map(|i| side["frame"]["origin"][i].as_f64().unwrap());
+        let was = seat_b(&mut s);
+        assert_eq!(was["resolves"], true, "{was}");
+        let out = run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        let now = seat_b(&mut s);
+        assert_eq!(now["resolves"], true, "{now}");
+        assert_eq!(now["occurrence_path"], json!([sub, plate]), "{now}");
+        assert!(at(&now).iter().zip(at(&was)).all(|(a, b)| (a - b).abs() < 1e-6), "{now} vs {was}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same for Replace with Link: a joint from outside to a part inside the replaced
+    /// component, on the part or through the component's placement, is refused, naming it, and
+    /// nothing changes.
+    #[test]
+    fn replace_with_link_refuses_a_joint_to_a_part_inside_it_on_the_part_or_through_its_placement() {
+        let dir = folder("face-path-link");
+        let file = dir.join("sub.solidcraft");
+        // The same Sub, extracted elsewhere before any joint reaches into it.
+        let (mut other, ..) = sub_with_plate();
+        run(&mut other, "component.extract", json!({"component": "Sub", "path": file}));
+        for through_sub in [false, true] {
+            let (mut s, base, sub, plate) = sub_with_plate();
+            seat(&mut s, base, plate_top(through_sub, sub, plate));
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let err = match s.execute("component.replace_with_link", &json!({"component": "Sub", "path": file})) {
+                Ok(out) => panic!("through Sub: {through_sub}: Replace with Link went ahead and left Seat behind: {out}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("Seat"), "through Sub: {through_sub}: {err}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "through Sub: {through_sub}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A named origin on Plate's face picked through Sub goes with Sub into its own design, where
+    /// Sub is the root: its path starts at the root (occurrence 0), and it stays on Plate's face,
+    /// now in the new design's coordinates.
+    #[test]
+    fn a_named_origin_picked_through_the_extracted_component_starts_at_the_new_designs_root() {
+        fn top(s: &Session) -> (solidcraft_doc::joints::JointOrigin, [f64; 3]) {
+            let origin = s.doc.assembly.origins.iter().find(|o| o.name == "Top").map(|o| o.origin.clone()).unwrap();
+            let m = s.doc.origin_world(&s.model.state(), &origin).unwrap();
+            (origin, [m[3][0], m[3][1], m[3][2]])
+        }
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+        let dir = folder("face-path-root");
+        let file = dir.join("sub.solidcraft");
+        let (mut s, _, sub, plate) = sub_with_plate();
+        run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [0, 50, 0]}));
+        run(&mut s, "joint.origin", json!({"name": "Top", "path": [sub, plate], "face": [20, 55, 4]}));
+        assert!(near(top(&s).1, [20.0, 55.0, 4.0]), "{:?}", top(&s));
+        run(&mut s, "component.extract", json!({"component": "Sub", "path": file}));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        let (origin, world) = top(&part);
+        assert_eq!(origin.occurrence, 0, "{origin:?}");
+        assert!(matches!(&origin.snap, solidcraft_doc::joints::Snap::FaceCenter { path, .. } if path == &[0, plate]), "{origin:?}");
+        assert!(near(world, [20.0, 5.0, 4.0]), "{world:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

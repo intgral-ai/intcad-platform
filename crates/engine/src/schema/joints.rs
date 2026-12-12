@@ -30,7 +30,7 @@ impl JsonSchema for JointOriginParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A joint origin, as joint.create takes a side: a joint origin's name, or an object with occurrence and face, circle, edge or point (world coordinates, or a face's name), with z?, x?, end?, on?, corner?, or with a frame {origin, z, x?}.",
+            "description": "A joint origin, as joint.create takes a side: a joint origin's name, or an object with occurrence and face, circle, edge or point (world coordinates, or a face's name), with z?, x?, end?, on?, corner?, or with a frame {origin, z, x?}. A planar face can supply path (occurrence IDs from root to the picked face); the first placement is the rigid joint endpoint.",
             "anyOf": [
                 {"type": "string", "minLength": 1},
                 {"type": "object"}

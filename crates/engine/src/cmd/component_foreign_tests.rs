@@ -133,3 +133,61 @@ fn a_component_bodies_were_moved_into_pastes_into_another_design() {
     // The body moved in from outside comes as an imported body.
     assert!(s.doc.find_feature("BodyImport1").is_some_and(|f| f.component == new));
 }
+
+/// A sub-assembly copied in another design, pasted into a component placed inside another, comes
+/// as Paste New under a parent brings it: a named origin on a face picked through it is rebased
+/// onto the target's placement and stays on the pasted face; a joint inside it on such a face is
+/// refused, naming it, and the design is left as it was.
+#[test]
+fn a_subassembly_from_another_design_pastes_into_a_nested_component_with_its_face_paths() {
+    let bracket = |with_joint: bool| {
+        let mut source = design("Bracket");
+        let sub = run(&mut source, "component.create", json!({"name": "Subassembly"}));
+        let plate = run(&mut source, "component.create", json!({"name": "Plate", "parent": sub["component"]}));
+        run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 4, "corner": [0, 0, 0]}));
+        run(&mut source, "occurrence.move", json!({"occurrence": plate["occurrence"], "translate": [10, 0, 0]}));
+        let pin = run(&mut source, "component.create", json!({"name": "Pin", "parent": sub["component"]}));
+        run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [19, 4, 4]}));
+        let through = json!({"path": [sub["occurrence"], plate["occurrence"]], "face": [20, 5, 4]});
+        let mut named = through.clone();
+        named["name"] = json!("Plate top");
+        run(&mut source, "joint.origin", named);
+        if with_joint {
+            run(
+                &mut source,
+                "joint.as_built",
+                json!({"name": "Pin on plate", "type": "revolute", "a": sub["occurrence"], "b": pin["occurrence"], "at": through}),
+            );
+        }
+        let at = sub["occurrence"].as_u64().unwrap();
+        copied(&source, vec![at])
+    };
+    let mut s = design("Frame");
+    let cabinet = run(&mut s, "component.create", json!({"name": "Cabinet", "grounded": false}));
+    let container = run(&mut s, "component.create", json!({"name": "Container", "parent": cabinet["component"]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": cabinet["occurrence"], "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": container["occurrence"], "translate": [0, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let into = json!({"component": container["component"]});
+
+    s.foreign_copy = bracket(true);
+    let saved = s.doc.to_json();
+    let error = s.execute("component.paste_from_design", &into).unwrap_err().to_string();
+    assert!(error.contains("Pin on plate") && error.contains("top level"), "{error}");
+    assert_eq!(s.doc.to_json(), saved);
+
+    s.foreign_copy = bracket(false);
+    let out = run(&mut s, "component.paste_from_design", into);
+    let pasted: Vec<u64> = serde_json::from_value(out["paths"][0].clone()).unwrap();
+    assert_eq!(pasted[..2], [cabinet["occurrence"].as_u64().unwrap(), container["occurrence"].as_u64().unwrap()], "{out}");
+    let origin = s.doc.assembly.origins.iter().find(|o| o.name == "Plate top").map(|o| o.origin.clone()).unwrap();
+    assert_eq!(origin.occurrence, pasted[0], "{origin:?}");
+    assert!(
+        matches!(&origin.snap, solidcraft_doc::joints::Snap::FaceCenter { path, .. } if path.len() == 4 && path.starts_with(&pasted)),
+        "{origin:?}"
+    );
+    // Where it was in its own design's world.
+    let m = s.doc.origin_world(&s.model.state(), &origin).unwrap();
+    let at = [m[3][0], m[3][1], m[3][2]];
+    assert!(at.iter().zip([20.0, 5.0, 4.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{at:?}");
+}

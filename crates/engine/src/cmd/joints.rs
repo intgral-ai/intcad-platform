@@ -26,11 +26,11 @@ mod inspect;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("joint.origin", "Joint Origin", joint_origin).at("SOLID", "CREATE").icon("joint_origin").params(
-        "name?, occurrence?: id|name (default: from the pick, or the named face's component), face: [x,y,z] | \"<name>\" (centre of a planar face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | point: [x,y,z], z?: [x,y,z]; a circle's z?: [x,y,z] (a round edge's centre with the way out of it: its end by name when that is the frame it shows, else a point there); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces are kept by name: the origin follows its face, and a circle its end, when the design changes",
+        "name?, occurrence?: id|name (default: from the pick, or the named face's component), face: [x,y,z] | \"<name>\" (centre of a planar face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | point: [x,y,z], z?: [x,y,z]; a circle's z?: [x,y,z] (a round edge's centre with the way out of it: its end by name when that is the frame it shows, else a point there); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). For a planar face, path?: root-to-face occurrence IDs (the first placement is the rigid mate endpoint). Faces are kept by name: the origin follows its face, and a circle its end, when the design changes",
     ),
     CommandSpec::new("joint.create", "Joint", joint).at("SOLID", "ASSEMBLE").icon("joint").key("J").params(
         "type: rigid|revolute|slider|cylindrical|pin_slot|planar|ball, or a relation: parallel|perpendicular|angle|point_on_plane|point_on_line|line_on_plane \
-         (ties only some directions or points, made where the parts are; several between two parts add up); a, b: joint origins ({occurrence, face|circle|edge|point: [x,y,z] in world, or face|circle: \"<face name>\"; z? for a point, end?, x? as joint.origin} | origin name); \
+         (ties only some directions or points, made where the parts are; several between two parts add up); a, b: joint origins ({occurrence, face|circle|edge|point: [x,y,z] in world, or face|circle: \"<face name>\"; z? for a point, end?, x?, path? as joint.origin} | origin name); \
          values?: [angles in deg or expressions, distances]; limits?: [[min, max] | null…]; flip?: bool (default false: the origins are mated, \
          b's z against a's as two faces meet; true: b's z along a's, so two origins given at one point with the same z and x stay as they are; \
          a point origin without x takes its x from z, so give x on both, or use joint.as_built, to keep a turned part where it is); \
@@ -390,6 +390,9 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
             .map(|o| o.origin.clone())
             .ok_or_else(|| bad(cmd, format!("no joint origin `{name}`")));
     }
+    if v.get("path").is_some() {
+        return origin_on_face_path(s, v, cmd);
+    }
     // A face given by its name, as `model.faces` lists it.
     if let Some((what, name)) = ["face", "circle"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(|n| (*k, n))) {
         return origin_by_name(s, v, what, name, cmd);
@@ -404,6 +407,9 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => occurrence_at(s, world).ok_or_else(|| bad(cmd, "no body there"))?,
     };
+    if what == "face" && occurrence != 0 {
+        super::component::occurrence_path(s, v, occurrence, cmd)?;
+    }
     // World → the component's own coordinates.
     let t = if occurrence == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, occurrence) };
     let inv = solidcraft_doc::mat_inverse(&t).ok_or_else(|| bad(cmd, "occurrence transform"))?;
@@ -417,7 +423,7 @@ pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<
             // The face's name, which it is found by from then on (a circle's is its wall's).
             let face = joints::face_name_at(&s.doc, &st, component, pick, what == "circle");
             let x = x_param(s, v, component, &inv, cmd)?;
-            if what == "face" { Snap::FaceCenter { pick, face, x } } else { Snap::CircleCenter { pick, face, end: None, x } }
+            if what == "face" { Snap::FaceCenter { pick, path: Vec::new(), face, x } } else { Snap::CircleCenter { pick, face, end: None, x } }
         }
         "edge" => {
             let (on, corner) = (v.get("on").and_then(vec3).map(local), v.get("corner").and_then(vec3).map(local));
@@ -525,6 +531,47 @@ pub(crate) fn component_of(s: &Session, occurrence: u64) -> u64 {
 /// A joint origin on a face given by its name (`face: "<name>"`: its centre; `circle: "<name>"`:
 /// a round end of it), on `body?`, of `occurrence?` (default: the first occurrence of the
 /// face's component).
+fn origin_on_face_path(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
+    let leaf = v
+        .get("path")
+        .and_then(Value::as_array)
+        .and_then(|path| path.last())
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad(cmd, "`path` must list 1..64 occurrence ids"))?;
+    if let Some(occurrence) = v.get("occurrence")
+        && occurrence_id(s, Some(occurrence), cmd)? != leaf
+    {
+        return Err(bad(cmd, "path and occurrence disagree"));
+    }
+    let path = super::component::occurrence_path(s, v, leaf, cmd)?;
+    let (component, placed) = s.doc.path_placement(&path).ok_or_else(|| bad(cmd, "occurrence path no longer resolves"))?;
+    let inv = solidcraft_doc::mat_inverse(&placed).ok_or_else(|| bad(cmd, "occurrence transform"))?;
+    let st = s.model.state();
+    let (pick, face) = match v.get("face") {
+        Some(Value::String(name)) if !name.is_empty() && name.len() <= MAX_FACE_NAME => {
+            let (_, pick) = joints::named_face_spot_in(&s.doc, &st, str_(v, "body"), name, Some(component)).map_err(|why| bad(cmd, why))?;
+            (pick, Some(name.clone()))
+        }
+        Some(v) => {
+            let world =
+                vec3(v).filter(|p| p.is_finite()).ok_or_else(|| bad(cmd, "`path` requires a planar `face` name or a world point on the face"))?;
+            let pick = solidcraft_doc::apply_point(&inv, world);
+            (pick, joints::face_name_at(&s.doc, &st, component, pick, false))
+        }
+        None => return Err(bad(cmd, "`path` requires a planar `face` origin")),
+    };
+    let x = x_param_on_component(s, v, component, &inv, cmd, true)?;
+    // Set the persistent x in the face's own frame before changing the solver endpoint.
+    let mut origin = settle(s, JointOrigin { occurrence: leaf, snap: Snap::FaceCenter { pick, path: Vec::new(), face, x } }, v, cmd)?;
+    let anchor = *path.first().ok_or_else(|| bad(cmd, "empty occurrence path"))?;
+    if let Snap::FaceCenter { path: saved, .. } = &mut origin.snap {
+        *saved = path;
+    }
+    origin.occurrence = anchor;
+    joints::resolve_new_origin(&s.doc, &st, &origin).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(origin)
+}
+
 fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> Result<JointOrigin> {
     if name.is_empty() || name.len() > MAX_FACE_NAME {
         return Err(bad(cmd, format!("a face name is 1…{MAX_FACE_NAME} characters")));
@@ -547,11 +594,12 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     if component_of(s, occurrence) != component {
         return Err(bad(cmd, format!("face `{name}` is not on that occurrence's component")));
     }
+    // A name is in the component's own coordinates, the same in every placement: it needs no path.
     let t = if occurrence == 0 { solidcraft_doc::IDENTITY } else { joints::occurrence_world(&s.doc, occurrence) };
     let inv = solidcraft_doc::mat_inverse(&t).ok_or_else(|| bad(cmd, "occurrence transform"))?;
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
-    let snap = if what == "face" { Snap::FaceCenter { pick, face, x } } else { Snap::CircleCenter { pick, face, end: None, x } };
+    let snap = if what == "face" { Snap::FaceCenter { pick, path: Vec::new(), face, x } } else { Snap::CircleCenter { pick, face, end: None, x } };
     settle(s, JointOrigin { occurrence, snap }, v, cmd)
 }
 
@@ -572,7 +620,7 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
             return Err(bad(cmd, format!("the round face doesn't end on face `{want}` (its ends lie on: {})", names.join(", "))));
         }
     }
-    let m = joints::resolve_origin(&s.doc, &st, &o).map_err(|e| bad(cmd, e.to_string()))?;
+    let m = joints::resolve_new_origin(&s.doc, &st, &o).map_err(|e| bad(cmd, e.to_string()))?;
     joints::pin_end(&s.doc, &st, component, &mut o.snap);
     // A face or circle given no `x` keeps the x it has now, so its frame doesn't turn as the face
     // tilts.
@@ -583,9 +631,13 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
 /// A joint origin's x reference (its turn about z): `x: [x, y, z]` (a direction, world), `x:
 /// "<face name>"`, or `x: {face: [x, y, z]}` (the face of the origin's component there, world).
 fn x_param(s: &Session, v: &Value, component: u64, inv: &solidcraft_doc::Mat, cmd: &str) -> Result<Option<XRef>> {
+    x_param_on_component(s, v, component, inv, cmd, false)
+}
+
+fn x_param_on_component(s: &Session, v: &Value, component: u64, inv: &solidcraft_doc::Mat, cmd: &str, local_only: bool) -> Result<Option<XRef>> {
     let st = s.model.state();
     let named = |name: &str| -> Result<Option<XRef>> {
-        joints::named_face_spot(&s.doc, &st, None, name).map_err(|why| bad(cmd, format!("`x`: {why}")))?;
+        joints::named_face_spot_in(&s.doc, &st, None, name, local_only.then_some(component)).map_err(|why| bad(cmd, format!("`x`: {why}")))?;
         Ok(Some(XRef::Face { face: name.to_string(), pick: None }))
     };
     let wrong = || bad(cmd, "`x` is a direction [x, y, z], a face's name, or {face: [x, y, z]}");
@@ -707,6 +759,111 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Two sides inside one placement of a sub-assembly make a mate inside its definition. A side
+/// picked through that placement's path is saved on its part, as a face by name is (its pick is in
+/// the part's own coordinates already), so every placement of the sub-assembly carries the mate
+/// and it does not move the placement it was picked through. A side on the sub-assembly's own body
+/// is in its definition too; the parts inside are placed through its first placement, so that side
+/// is found through the first placement as well.
+///
+/// That holds only when both sides are in one placement: picked through the same placements, one
+/// given without a path on a part inside the placement the other is picked through, or one on the
+/// top-level placement's own body and the other on a part placed directly in it. Any other two
+/// sides inside one top-level placement are refused and nothing changes: through two placements of
+/// a sub-assembly nested in it, at different depths in it, or the outer component's own body or one
+/// of its parts against a face picked through a placement inside it. Saved without its path, a face
+/// picked through one placement of a shared sub-assembly would land on its first placement or on
+/// all of them, and one placement of a shared sub-assembly is not moved on its own.
+fn internal_sides(s: &Session, a: &mut JointOrigin, b: &mut JointOrigin, cmd: &str) -> Result<()> {
+    let anchor = |o: &JointOrigin| match &o.snap {
+        Snap::FaceCenter { path, .. } if !path.is_empty() => Some(o.occurrence),
+        _ => None,
+    };
+    // Is `o` inside the top-level placement `top`: picked through it, on its own body, or on a part
+    // within it?
+    let within = |o: &JointOrigin, top: u64| match anchor(o) {
+        Some(other) => other == top,
+        None => {
+            o.occurrence == top
+                || s.doc.occurrences.iter().find(|x| x.id == o.occurrence).is_some_and(|x| s.doc.inside_component(x.parent, component_of(s, top)))
+        }
+    };
+    // The placements a side inside `top` reaches its face through: its path without its part, or
+    // `top` alone for its own body. `None` for a part given without a path.
+    let through = |o: &JointOrigin, top: u64| match &o.snap {
+        Snap::FaceCenter { path, .. } if path.len() > 1 => path.split_last().map(|(_, placements)| placements.to_vec()),
+        Snap::FaceCenter { path, .. } if !path.is_empty() => Some(vec![top]),
+        _ => (o.occurrence == top).then(|| vec![top]),
+    };
+    // Saved on its part, a side picked through a path below `top` keeps its place only when the
+    // other side is in the same placement: reached through the same placements (`top`'s own body
+    // when the part is placed directly in `top`), or a part inside it given without a path.
+    let fits = |side: &JointOrigin, other: &JointOrigin, top: u64| {
+        if !matches!(&side.snap, Snap::FaceCenter { path, .. } if path.len() > 1) {
+            return true;
+        }
+        match (through(side, top), through(other, top)) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            (Some(mine), None) => mine.last().is_some_and(|&placement| {
+                s.doc
+                    .occurrences
+                    .iter()
+                    .find(|x| x.id == other.occurrence)
+                    .is_some_and(|x| s.doc.inside_component(x.parent, component_of(s, placement)))
+            }),
+            (None, _) => true,
+        }
+    };
+    let to_leaf = |o: &mut JointOrigin| {
+        if let Snap::FaceCenter { path, .. } = &mut o.snap
+            && let Some(leaf) = path.last().copied()
+        {
+            o.occurrence = leaf;
+            path.clear();
+        }
+    };
+    let (top_a, top_b) = (anchor(a), anchor(b));
+    let (inside_a, inside_b) = (top_a.is_some_and(|top| within(b, top)), top_b.is_some_and(|top| within(a, top)));
+    if (inside_a && top_a.is_some_and(|top| !fits(a, b, top))) || (inside_b && top_b.is_some_and(|top| !fits(b, a, top))) {
+        let top = top_a.or(top_b).unwrap_or_default();
+        let label = |o: &JointOrigin| match &o.snap {
+            Snap::FaceCenter { path, .. } if path.len() > 1 => path.iter().map(|id| occurrence_name(s, *id)).collect::<Vec<_>>().join("/"),
+            Snap::FaceCenter { path, .. } if !path.is_empty() => format!("{} (own body)", occurrence_name(s, top)),
+            _ if o.occurrence == top => format!("{} (own body)", occurrence_name(s, top)),
+            _ => format!("{} (without a path)", occurrence_name(s, o.occurrence)),
+        };
+        let (a, b, top) = (label(a), label(b), occurrence_name(s, top));
+        return Err(bad(
+            cmd,
+            format!(
+                "{a} and {b} are both inside {top} but not in one placement in it. A mate there is saved inside a definition, without \
+                 paths, so the faces must be picked through the same placements, or one given without a path must be on a part inside \
+                 the placement the other is picked through, or one must be on {top}'s own body and the other on a part placed directly \
+                 in it; otherwise a face picked through one placement of a shared sub-assembly would land on its first placement, or on \
+                 all of them. Give both faces by name to find each through its components' first placements"
+            ),
+        ));
+    }
+    if inside_a {
+        to_leaf(a);
+    }
+    if inside_b {
+        to_leaf(b);
+    }
+    let top = if inside_a { top_a } else { top_b.filter(|_| inside_b) };
+    if let Some(top) = top
+        && let Some(first) = s.doc.occurrence_of(component_of(s, top)).map(|o| o.id)
+    {
+        for side in [a, b] {
+            let on_path = matches!(&side.snap, Snap::FaceCenter { path, .. } if !path.is_empty());
+            if side.occurrence == top && !on_path {
+                side.occurrence = first;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A joint's two origins on different occurrences (joint.create and joint.edit). Several parts as
@@ -929,8 +1086,9 @@ fn new_joint_name(s: &Session, p: &Value) -> String {
 fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.create";
     let kind = kind_param(p, cmd)?;
-    let a = origin_param(s, p.get("a"), cmd)?;
-    let b = origin_param(s, p.get("b"), cmd)?;
+    let mut a = origin_param(s, p.get("a"), cmd)?;
+    let mut b = origin_param(s, p.get("b"), cmd)?;
+    internal_sides(s, &mut a, &mut b, cmd)?;
     let id = s.doc_mut().allocate_id()?;
     let name = new_joint_name(s, p);
     let offset = match p.get("offset") {
@@ -1649,12 +1807,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     // The sides, read as joint.create reads them; a side left out keeps its place.
-    let a = p.get("a").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
-    let b = p.get("b").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
+    let mut a = p.get("a").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
+    let mut b = p.get("b").map(|v| origin_param(s, Some(v), cmd)).transpose()?;
     let sides = a.is_some() || b.is_some();
     if sides {
         let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
-        check_sides(a.as_ref().unwrap_or(&j.a), b.as_ref().unwrap_or(&j.b), cmd)?;
+        let (mut new_a, mut new_b) = (a.clone().unwrap_or_else(|| j.a.clone()), b.clone().unwrap_or_else(|| j.b.clone()));
+        internal_sides(s, &mut new_a, &mut new_b, cmd)?;
+        check_sides(&new_a, &new_b, cmd)?;
+        if a.is_some() || new_a != j.a {
+            a = Some(new_a);
+        }
+        if b.is_some() || new_b != j.b {
+            b = Some(new_b);
+        }
     }
     let doc = s.doc_mut();
     let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
