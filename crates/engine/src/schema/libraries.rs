@@ -196,13 +196,17 @@ fn catalog_schema(_: &mut SchemaGenerator) -> Schema {
         })
     };
     let material = json!({
-        "description": "A physical material: its name and density, with its default look and a physical card when it has them.",
+        "description": "A physical material: its name and density, with its default look, a physical card and a stock grade when it has them.",
         "type": "object",
         "properties": {
             "name": {"type": "string"},
             "density_g_cm3": {"type": "number", "exclusiveMinimum": 0},
             "appearance": look(),
-            "physical_card": {"description": "Its validated engineering data, as material.inspect shows it.", "type": "object"}
+            "physical_card": {"description": "Its validated engineering data, as material.inspect shows it.", "type": "object"},
+            "grade": {"description": "The stock grade a shop buys it as, such as 6061-T6.", "type": "string"},
+            "grade_source": {"description": "Where the grade came from: the reviewed grade library, or typed in by a person or an agent.", "type": "string", "enum": ["library", "user"]},
+            "library": {"description": "The grade of the grade library it was made from.", "type": "string"},
+            "processes": {"description": "The only processes its library grade is made by.", "type": "array", "items": {"type": "string"}}
         },
         "required": ["name", "density_g_cm3"]
     });

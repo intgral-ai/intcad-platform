@@ -427,7 +427,7 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     let usable = [("Walnut", 0.65), ("Mote", f64::MIN_POSITIVE), ("Limit", MAX_DENSITY)];
     let unusable = [("Broken", -3.0), ("Weightless", 0.0), ("Beyond", MAX_DENSITY.next_up())];
     for (name, density) in usable.into_iter().chain(unusable) {
-        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None });
+        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None, ..Default::default() });
     }
     // (body, its assignment as stored, the material it reads and weighs, that material's density)
     let cases = [
@@ -453,6 +453,51 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
         assert_eq!(doc.material_density(material), Some(density), "{body}: the density is its material's");
         let cell = doc.config_current(&crate::config::Column::Material(body.into()));
         assert_eq!(cell.as_deref(), Some(stored.unwrap_or(DEFAULT_MATERIAL)), "{body}: a configuration keeps the assignment as stored");
+    }
+}
+
+/// The grade library ships whole and is read strictly: each grade's name is its own and no
+/// built-in material's, its density usable and sourced, and its card (where it has one) gives the
+/// same density. A damaged library is an error naming the grade library, never a panic.
+#[test]
+fn the_grade_library_is_read_strictly_and_a_damaged_one_is_an_error() {
+    use serde_json::{Value, json};
+    let shipped = material_grades::grades().unwrap();
+    assert_eq!(shipped.len(), 26);
+    assert_eq!(shipped.iter().filter(|g| g.card.is_some()).count(), 19, "seven grades have a density only");
+    assert!(material_grades::grade(" 6061-t6 ").unwrap().is_some_and(|g| g.grade == "6061-T6" && g.density_g_cm3 == 2.7));
+    assert!(material_grades::grade("Steel").unwrap().is_none(), "a built-in material is not a library grade");
+    let pa12 = material_grades::grade("PA12").unwrap().unwrap();
+    assert_eq!(pa12.processes, ["SLS", "selective laser sintering", "激光烧结"]);
+
+    let file = |grades: Vec<Value>| json!({"about": "test", "grades": grades}).to_string();
+    let good = json!({"grade": "X1", "designation": "Test grade", "family": "metal", "density_g_cm3": 2.0,
+        "sources": [{"id": "s", "title": "Datasheet", "reference": "https://example.org/x1"}]});
+    assert_eq!(material_grades::parse(&file(vec![good.clone()])).unwrap().len(), 1);
+    let with = |key: &str, value: Value| {
+        let mut g = good.clone();
+        g[key] = value;
+        file(vec![g])
+    };
+    let mut again = good.clone();
+    again["grade"] = json!("x1");
+    let mut carded = serde_json::to_value(material_grades::grade("6061-T6").unwrap().unwrap()).unwrap();
+    carded["density_g_cm3"] = json!(2.8);
+    let damaged = [
+        ("not JSON", "{".to_string()),
+        ("an unknown key", with("colour", json!("red"))),
+        ("a blank grade", with("grade", json!(" "))),
+        ("a built-in material's name", with("grade", json!("steel"))),
+        ("no density", with("density_g_cm3", json!(0.0))),
+        ("no sources", with("sources", json!([]))),
+        ("a source without a reference", with("sources", json!([{"id": "s", "title": "Datasheet", "reference": " "}]))),
+        ("an unnamed process", with("processes", json!([""]))),
+        ("a grade listed twice", file(vec![good.clone(), again])),
+        ("a card of another density", file(vec![carded])),
+    ];
+    for (what, json) in damaged {
+        let e = material_grades::parse(&json).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("grade library"), "{what}: {e}");
     }
 }
 

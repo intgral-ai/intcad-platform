@@ -129,6 +129,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         name,
         units,
         metadata,
+        part_material,
+        declared_mass,
+        standard_masses,
         params,
         features,
         marker,
@@ -148,6 +151,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         text_params,
         next_component_color_index,
         materials,
+        legacy_body_materials,
         print_faces,
         user_materials,
         appearances,
@@ -166,6 +170,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *metadata == b.metadata
+        && *part_material == b.part_material
+        && *declared_mass == b.declared_mass
+        && *standard_masses == b.standard_masses
         && *params == b.params
         && features.len() == b.features.len()
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
@@ -184,6 +191,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *text_params == b.text_params
         && *next_component_color_index == b.next_component_color_index
         && *materials == b.materials
+        && *legacy_body_materials == b.legacy_body_materials
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
@@ -216,6 +224,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         inserted,
         link_faces,
+        unlinked,
         kind,
     } = a;
     *id == b.id
@@ -233,6 +242,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces
+        && *unlinked == b.unlinked
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b

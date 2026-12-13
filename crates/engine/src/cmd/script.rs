@@ -359,6 +359,14 @@ pub(crate) fn script_steps(doc: &Document) -> Result<(Vec<Value>, Vec<String>)> 
     for (material, bodies) in by_material {
         out.push(step("material.assign", json!({"bodies": bodies, "material": material})));
     }
+    // The design's part material, which its bodies without one of their own are made of.
+    if let Some(material) = &doc.part_material {
+        out.push(step("component.material.set", json!({"component": 0, "material": material})));
+    }
+    // The design's declared mass, what a design that links this one and buys it weighs it as.
+    if let Some(m) = &doc.declared_mass {
+        out.push(step("component.mass.set", json!({"component": 0, "mass_g": m.mass_g, "source": m.source})));
+    }
     let mut by_rule: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (body, rule) in &doc.plastic.assigned {
         by_rule.entry(rule.as_str()).or_default().push(body.as_str());

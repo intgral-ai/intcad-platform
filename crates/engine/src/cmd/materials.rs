@@ -1,13 +1,15 @@
 //! Physical materials defined in a design (`material.create`, `material.edit`,
-//! `material.delete`): a name, a density and optional visual and engineering records. They are assigned like the
-//! built-in library's (`material.assign`), set masses (`component.properties`) and fill
-//! configuration material cells. The design keeps them, so they are saved and undone like
-//! features.
+//! `material.delete`): a name, a density and optional visual and engineering records, and the
+//! stock grade a shop buys it as. They are assigned like the built-in library's
+//! (`material.assign`), set masses (`component.properties`) and fill configuration material
+//! cells. The design keeps them, so they are saved and undone like features. A stock grade of
+//! the grade library (`solidcraft_doc::material_grades`) becomes one when a design first uses it.
 
 use serde_json::{Value, json};
 use solidcraft_doc::appearance::{Look, library};
 use solidcraft_doc::config::Column;
-use solidcraft_doc::{DEFAULT_MATERIAL, MATERIALS, MAX_USER_MATERIALS, UserMaterial, valid_density};
+use solidcraft_doc::material_grades::{self, LibraryGrade, same_density};
+use solidcraft_doc::{DEFAULT_MATERIAL, GradeSource, MATERIALS, MAX_USER_MATERIALS, UserMaterial, valid_density};
 
 use super::CommandSpec;
 use super::inspect::{color_param, look_json};
@@ -16,16 +18,23 @@ use crate::{Result, Session};
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("material.create", "New Physical Material", create).icon("material").params(
-        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
+        "name (not a built-in material's); density_g_cm3: (0, 1000]; grade?: the stock grade a shop buys it as (1–128 characters, e.g. 6082-T6), \
+         recorded as typed in (grade_source: user, not reviewed; to use a reviewed grade, material.assign it from the grade library); \
+         appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
     ),
     CommandSpec::new("material.edit", "Edit Physical Material", edit).icon("material").enabled(has_user_materials).params(
-        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look",
+        "material: a material defined in this design; name? (bodies, configuration cells and part materials follow); density_g_cm3?; grade?: text (grade_source: user) or null (removes it); \
+         a new density or grade makes a grade from the grade library the user's (grade_source: user); appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look",
     ),
     CommandSpec::new("material.inspect", "Inspect Physical Material", inspect).icon("material").noundo().doc_only().params(
-        "material: built-in or design-owned name. Returns assigned density, default appearance, optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
+        "material: a built-in, design-owned or grade-library name, looked up in that order. Returns assigned density, default appearance, optional physical_card, validation and density comparison; \
+         grade, grade_source (library|user), library and processes when it has a grade, and library_entry (the grade library's designation, density, processes and sources) for a material made from the grade library; \
+         a grade-library name not in the design returns kind: library_grade, its designation, sources, processes and card. Read-only; missing engineering data remains unknown and card density does not change mass",
     ),
     CommandSpec::new("material.delete", "Delete Physical Material", delete).icon("delete").enabled(has_user_materials).params(
-        "material: a material defined in this design; replace?: material for the bodies and configuration cells that use it (without it, a material in use is refused)",
+        "material: a material defined in this design; replace?: material for the bodies, configuration cells and part materials that use it \
+         (Default removes them; without it, a material in use is refused) → deleted, replaced_by, bodies, parts (the definitions whose part \
+         material it was)",
     ),
 ];
 
@@ -61,6 +70,22 @@ fn density(cmd: &str, p: &Value) -> Result<f64> {
         .ok_or_else(|| bad(cmd, "`density_g_cm3` must be a number above 0 and at most 1000"))
 }
 
+/// A typed grade: `None` when `grade` is not given, `Some(None)` to remove it (`grade: null`).
+fn typed_grade(cmd: &str, p: &Value) -> Result<Option<Option<String>>> {
+    match p.get("grade") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(g)) => {
+            let g = g.trim();
+            if g.is_empty() || g.chars().count() > 128 || g.chars().any(char::is_control) {
+                return Err(bad(cmd, "`grade` must have 1–128 characters, without control characters (a stock grade such as 6082-T6)"));
+            }
+            Ok(Some(Some(g.to_string())))
+        }
+        Some(_) => Err(bad(cmd, "`grade` must be text (a stock grade such as 6082-T6), or null to remove it")),
+    }
+}
+
 /// The look `appearance` / `color` / `opacity` give: `None` when none is given, `Some(None)`
 /// to clear it (`color: null`).
 fn look(cmd: &str, p: &Value, material: &str) -> Result<Option<Option<Look>>> {
@@ -90,25 +115,127 @@ fn look(cmd: &str, p: &Value, material: &str) -> Result<Option<Option<Look>>> {
     Ok(Some(Some(l)))
 }
 
+/// A card's record, its validation and how its density compares with `density` (g/cm³), into
+/// `out`.
+fn card_json(out: &mut Value, record: &solidcraft_doc::physical_material::ValidatedCard, density: f64) -> Result<()> {
+    let card = record.card();
+    out["physical_card"] = json!(record);
+    out["physical_validation"] = json!(card.validate()?);
+    let measured = card.properties.iter().find_map(|p| match p.data {
+        solidcraft_doc::physical_material::PropertyData::Density { kg_m3 } => Some(kg_m3),
+        _ => None,
+    });
+    if let Some(measured) = measured {
+        let assigned = density * 1000.0;
+        let relative_difference = (assigned - measured).abs() / assigned.max(measured);
+        out["density_comparison"] = json!({"assigned_density_kg_m3":assigned,"card_density_kg_m3":measured,
+            "relative_difference":relative_difference,"matches_within_relative_tolerance":relative_difference <= 1e-9,
+            "relative_tolerance":1e-9});
+    }
+    Ok(())
+}
+
 pub(super) fn material_json(m: &UserMaterial) -> Result<Value> {
     let mut out = json!({"name": m.name, "density_g_cm3": m.density, "appearance": m.appearance.as_ref().map(look_json), "user": true});
     if let Some(record) = &m.physical_card {
-        let card = record.card();
-        out["physical_card"] = json!(record);
-        out["physical_validation"] = json!(card.validate()?);
-        let measured = card.properties.iter().find_map(|p| match p.data {
-            solidcraft_doc::physical_material::PropertyData::Density { kg_m3 } => Some(kg_m3),
-            _ => None,
-        });
-        if let Some(measured) = measured {
-            let assigned = m.density * 1000.0;
-            let relative_difference = (assigned - measured).abs() / assigned.max(measured);
-            out["density_comparison"] = json!({"assigned_density_kg_m3":assigned,"card_density_kg_m3":measured,
-                "relative_difference":relative_difference,"matches_within_relative_tolerance":relative_difference <= 1e-9,
-                "relative_tolerance":1e-9});
-        }
+        card_json(&mut out, record, m.density)?;
+    }
+    // Only a material with a grade, or made from the grade library, says so.
+    if let Some((grade, source)) = m.graded() {
+        out["grade"] = json!(grade);
+        out["grade_source"] = json!(source.as_str());
+    }
+    if let Some(library) = &m.library {
+        out["library"] = json!(library);
+    }
+    if !m.processes.is_empty() {
+        out["processes"] = json!(m.processes);
     }
     Ok(out)
+}
+
+/// A grade of the grade library as `material.list` lists it: its short grade as its name, its
+/// density, designation, family, the processes it is for only and its sources.
+pub(super) fn library_grade_json(g: &LibraryGrade) -> Value {
+    json!({"name": g.grade, "kind": "library_grade", "density_g_cm3": g.density_g_cm3, "designation": g.designation,
+        "family": g.family, "processes": g.processes, "sources": g.sources})
+}
+
+/// The shipped grade library, or what the caller can do when it is damaged.
+fn library_grades(cmd: &str) -> Result<&'static [LibraryGrade]> {
+    material_grades::grades().map_err(|e| bad(cmd, format!("{e} (the application's grade library is damaged; reinstall it)")))
+}
+
+/// The grade library's grade `name` names, if any.
+fn library_grade(cmd: &str, name: &str) -> Result<Option<&'static LibraryGrade>> {
+    let name = name.trim();
+    Ok(library_grades(cmd)?.iter().find(|g| g.grade.eq_ignore_ascii_case(name)))
+}
+
+/// Every grade of the grade library, as `material.list` lists them.
+pub(super) fn library_list(cmd: &str) -> Result<Vec<Value>> {
+    Ok(library_grades(cmd)?.iter().map(library_grade_json).collect())
+}
+
+/// Whether `name` names a material: a built-in one, the design's own or a grade of the grade
+/// library.
+pub(super) fn known(s: &Session, cmd: &str, name: &str) -> Result<bool> {
+    Ok(s.doc.material_name(name).is_some() || library_grade(cmd, name)?.is_some())
+}
+
+/// The material `name` means for an assignment, as the design spells it, looked up among the
+/// built-in materials, then the design's own, then the grade library. A grade of the grade
+/// library that the design does not have yet is added to it, named by its short grade, when
+/// `acknowledged` (its data is reference data); the reply's `created` is then that material.
+/// Asked for a library grade (`acknowledged`), a design material of that name with another
+/// density is refused rather than taken for it, and one with the same density and no grade of its
+/// own takes the library grade the person confirmed (its grade, from the library, and its
+/// processes).
+pub(super) fn for_assignment(s: &mut Session, cmd: &str, name: &str, acknowledged: bool) -> Result<(String, Option<Value>)> {
+    if let Some(canonical) = s.doc.material_name(name) {
+        let library = if acknowledged { library_grade(cmd, name)? } else { None };
+        if let Some(own) = s.doc.user_material(&canonical)
+            && let Some(grade) = library
+        {
+            if !same_density(own.density, grade.density_g_cm3) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "the design already has a material `{}` of {} g/cm³, and the grade library's `{}` is {} g/cm³: rename the design's material \
+                         (material.edit name) to use the library grade, or assign it without acknowledge_reference to use the design's",
+                        own.name, own.density, grade.grade, grade.density_g_cm3
+                    ),
+                ));
+            }
+            if own.grade.is_none()
+                && let Some(own) = s.doc_mut().user_materials.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&canonical))
+            {
+                own.grade = Some(grade.grade.clone());
+                own.grade_source = Some(GradeSource::Library);
+                own.library = Some(grade.grade.clone());
+                own.processes = grade.processes.clone();
+            }
+        }
+        return Ok((canonical, None));
+    }
+    let grade = library_grade(cmd, name)?.ok_or_else(|| bad(cmd, format!("unknown material `{}` (see material.list)", name.trim())))?;
+    if !acknowledged {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{0}` is a stock grade of the grade library: reference data from public sources, not certified design values (material.inspect \
+                 shows them). Give acknowledge_reference: true to add it to this design as the material `{0}` and assign it",
+                grade.grade
+            ),
+        ));
+    }
+    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
+        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
+    }
+    let material = UserMaterial::from_library(grade);
+    let out = material_json(&material)?;
+    s.doc_mut().user_materials.push(material);
+    Ok((grade.grade.clone(), Some(out)))
 }
 
 fn physical_card(cmd: &str, p: &Value) -> Result<Option<Option<solidcraft_doc::physical_material::ValidatedCard>>> {
@@ -124,9 +251,24 @@ fn physical_card(cmd: &str, p: &Value) -> Result<Option<Option<solidcraft_doc::p
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.inspect";
     let name = str_(p, "material").ok_or_else(|| bad(cmd, "`material` must be a material name"))?;
-    let canonical = s.doc.material_name(name).ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
+    let Some(canonical) = s.doc.material_name(name) else {
+        // Not built in or the design's: a grade of the grade library, before a design uses it.
+        let grade = library_grade(cmd, name)?.ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
+        let mut out = library_grade_json(grade);
+        out["user"] = json!(false);
+        out["appearance"] = Value::Null;
+        out["physical_card"] = Value::Null;
+        if let Some(record) = &grade.card {
+            card_json(&mut out, record, grade.density_g_cm3)?;
+        }
+        return Ok(out);
+    };
     let mut out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
-        material_json(material)?
+        let mut out = material_json(material)?;
+        if let Some(grade) = material.library.as_deref().map(|g| library_grade(cmd, g)).transpose()?.flatten() {
+            out["library_entry"] = library_grade_json(grade);
+        }
+        out
     } else {
         let density = MATERIALS
             .iter()
@@ -158,8 +300,17 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
         return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
     }
-    let material =
-        UserMaterial { density: density(cmd, p)?, appearance: look(cmd, p, &name)?.flatten(), name, physical_card: physical_card(cmd, p)?.flatten() };
+    let grade = typed_grade(cmd, p)?.flatten();
+    let material = UserMaterial {
+        density: density(cmd, p)?,
+        appearance: look(cmd, p, &name)?.flatten(),
+        name,
+        physical_card: physical_card(cmd, p)?.flatten(),
+        grade_source: grade.as_ref().map(|_| GradeSource::User),
+        grade,
+        library: None,
+        processes: Vec::new(),
+    };
     let out = material_json(&material)?;
     s.doc_mut().user_materials.push(material);
     Ok(out)
@@ -170,9 +321,16 @@ fn material_columns(s: &Session) -> Vec<bool> {
     s.doc.configs.columns.iter().map(|c| matches!(c, Column::Material(_))).collect()
 }
 
-/// Where material `name` is used: bodies, and configuration rows with a cell naming it.
-fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>) {
+/// Where material `name` is used: bodies, configuration rows with a cell naming it, and the
+/// definitions whose part material it is (components by name, the design by its own).
+fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let bodies = s.doc.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(name)).map(|(b, _)| b.clone()).collect();
+    let named = |m: &Option<String>| m.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(name));
+    let parts = named(&s.doc.part_material)
+        .then(|| s.doc.name.clone())
+        .into_iter()
+        .chain(s.doc.components.iter().filter(|c| named(&c.part_material)).map(|c| c.name.clone()))
+        .collect();
     let columns = material_columns(s);
     let rows = s
         .doc
@@ -182,14 +340,22 @@ fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>) {
         .filter(|r| r.cells.iter().zip(&columns).any(|(cell, material)| *material && cell.trim().eq_ignore_ascii_case(name)))
         .map(|r| r.name.clone())
         .collect();
-    (bodies, rows)
+    (bodies, rows, parts)
 }
 
-/// Point every use of material `from` (body assignments, configuration cells) at `to`
-/// ([`DEFAULT_MATERIAL`] removes the body assignments).
+/// Point every use of material `from` (body assignments, configuration cells, part materials) at
+/// `to` ([`DEFAULT_MATERIAL`] removes the body assignments and the part materials).
 fn move_uses(s: &mut Session, from: &str, to: &str) {
     let columns = material_columns(s);
     let d = s.doc_mut();
+    let part_material = (to != DEFAULT_MATERIAL).then(|| to.to_string());
+    let named = |m: &Option<String>| m.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(from));
+    if named(&d.part_material) {
+        d.part_material.clone_from(&part_material);
+    }
+    for c in d.components.iter_mut().filter(|c| named(&c.part_material)) {
+        c.part_material.clone_from(&part_material);
+    }
     let bodies: Vec<String> = d.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(from)).map(|(b, _)| b.clone()).collect();
     for b in bodies {
         if to == DEFAULT_MATERIAL {
@@ -227,7 +393,19 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }),
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
-    let material = UserMaterial { name: name.clone(), density, appearance, physical_card };
+    // A grade typed in is the user's; so is a library grade once its density or grade changes.
+    let (mut grade, mut grade_source) = (old.grade.clone(), old.grade_source);
+    match typed_grade(cmd, p)? {
+        None => {}
+        Some(None) => (grade, grade_source) = (None, None),
+        Some(Some(typed)) if old.grade.as_deref() != Some(typed.as_str()) => (grade, grade_source) = (Some(typed), Some(GradeSource::User)),
+        Some(Some(_)) => {}
+    }
+    if density != old.density && grade.is_some() {
+        grade_source = Some(GradeSource::User);
+    }
+    let material =
+        UserMaterial { name: name.clone(), density, appearance, physical_card, grade, grade_source, library: old.library, processes: old.processes };
     let mut out = material_json(&material)?;
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;
@@ -243,7 +421,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.delete";
     let i = existing(s, cmd, p)?;
     let name = s.doc.user_materials.get(i).map(|m| m.name.clone()).ok_or_else(|| bad(cmd, "no such material"))?;
-    let (bodies, rows) = uses(s, &name);
+    let (bodies, rows, parts) = uses(s, &name);
     let replace = match str_(p, "replace") {
         Some(r) => {
             let r = s.doc.material_name(r).ok_or_else(|| bad(cmd, format!("unknown material `{r}` (see material.list)")))?;
@@ -252,10 +430,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(r)
         }
-        None if bodies.is_empty() && rows.is_empty() => None,
+        None if bodies.is_empty() && rows.is_empty() && parts.is_empty() => None,
         None => {
-            let mut used: Vec<String> =
-                bodies.iter().map(|b| format!("body `{b}`")).chain(rows.iter().map(|r| format!("configuration `{r}`"))).collect();
+            let mut used: Vec<String> = bodies
+                .iter()
+                .map(|b| format!("body `{b}`"))
+                .chain(rows.iter().map(|r| format!("configuration `{r}`")))
+                .chain(parts.iter().map(|c| format!("the part material of `{c}`")))
+                .collect();
             if used.len() > 10 {
                 let more = used.len() - 10;
                 used.truncate(10);
@@ -268,5 +450,5 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         move_uses(s, &name, r);
     }
     s.doc_mut().user_materials.remove(i);
-    Ok(json!({"deleted": name, "replaced_by": replace, "bodies": bodies}))
+    Ok(json!({"deleted": name, "replaced_by": replace, "bodies": bodies, "parts": parts}))
 }

@@ -2243,7 +2243,11 @@ mod tests {
         let mut value: Value = serde_json::from_str(&d.to_json()).unwrap();
         value["format"] = Value::from("solidcraft/7");
         let original_table = value["configs"].clone();
-        let roundtrip = read(&value.to_string()).unwrap();
+        let mut roundtrip = read(&value.to_string()).unwrap();
+        // A design saved before part materials, with a body material, is marked for them; the
+        // session that opens it settles them and clears the mark.
+        assert!(roundtrip.legacy_body_materials);
+        roundtrip.legacy_body_materials = false;
         assert_eq!(roundtrip, d);
         assert_eq!(serde_json::to_value(&roundtrip.configs).unwrap(), original_table);
         assert_eq!(roundtrip.format, format_string(FORMAT));
@@ -2633,5 +2637,28 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+    }
+
+    /// A design material's stock grade, where the grade came from (the reviewed grade library or
+    /// typed by a user), the library entry it was made from and the only processes it is for are
+    /// saved and read back as they were. A material without them saves none of these keys, so a
+    /// design without grades saves as before; a design with them is written while the change is
+    /// pending, which the last release refuses.
+    #[test]
+    fn a_design_materials_grade_is_saved_and_a_material_without_one_saves_none() {
+        let materials = serde_json::json!([
+            {"name": "PA12", "density": 0.93, "grade": "PA12", "grade_source": "library", "library": "PA12",
+                "processes": ["SLS", "selective laser sintering", "激光烧结"]},
+            {"name": "Plate alloy", "density": 2.7, "grade": "6082-T6", "grade_source": "user"},
+            {"name": "Frame alloy", "density": 2.71, "grade": "6061-T6", "grade_source": "user", "library": "6061-T6"},
+            {"name": "Walnut", "density": 0.65}
+        ]);
+        let mut v: Value = serde_json::from_str(&Document::new("graded").to_json()).unwrap();
+        v["user_materials"] = materials.clone();
+        let back = Document::from_json(&v.to_string()).unwrap();
+        let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
+        assert_eq!(saved["user_materials"], materials, "{saved}");
+        assert!(back.format_pending.iter().any(|n| n == "part-materials-and-declared-mass"), "{:?}", back.format_pending);
+        assert_eq!(Document::from_json(&back.to_json()).unwrap(), back);
     }
 }

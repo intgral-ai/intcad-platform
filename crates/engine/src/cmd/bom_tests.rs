@@ -1544,8 +1544,8 @@ fn bought_and_standard_parts_are_buy_and_every_row_counts_in_each() {
     }
 }
 
-/// #22: a design that is one part with a library material lists that material, generic because
-/// there are no grades yet, and weighs it as measured.
+/// #22: a design that is one part with a built-in material lists that material, generic because
+/// a built-in material has no grade, and weighs it as measured.
 #[test]
 fn a_single_part_design_with_a_library_material_is_generic() {
     let mut s = Session::default();
@@ -1683,8 +1683,8 @@ fn a_subassembly_row_weighs_everything_below_it_and_the_total_does_not_depend_on
 }
 
 /// #22: a row lists its bodies' materials (`; ` between different ones, a subassembly's of every
-/// body in it) and says whether every body has one: generic (there are no grades yet), none,
-/// mixed, or not applicable without bodies.
+/// body in it) and says whether every body has one: generic (built-in materials have no grade),
+/// none, mixed, or not applicable without bodies.
 #[test]
 fn a_row_lists_its_materials_and_says_whether_every_body_has_one() {
     let mut s = Session::default();
@@ -1709,7 +1709,7 @@ fn a_row_lists_its_materials_and_says_whether_every_body_has_one() {
     {
         let row = row_of(&r, definition);
         assert_eq!((row["material"].as_str(), row["material_status"].as_str()), (Some(material), Some(status)), "{definition}: {row}");
-        assert_eq!(row["grade_source"], "", "no grades yet: {row}");
+        assert_eq!(row["grade_source"], "", "built-in materials have no grade: {row}");
     }
 
     // At the top level the hinge's row lists the material of the pin inside it.
@@ -1840,6 +1840,148 @@ fn warnings_name_the_rows_components_and_bodies_of_each_problem() {
     assert_eq!(warnings(&r), expected("mass_unknown"), "{r}");
     crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     assert_eq!(warnings(&run(&mut s, "assembly.bom", json!({}))), expected("mass_assumed"));
+}
+
+/// A row lists each body's material by its grade when it has one (else by its name), says where
+/// the grades came from (`library`: the reviewed grade library, `user`: typed in), and is `grade`
+/// when every body's material has a grade, however many; one material without a grade makes it
+/// `generic`. `material_generic` names the bodies whose material has no grade, and
+/// `material_grade_unreviewed` the bodies whose grade was typed in.
+#[test]
+fn a_rows_material_is_its_grade_and_says_where_each_grade_came_from() {
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "Bracket alloy", "density_g_cm3": 2.70, "grade": "6082-T6"}));
+    let parts: [(&str, &[(&str, &str)]); 5] = [
+        ("Plate", &[("PlateA", "6061-T6"), ("PlateB", "6061-T6")]),
+        ("Pin", &[("PinBody", "Steel")]),
+        ("Bracket", &[("BracketBody", "Bracket alloy")]),
+        ("Mixed", &[("MixedA", "6061-T6"), ("MixedB", "Bracket alloy")]),
+        ("Half", &[("HalfA", "6061-T6"), ("HalfB", "Steel")]),
+    ];
+    for (k, (component, bodies)) in parts.iter().enumerate() {
+        run(&mut s, "component.create", json!({"name": component}));
+        for (i, (body, material)) in bodies.iter().enumerate() {
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20 * i, 20 * k, 0], "body_name": body}));
+            run(&mut s, "material.assign", json!({"bodies": [body], "material": material, "acknowledge_reference": true}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let r = run(&mut s, "assembly.bom", json!({}));
+    for (definition, material, source, status) in [
+        ("Plate", "6061-T6", "library", "grade"),
+        ("Pin", "Steel", "", "generic"),
+        ("Bracket", "6082-T6", "user", "grade"),
+        ("Mixed", "6061-T6; 6082-T6", "library; user", "grade"),
+        ("Half", "6061-T6; Steel", "library", "generic"),
+    ] {
+        let row = row_of(&r, definition);
+        assert_eq!(
+            (row["material"].as_str(), row["grade_source"].as_str(), row["material_status"].as_str()),
+            (Some(material), Some(source), Some(status)),
+            "{definition}: {row}"
+        );
+    }
+    // Each warning's rows, in item order, and the bodies concerned in that order.
+    let expect = |concerned: &[(&str, &[&str])]| {
+        let mut rows: Vec<(u64, Vec<String>)> = concerned
+            .iter()
+            .map(|(definition, bodies)| (row_of(&r, definition)["item"].as_u64().unwrap(), bodies.iter().map(|b| b.to_string()).collect()))
+            .collect();
+        rows.sort();
+        Some((rows.iter().map(|(item, _)| *item).collect::<Vec<u64>>(), rows.into_iter().flat_map(|(_, b)| b).collect::<Vec<String>>()))
+    };
+    let found = warnings(&r);
+    let of = |code: &str| found.iter().find(|w| w.0 == code).map(|(_, rows, _, bodies)| (rows.clone(), bodies.clone()));
+    assert_eq!(of("material_generic"), expect(&[("Pin", &["PinBody"]), ("Half", &["HalfB"])]), "{r}");
+    assert_eq!(of("material_grade_unreviewed"), expect(&[("Bracket", &["BracketBody"]), ("Mixed", &["MixedB"])]), "{r}");
+    assert_eq!(of("material_process_mismatch"), None, "{r}");
+}
+
+/// A part whose material was made with `material.create` and a typed grade is listed by that
+/// grade as the user's, `grade`, with a `material_grade_unreviewed` warning naming its row,
+/// component and body; it is no longer `generic`.
+#[test]
+fn a_typed_grade_is_listed_as_the_users_and_warned_about_as_unreviewed() {
+    let mut s = shop_assembly();
+    run(&mut s, "material.create", json!({"name": "Plate alloy", "density_g_cm3": 2.70, "grade": "6082-T6"}));
+    run(&mut s, "material.assign", json!({"bodies": ["PlateBody"], "material": "Plate alloy"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let plate = row_of(&r, "Plate");
+    assert_eq!(
+        (plate["material"].as_str(), plate["grade_source"].as_str(), plate["material_status"].as_str()),
+        (Some("6082-T6"), Some("user"), Some("grade")),
+        "{r}"
+    );
+    let item = plate["item"].as_u64().unwrap();
+    let found = warnings(&r);
+    let unreviewed: Vec<_> = found.iter().filter(|w| w.0 == "material_grade_unreviewed").cloned().collect();
+    assert_eq!(unreviewed, [("material_grade_unreviewed".to_string(), vec![item], vec![id(&s, "Plate")], vec!["PlateBody".to_string()])], "{r}");
+    assert!(found.iter().filter(|w| w.0 == "material_generic").all(|w| !w.1.contains(&item)), "{r}");
+}
+
+/// A library grade made by one process only (a laser-sintering powder) is warned about on a part
+/// whose process, the part property or else the free property, is another one; its own process in
+/// any case is no warning, and an empty process gives only `process_missing`. A grade for any
+/// process is never warned about.
+#[test]
+fn a_grade_for_one_process_only_is_warned_about_on_a_part_made_another_way() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "HousingBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Housing", "part_number": "HS-1", "process": "CNC", "finish": "原样"}));
+    run(&mut s, "material.assign", json!({"bodies": ["HousingBody"], "material": "PA12", "acknowledge_reference": true}));
+    let housing = id(&s, "Housing");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let row = &r["rows"][0];
+    assert_eq!(
+        (row["material"].as_str(), row["grade_source"].as_str(), row["material_status"].as_str(), row["process"].as_str()),
+        (Some("PA12"), Some("library"), Some("grade"), Some("CNC")),
+        "{r}"
+    );
+    let mismatch = || vec![("material_process_mismatch".to_string(), vec![1], vec![housing], vec!["HousingBody".to_string()])];
+    assert_eq!(warnings(&r), mismatch(), "{r}");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Housing", "process": "sls"}));
+    assert!(warnings(&run(&mut s, "assembly.bom", json!({}))).is_empty(), "its own process, in any case");
+
+    // A free property fills the empty part property and is read the same way.
+    run(&mut s, "component.metadata.set", json!({"component": "Housing", "process": "", "properties": {"process": "milling"}}));
+    assert_eq!(warnings(&run(&mut s, "assembly.bom", json!({}))), mismatch());
+    run(&mut s, "component.metadata.set", json!({"component": "Housing", "properties": {"process": "Selective Laser Sintering"}}));
+    assert!(warnings(&run(&mut s, "assembly.bom", json!({}))).is_empty());
+
+    // No process: only `process_missing`.
+    run(&mut s, "component.metadata.set", json!({"component": "Housing", "properties": {"process": ""}}));
+    assert_eq!(warnings(&run(&mut s, "assembly.bom", json!({}))), [("process_missing".to_string(), vec![1], vec![housing], vec![])]);
+
+    run(&mut s, "component.metadata.set", json!({"component": "Housing", "process": "CNC"}));
+    run(&mut s, "material.assign", json!({"bodies": ["HousingBody"], "material": "6061-T6", "acknowledge_reference": true}));
+    assert!(warnings(&run(&mut s, "assembly.bom", json!({}))).is_empty(), "a grade for any process");
+}
+
+/// The free property `material` is compared with the grade of a material that has one and with
+/// the material's name, in any case: either names it. Another grade is a mismatch.
+#[test]
+fn the_free_property_material_is_compared_with_the_grade_when_the_material_has_one() {
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "AlMg sheet", "density_g_cm3": 2.68, "grade": "5052-H32"}));
+    for (component, body, material, x) in [("Panel", "PanelBody", "AlMg sheet", 0), ("Rod", "RodBody", "Steel", 50)] {
+        run(&mut s, "component.create", json!({"name": component}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 2, "corner": [x, 0, 0], "body_name": body}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+    }
+    let mismatched = |s: &mut Session| -> Vec<Vec<String>> {
+        warnings(&run(s, "assembly.bom", json!({}))).into_iter().filter(|w| w.0 == "material_property_mismatch").map(|w| w.3).collect()
+    };
+    run(&mut s, "component.metadata.set", json!({"component": "Panel", "properties": {"material": "5052-h32"}}));
+    run(&mut s, "component.metadata.set", json!({"component": "Rod", "properties": {"material": "steel"}}));
+    assert!(mismatched(&mut s).is_empty());
+    run(&mut s, "component.metadata.set", json!({"component": "Panel", "properties": {"material": "AlMg sheet"}}));
+    assert!(mismatched(&mut s).is_empty(), "the material's own name names it too");
+    run(&mut s, "component.metadata.set", json!({"component": "Panel", "properties": {"material": "5083-H111"}}));
+    assert_eq!(mismatched(&mut s), [["PanelBody".to_string()]]);
 }
 
 /// #23: the CSV starts with a UTF-8 byte order mark (so a spreadsheet shows Chinese text), keeps
@@ -2047,4 +2189,467 @@ fn a_bill_of_materials_stopped_while_comparing_writes_nothing() {
     let r = run(&mut s, "assembly.bom", json!({}));
     assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(1), "unwatched, it runs: {r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part whose two bodies follow its part material, from the grade library: the row's material
+/// is 6061-T6 from the library, then 304, and what one weighs changes by 7.9 / 2.70.
+#[test]
+fn a_rows_material_is_its_parts_material_when_the_bodies_follow_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    for (body, x) in [("BracketA", 0), ("BracketB", 20)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "part_number": "BR-7", "process": "CNC", "finish": "anodised"}));
+    let mut weights = Vec::new();
+    for grade in ["6061-T6", "304"] {
+        run(&mut s, "component.material.set", json!({"component": "Bracket", "material": grade, "acknowledge_reference": true}));
+        let r = run(&mut s, "assembly.bom", json!({}));
+        let row = row_of(&r, "Bracket");
+        assert_eq!(
+            (row["material"].as_str(), row["grade_source"].as_str(), row["material_status"].as_str(), row["mass_status"].as_str()),
+            (Some(grade), Some("library"), Some("grade"), Some("measured")),
+            "{r}"
+        );
+        assert!(warnings(&r).is_empty(), "{r}");
+        weights.push(row["mass_g"].as_f64().unwrap());
+    }
+    assert!(near(weights[0], 2.0 * 2.70) && near(weights[1] / weights[0], 7.9 / 2.70), "{weights:?}");
+}
+
+/// A free property `material` that is not the part material (A2-70 on a bolt whose part material
+/// is 304) is warned about. `material.adopt_property` will not take A2-70 for 304: the grade
+/// library has no A2-70, so it is refused with a way on, and nothing changes.
+#[test]
+fn a_free_material_that_is_not_the_part_material_is_warned_about_and_never_adopted_as_a_guess() {
+    let mut s = shop_assembly();
+    run(&mut s, "component.material.set", json!({"component": "Bolt", "material": "304", "acknowledge_reference": true}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let bolt = row_of(&r, "Bolt");
+    assert_eq!((bolt["material"].as_str(), bolt["material_status"].as_str()), (Some("304"), Some("grade")), "{r}");
+    let item = bolt["item"].as_u64().unwrap();
+    let mismatch: Vec<_> = warnings(&r).into_iter().filter(|w| w.0 == "material_property_mismatch").collect();
+    assert_eq!(mismatch, [("material_property_mismatch".to_string(), vec![item], vec![id(&s, "Bolt")], vec!["BoltBody".to_string()])], "{r}");
+
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    for p in [json!({"component": "Bolt"}), json!({"component": "Bolt", "acknowledge_reference": true})] {
+        let refused = s.execute("material.adopt_property", &p).unwrap_err().to_string();
+        for says in ["A2-70", "material.create", "grade"] {
+            assert!(refused.contains(says), "{p}: {refused}");
+        }
+    }
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "nothing changes");
+    let read = run(&mut s, "component.metadata", json!({"component": "Bolt"}));
+    assert_eq!((read["part_material"]["material"].as_str(), read["properties"]["material"].as_str()), (Some("304"), Some("A2-70")), "{read}");
+}
+
+/// `material.adopt_property` makes the free property `material` the part material when it names
+/// one exactly, in any case: a built-in material, a design material by its name or its grade, or a
+/// grade of the grade library (whose first use needs `acknowledge_reference`). The free property
+/// goes in the same undo step, and the reply and the command's help say so. A grade two design
+/// materials share names neither, and is refused.
+#[test]
+fn a_free_material_naming_a_material_exactly_becomes_the_part_material() {
+    let help = crate::find_command("material.adopt_property").map(|c| c.params).unwrap_or_default();
+    assert!(help.contains("removed_property"), "{help}");
+    let mut s = shop_assembly();
+    run(&mut s, "material.create", json!({"name": "Plate alloy", "density_g_cm3": 2.70, "grade": "6082-T6"}));
+    let undo = s.undo.len();
+    let read = |s: &mut Session, c: &str| run(s, "component.metadata", json!({"component": c}));
+    for (component, property, part_material) in
+        [("Washer", "steel", "Steel"), ("Plate", "6082-t6", "Plate alloy"), ("Bracket", "plate alloy", "Plate alloy")]
+    {
+        run(&mut s, "component.metadata.set", json!({"component": component, "properties": {"material": property}}));
+        let adopted = run(&mut s, "material.adopt_property", json!({"component": component}));
+        assert_eq!((adopted["material"].as_str(), adopted["property"].as_str()), (Some(part_material), Some(property)), "{adopted}");
+        assert_eq!(adopted["removed_property"], "material", "the reply says the free property is gone: {adopted}");
+        let r = read(&mut s, component);
+        assert_eq!(r["part_material"]["material"].as_str(), Some(part_material), "{r}");
+        assert!(r["properties"].get("material").is_none(), "the free property is gone: {r}");
+    }
+    assert_eq!(s.undo.len(), undo + 6, "one undo step each");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Pin", "properties": {"material": "6061-T6"}}));
+    let refused = s.execute("material.adopt_property", &json!({"component": "Pin"})).unwrap_err().to_string();
+    assert!(refused.contains("acknowledge_reference"), "{refused}");
+    let adopted = run(&mut s, "material.adopt_property", json!({"component": "Pin", "acknowledge_reference": true}));
+    assert_eq!((adopted["material"].as_str(), adopted["grade_source"].as_str()), (Some("6061-T6"), Some("library")), "{adopted}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = read(&mut s, "Pin");
+    assert!(r["part_material"].is_null() && r["properties"]["material"] == "6061-T6", "undone in one step: {r}");
+
+    run(&mut s, "material.create", json!({"name": "Other alloy", "density_g_cm3": 2.69, "grade": "6082-T6"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Pin", "properties": {"material": "6082-T6"}}));
+    let refused = s.execute("material.adopt_property", &json!({"component": "Pin"})).unwrap_err().to_string();
+    assert!(refused.contains("Plate alloy") && refused.contains("Other alloy"), "names both: {refused}");
+    assert!(s.execute("material.adopt_property", &json!({"component": "Hinge"})).is_err(), "no free property material");
+}
+
+/// A free property `material` that names the part's material by its name or by its grade, in any
+/// case, matches it, as `material.adopt_property` reads it: no `material_property_mismatch`. Any
+/// other text is one.
+#[test]
+fn a_free_material_naming_the_part_material_by_its_name_or_grade_is_no_mismatch() {
+    let mut s = shop_assembly();
+    run(&mut s, "material.create", json!({"name": "Plate alloy", "density_g_cm3": 2.70, "grade": "6082-T6"}));
+    run(&mut s, "component.material.set", json!({"component": "Bracket", "material": "Plate alloy"}));
+    let bracket = id(&s, "Bracket");
+    let mismatch = |s: &mut Session| {
+        let r = run(s, "assembly.bom", json!({}));
+        warnings(&r).into_iter().any(|(code, _, components, _)| code == "material_property_mismatch" && components.contains(&bracket))
+    };
+    for named in ["Plate alloy", "PLATE ALLOY", "6082-T6", "6082-t6"] {
+        run(&mut s, "component.metadata.set", json!({"component": "Bracket", "properties": {"material": named}}));
+        assert!(!mismatch(&mut s), "`{named}` names the part material");
+    }
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "properties": {"material": "6061-T6"}}));
+    assert!(mismatch(&mut s), "another grade");
+}
+
+/// Two definitions that share a part number are one part when their bodies are made of the same
+/// materials, whether a body has it of its own or by its part material; a part material that
+/// differs makes them a conflict in `material`.
+#[test]
+fn parts_made_of_one_material_by_part_material_or_by_assignment_are_one_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "LeftBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Left", "part_number": "BL-1"}));
+    run(&mut s, "component.paste_new", json!({"component": "Left", "translate": [30, 0, 0]}));
+    let right = s.doc.components.iter().map(|c| c.id).max().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["LeftBody"], "material": "Steel"}));
+    run(&mut s, "component.material.set", json!({"component": right, "material": "Steel"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("BL-1", 2)], "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+    run(&mut s, "component.material.set", json!({"component": right, "material": "Aluminum"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.len(), 2, "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["material"]), "{r}");
+}
+
+/// What one component says of its declared mass, as `component.metadata` reads it back.
+fn declared_mass_of(s: &mut Session, component: Value) -> Value {
+    run(s, "component.metadata", json!({"component": component}))["declared_mass"].clone()
+}
+
+/// A bought part takes the mass its supplier declares, with where that value came from: its row
+/// weighs that, `declared`, with the source in the reply and the JSON file (the CSV keeps its
+/// columns), the totals count it, and only the bracket is still unknown. The root's properties
+/// list the declaration. A made part takes none, and neither does a value without a source, a
+/// mass that is not a positive number, or a component that does not exist: nothing changes. One
+/// undo step; the same value again is no change; `null` clears it.
+#[test]
+fn a_bought_part_takes_a_declared_mass_with_its_source_and_a_made_one_takes_none() {
+    let mut s = shop_assembly();
+    let bolt = id(&s, "Bolt");
+    let undo = s.undo.len();
+    let set = run(&mut s, "component.mass.set", json!({"component": "Bolt", "mass_g": 3.1, "source": "供应商规格书"}));
+    assert_eq!(
+        (set["component"].as_u64(), set["name"].as_str(), set["mass_g"].as_f64(), set["source"].as_str()),
+        (Some(bolt), Some("Bolt"), Some(3.1), Some("供应商规格书")),
+        "{set}"
+    );
+    assert_eq!(set["changed"], json!([{"component": bolt, "name": "Bolt"}]), "{set}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert_eq!(declared_mass_of(&mut s, json!("Bolt")), json!({"mass_g": 3.1, "source": "供应商规格书"}));
+
+    let (plate, pin, washer) = (body_mass(&mut s, "PlateBody"), body_mass(&mut s, "PinBody"), body_mass(&mut s, "WasherBody"));
+    let dir = scratch("declared-mass");
+    let r = run(&mut s, "assembly.bom", json!({"path": dir.join("bom.json").to_string_lossy()}));
+    let row = row_of(&r, "Bolt");
+    assert_eq!(
+        (row["mass_g"].as_f64(), row["mass_status"].as_str(), row["mass_source"].as_str()),
+        (Some(3.1), Some("declared"), Some("供应商规格书")),
+        "{row}"
+    );
+    for definition in ["Plate", "Pin", "Washer"] {
+        assert_eq!(row_of(&r, definition)["mass_source"], "", "a measured row has no source: {r}");
+    }
+    assert_eq!(r["unknown_mass_rows"], json!([row_of(&r, "Bracket")["item"]]), "only the bracket: {r}");
+    let known = 3.0 * plate + 2.0 * pin + washer + 3.1;
+    assert!(near(r["known_mass_g"].as_f64().unwrap_or(f64::NAN), known), "{known}: {r}");
+    assert!(!warnings(&r).iter().any(|(code, _, components, _)| code == "mass_unknown" && components.contains(&bolt)), "{r}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("bom.json")).unwrap()).unwrap();
+    let written = file["rows"].as_array().unwrap().iter().find(|row| row["definition"] == "Bolt").cloned().unwrap_or_default();
+    assert_eq!((written["mass_status"].as_str(), written["mass_source"].as_str()), (Some("declared"), Some("供应商规格书")), "{file}");
+    run(&mut s, "assembly.bom", json!({"path": dir.join("bom.csv").to_string_lossy()}));
+    let table = csv_table(&std::fs::read_to_string(dir.join("bom.csv")).unwrap());
+    assert!(!table[0].iter().any(|h| h == "mass_source"), "the CSV keeps its columns: {:?}", table[0]);
+    let line = table.iter().find(|l| l.get(column(&table, "definition")).is_some_and(|d| d == "Bolt")).unwrap();
+    assert_eq!((line[column(&table, "mass_g")].as_str(), line[column(&table, "mass_status")].as_str()), ("3.1", "declared"));
+
+    let p = run(&mut s, "component.properties", json!({"component": "root"}));
+    assert_eq!(p["declared"], json!([{"component": bolt, "name": "Bolt", "mass_g": 3.1, "source": "供应商规格书"}]), "{p}");
+
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    for (params, says) in [
+        (json!({"component": "Plate", "mass_g": 50, "source": "a guess"}), "bought"),
+        (json!({"component": "Bolt", "mass_g": 3.2}), "source"),
+        (json!({"component": "Bolt", "mass_g": 3.2, "source": "  "}), "source"),
+        (json!({"component": "Bolt", "mass_g": 3.2, "source": 7}), "source"),
+        (json!({"component": "Bolt", "mass_g": 0, "source": "x"}), "mass_g"),
+        (json!({"component": "Bolt", "mass_g": -1, "source": "x"}), "mass_g"),
+        (json!({"component": "Bolt", "mass_g": "3", "source": "x"}), "mass_g"),
+        (json!({"component": "Bolt", "mass_g": 1e308, "source": "x"}), "1e9"),
+        (json!({"component": "Bolt", "mass_g": 1.000_001e9, "source": "x"}), "1e9"),
+        (json!({"component": "Bolt", "source": "x"}), "mass_g"),
+        (json!({"component": "Nothing", "mass_g": 1, "source": "x"}), "Nothing"),
+    ] {
+        let refused = s.execute("component.mass.set", &params).map(|v| v.to_string()).unwrap_err().to_string();
+        assert!(refused.contains(says), "{params}: {refused}");
+    }
+    let refused = s.execute("component.mass.set", &json!({"component": "Plate", "mass_g": 50, "source": "a guess"})).unwrap_err().to_string();
+    assert!(refused.contains("purchased") && refused.contains("standard"), "says which parts take one: {refused}");
+    assert_eq!((&*s.doc, s.undo.len()), (&*doc, undo), "nothing changes");
+
+    let again = run(&mut s, "component.mass.set", json!({"component": bolt, "mass_g": 3.1, "source": "供应商规格书"}));
+    assert_eq!((again["changed"].clone(), s.undo.len()), (json!([]), undo), "the same value again is no change: {again}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(declared_mass_of(&mut s, json!("Bolt")), Value::Null, "undone in one step");
+    assert_eq!(row_of(&run(&mut s, "assembly.bom", json!({})), "Bolt")["mass_status"], "unknown");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(row_of(&run(&mut s, "assembly.bom", json!({})), "Bolt")["mass_status"], "declared");
+    let cleared = run(&mut s, "component.mass.set", json!({"component": "Bolt", "mass_g": null}));
+    assert!(cleared["mass_g"].is_null() && cleared["source"].is_null(), "{cleared}");
+    assert_eq!(declared_mass_of(&mut s, json!("Bolt")), Value::Null);
+
+    // A saved value past the bound (a damaged file) is used by no reader: the bolt is unknown.
+    if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == bolt) {
+        c.declared_mass = Some(solidcraft_doc::declared_mass::DeclaredMass { mass_g: 1e308, source: "x".into() });
+    }
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!((&row_of(&r, "Bolt")["mass_g"], row_of(&r, "Bolt")["mass_status"].as_str()), (&Value::Null, Some("unknown")), "{r}");
+    let p = run(&mut s, "component.properties", json!({"component": "Bolt"}));
+    assert_eq!((&p["total"]["mass_g"], p["total"]["mass_status"].as_str()), (&Value::Null, Some("unknown")), "{p}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn insert_screw(s: &mut Session, x: f64) -> u64 {
+    let r = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [x, 0, 0]}));
+    r["component"].as_u64().unwrap_or_else(|| panic!("{r}"))
+}
+
+/// A standard part's declared mass belongs to its size: set on one screw it is every screw of
+/// that size's, a screw of that size inserted later has it too, and the design keeps it when no
+/// screw of that size is left. The reply names every definition it changed. A value without a
+/// source is refused; `null` clears it for the size, and the screws are unknown again.
+#[test]
+fn a_standard_parts_declared_mass_is_its_sizes_and_the_design_keeps_it() {
+    let mut s = Session::default();
+    let (a, b) = (insert_screw(&mut s, 0.0), insert_screw(&mut s, 30.0));
+    let refused = s.execute("component.mass.set", &json!({"component": a, "mass_g": 4.2})).unwrap_err().to_string();
+    assert!(refused.contains("source"), "{refused}");
+    let set = run(&mut s, "component.mass.set", json!({"component": a, "mass_g": 4.2, "source": "ISO 4762 catalogue"}));
+    let changed: Vec<u64> = set["changed"].as_array().unwrap_or_else(|| panic!("{set}")).iter().filter_map(|c| c["component"].as_u64()).collect();
+    assert_eq!(changed, [a, b], "{set}");
+    assert_eq!(set["part"], json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20.0}), "{set}");
+    assert_eq!(declared_mass_of(&mut s, json!(b)), json!({"mass_g": 4.2, "source": "ISO 4762 catalogue"}));
+
+    let c = insert_screw(&mut s, 60.0);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let row = &r["rows"][0];
+    assert_eq!(
+        (row["count"].as_u64(), row["mass_g"].as_f64(), row["mass_status"].as_str(), row["mass_source"].as_str()),
+        (Some(3), Some(4.2), Some("declared"), Some("ISO 4762 catalogue")),
+        "{r}"
+    );
+    assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), 3.0 * 4.2), "{r}");
+    let p = run(&mut s, "component.properties", json!({"component": c}));
+    assert_eq!(p["total"]["mass_status"], "declared", "{p}");
+    assert!(near(p["total"]["mass_g"].as_f64().unwrap_or(f64::NAN), 4.2), "the third screw: {p}");
+    assert!(near(design_mass(&mut s), 3.0 * 4.2));
+
+    for screw in [a, b, c] {
+        run(&mut s, "component.delete", json!({"component": screw}));
+    }
+    let d = insert_screw(&mut s, 0.0);
+    assert_eq!(declared_mass_of(&mut s, json!(d)), json!({"mass_g": 4.2, "source": "ISO 4762 catalogue"}), "the design kept it");
+    let cleared = run(&mut s, "component.mass.set", json!({"component": d, "mass_g": null}));
+    assert_eq!(cleared["changed"], json!([{"component": d, "name": s.doc.components.iter().find(|x| x.id == d).unwrap().name}]), "{cleared}");
+    let e = insert_screw(&mut s, 30.0);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!((r["rows"][0]["mass_status"].as_str(), &r["rows"][0]["mass_g"]), (Some("unknown"), &Value::Null), "{r}");
+    assert_eq!(declared_mass_of(&mut s, json!(e)), Value::Null);
+}
+
+/// A bought part without bodies (a tube of grease, listed only) weighs what is declared for it in
+/// the bill of materials and in the design's properties, whose centre of mass is then unknown; a
+/// bought part with a material weighs the declared value and says what its material would make
+/// it weigh (`modelled_mass_g`). Weighing bodies without a material at the default density
+/// changes no declared value, and the values are saved and read back.
+#[test]
+fn a_declared_mass_counts_without_bodies_wins_over_a_material_and_is_saved() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Grease"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Spacer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "body_name": "SpacerBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "material.assign", json!({"bodies": ["SpacerBody"], "material": "Steel"}));
+    for (name, part_number) in [("Grease", "GR-1"), ("Spacer", "SP-1")] {
+        run(&mut s, "component.metadata.set", json!({"component": name, "part_number": part_number, "bom_type": "purchased"}));
+    }
+    run(&mut s, "component.mass.set", json!({"component": "Grease", "mass_g": 12, "source": "tube label"}));
+    run(&mut s, "component.mass.set", json!({"component": "Spacer", "mass_g": 2, "source": "datasheet"}));
+    let check = |s: &mut Session| {
+        let r = run(s, "assembly.bom", json!({}));
+        for (definition, mass) in [("Grease", 12.0), ("Spacer", 2.0)] {
+            let row = row_of(&r, definition);
+            assert_eq!((row["mass_g"].as_f64(), row["mass_status"].as_str()), (Some(mass), Some("declared")), "{definition}: {r}");
+        }
+        assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), 14.0), "{r}");
+        let p = run(s, "component.properties", json!({"component": "root"}));
+        assert!(near(p["total"]["mass_g"].as_f64().unwrap_or(f64::NAN), 14.0), "the grease counts: {p}");
+        assert_eq!(p["total"]["mass_status"], "declared", "{p}");
+        assert!(p["total"]["center_of_mass"].is_null() && p["total"]["inertia_g_mm2"].is_null(), "the grease has no centre: {p}");
+        let spacer = run(s, "component.properties", json!({"component": "Spacer"}));
+        let body = &spacer["bodies"][0];
+        assert_eq!((body["mass_g"].as_f64(), body["mass_status"].as_str()), (Some(2.0), Some("declared")), "{spacer}");
+        assert!(near(body["modelled_mass_g"].as_f64().unwrap_or(f64::NAN), 200.0 * 7.85 / 1000.0), "Steel would weigh: {spacer}");
+        assert!(spacer["total"]["center_of_mass"].is_array(), "the spacer has a centre: {spacer}");
+    };
+    check(&mut s);
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
+    check(&mut s);
+
+    let dir = scratch("declared-mass-saved");
+    for name in ["d.solidcraft", "d.json"] {
+        let path = dir.join(name);
+        run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!(declared_mass_of(&mut opened, json!("Grease")), json!({"mass_g": 12.0, "source": "tube label"}), "{name}");
+        check(&mut opened);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A bought part whose declared mass stays when it is made again: the value is kept, but the
+/// part weighs by its bodies, and the bill of materials and the properties warn that a declared
+/// mass is not used. Bought again, it weighs the declared value again.
+#[test]
+fn a_declared_mass_on_a_part_made_again_is_kept_but_not_used() {
+    let mut s = shop_assembly();
+    let bolt = id(&s, "Bolt");
+    run(&mut s, "component.mass.set", json!({"component": "Bolt", "mass_g": 3.1, "source": "供应商规格书"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bolt", "bom_type": "normal"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let row = row_of(&r, "Bolt");
+    assert_eq!((&row["mass_g"], row["mass_status"].as_str()), (&Value::Null, Some("unknown")), "{row}");
+    let item = row["item"].as_u64().unwrap();
+    assert!(warnings(&r).contains(&("mass_declared_on_make".into(), vec![item], vec![bolt], Vec::new())), "{r}");
+    let p = run(&mut s, "component.properties", json!({"component": "Bolt"}));
+    assert_eq!(p["total"]["mass_status"], "unknown", "{p}");
+    let warned = p["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("mass_declared_on_make"))));
+    assert!(warned, "{p}");
+    assert_eq!(p["declared"], json!([]), "{p}");
+    assert_eq!(declared_mass_of(&mut s, json!("Bolt")), json!({"mass_g": 3.1, "source": "供应商规格书"}), "kept");
+    let refused = s.execute("component.mass.set", &json!({"component": "Bolt", "mass_g": 3.3, "source": "x"})).unwrap_err().to_string();
+    assert!(refused.contains("bought"), "{refused}");
+    run(&mut s, "component.metadata.set", json!({"component": "Bolt", "bom_type": "purchased"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(row_of(&r, "Bolt")["mass_status"], "declared", "{r}");
+    assert!(!warnings(&r).iter().any(|(code, ..)| code == "mass_declared_on_make"), "{r}");
+}
+
+/// Two bought parts that share a part number and are alike in every other way are one row only
+/// when their declared masses are equal: with a value on one of them they are two rows and a
+/// conflict in `mass`, and the reply that set it names the other definition as having none.
+#[test]
+fn two_bought_parts_with_one_part_number_are_one_row_only_with_one_declared_mass() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Clip"}));
+    run(&mut s, "solid.box", json!({"length": 8, "width": 4, "height": 2, "body_name": "ClipBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Clip", "part_number": "CL-1", "description": "Clip", "bom_type": "purchased"}));
+    run(&mut s, "component.paste_new", json!({"component": "Clip", "translate": [20, 0, 0]}));
+    let clip = id(&s, "Clip");
+    let other = s.doc.components.iter().map(|c| c.id).max().unwrap();
+    let other_name = s.doc.components.iter().find(|c| c.id == other).unwrap().name.clone();
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(rows_and_conflicts(&r).0.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("CL-1", 2)], "{r}");
+
+    let set = run(&mut s, "component.mass.set", json!({"component": clip, "mass_g": 1.5, "source": "datasheet"}));
+    assert_eq!(set["undeclared"], json!([{"component": other, "name": other_name}]), "{set}");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.len(), 2, "{r}");
+    assert_eq!(conflicts.len(), 1, "{r}");
+    assert_eq!(conflicts[0]["differs"], json!(["mass"]), "{r}");
+
+    let set = run(&mut s, "component.mass.set", json!({"component": other, "mass_g": 1.5, "source": "datasheet, page 2"}));
+    assert_eq!(set["undeclared"], json!([]), "{set}");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let (rows, conflicts) = rows_and_conflicts(&r);
+    assert_eq!(rows.iter().map(|(pn, _, n)| (pn.as_str(), *n)).collect::<Vec<_>>(), [("CL-1", 2)], "{r}");
+    assert!(conflicts.is_empty(), "{r}");
+    assert_eq!((r["rows"][0]["mass_g"].as_f64(), r["rows"][0]["mass_source"].as_str()), (Some(1.5), Some("datasheet; datasheet, page 2")), "{r}");
+    run(&mut s, "component.mass.set", json!({"component": other, "mass_g": 1.6, "source": "datasheet"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(rows_and_conflicts(&r).1.first().map(|c| c["differs"].clone()), Some(json!(["mass"])), "{r}");
+}
+
+/// A bought module whose declared mass covers everything in it counts once however its parts are
+/// declared: two placements of a 100 g module that each hold a 5 g declared screw weigh 200 g,
+/// not 210 g, in the bill of materials (listed whole, its contents kept out of it), the design's
+/// properties and the measure of every body. The inner value is warned about as not used. Each
+/// body weighs the module's mass spread over its volume, and so does the screw's placement in a
+/// module, which lists the module's declaration. Measured alone, the screw weighs its own, with a
+/// warning that wherever it is placed the module's value counts instead.
+#[test]
+fn a_bought_module_declared_whole_counts_once_over_the_parts_declared_inside_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Module"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "ModuleBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Screw", "parent": "Module"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 10, "base": [5, 5, 12], "body_name": "ScrewBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "Module", "translate": [50, 0, 0]}));
+    run(&mut s, "component.metadata.set", json!({"component": "Module", "part_number": "MOD-1", "bom_type": "purchased"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Screw", "part_number": "SC-1", "bom_type": "purchased"}));
+    run(&mut s, "component.mass.set", json!({"component": "Module", "mass_g": 100, "source": "module datasheet"}));
+    run(&mut s, "component.mass.set", json!({"component": "Screw", "mass_g": 5, "source": "screw datasheet"}));
+    let (module, screw) = (id(&s, "Module"), id(&s, "Screw"));
+
+    for levels in ["flat", "top"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        assert_eq!(rows_and_conflicts(&r).0, [("MOD-1".into(), "Module".into(), 2)], "{levels}: {r}");
+        assert_eq!((r["rows"][0]["mass_g"].as_f64(), r["rows"][0]["mass_status"].as_str()), (Some(100.0), Some("declared")), "{r}");
+        assert!(near(r["total_mass_g"].as_f64().unwrap_or(f64::NAN), 200.0), "{levels}: {r}");
+        let nested = warnings(&r).into_iter().find(|(code, ..)| code == "mass_declared_nested");
+        assert!(nested.is_some_and(|(_, _, components, _)| components.contains(&screw)), "{levels}: {r}");
+    }
+    let p = run(&mut s, "component.properties", json!({"component": "root"}));
+    assert!(near(p["total"]["mass_g"].as_f64().unwrap_or(f64::NAN), 200.0), "200 g, not 210 g: {p}");
+    assert_eq!(p["total"]["mass_status"], "declared", "{p}");
+    assert_eq!(p["declared"], json!([{"component": module, "name": "Module", "mass_g": 100.0, "source": "module datasheet"}]), "{p}");
+    let warned = p["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("mass_declared_nested"))));
+    assert!(warned, "{p}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert!(near(m["total"]["mass_g"].as_f64().unwrap_or(f64::NAN), 200.0), "{m}");
+    let screw_volume = std::f64::consts::PI * 2.5 * 2.5 * 10.0;
+    let share = 100.0 * 4000.0 / (4000.0 + screw_volume);
+    let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "ModuleBody").cloned().unwrap_or_default();
+    assert_eq!(body["mass_status"], "declared", "{m}");
+    assert!((body["mass_g"].as_f64().unwrap_or(f64::NAN) - share).abs() < 1e-3 * share, "{share}: {m}");
+    let alone = run(&mut s, "component.properties", json!({"component": "Screw"}));
+    assert!(near(alone["total"]["mass_g"].as_f64().unwrap_or(f64::NAN), 5.0), "{alone}");
+    let nested =
+        |p: &Value| p["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("mass_declared_nested"))));
+    assert!(nested(&alone), "every placement of the screw is inside the module: {alone}");
+
+    let path = s.doc.first_path(screw);
+    let placed = run(&mut s, "occurrence.properties", json!({"occurrence": path.last().copied().unwrap_or_default(), "path": path}));
+    let screw_share = 100.0 - share;
+    assert!((placed["total"]["mass_g"].as_f64().unwrap_or(f64::NAN) - screw_share).abs() < 1e-3 * screw_share, "{screw_share}: {placed}");
+    assert_eq!(placed["total"]["mass_status"], "declared", "{placed}");
+    assert_eq!(placed["declared"], json!([{"component": module, "name": "Module", "mass_g": 100.0, "source": "module datasheet"}]), "{placed}");
+    assert!(nested(&placed), "{placed}");
 }

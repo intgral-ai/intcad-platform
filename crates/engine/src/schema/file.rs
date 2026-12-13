@@ -127,6 +127,10 @@ pub struct UrdfExportResult {
     /// link needs a mass (each listed once). A warning names them too.
     #[serde(default)]
     pub assumed_material: Vec<String>,
+    /// Bought parts with a declared mass and no closed body to carry it, by name: their links
+    /// carry no part of it (a warning names them too).
+    #[serde(default)]
+    pub not_in_dynamics: Vec<String>,
     /// What the export could not carry over as it is in the design.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
