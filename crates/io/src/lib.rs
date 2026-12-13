@@ -741,6 +741,14 @@ pub fn export_with_quality(
     export_with_parts(state, bodies, &[], format, name, meta, quality)
 }
 
+/// `bodies` as one STEP file named `<name>.step`, as [`export`] writes STEP: each body as it is
+/// (a caller that wants a part in its own frame places its bodies there first), with the design
+/// properties `meta` in the header.
+pub fn step_part(bodies: &[solidcraft_kernel::ExportBody], name: &str, meta: &Metadata) -> Result<Vec<u8>> {
+    let _span = solidcraft_profile::span("io", "step_part");
+    Ok(solidcraft_kernel::step_export_bodies(bodies, &step_header(format!("{name}.step"), meta))?.into_bytes())
+}
+
 /// [`export_with_quality`], and in 3MF each of `parts` (a name and the names of its bodies)
 /// written as one object with those bodies as its parts ([`model_xml_parts`], #8139).
 /// Bodies of a part that are not exported are left out of it. Other formats have no parts.
@@ -777,7 +785,7 @@ pub fn export_with_parts(
         Format::Step => {
             let bs: Vec<solidcraft_kernel::ExportBody> =
                 sel.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
-            solidcraft_kernel::step_export_bodies(&bs, &step_header(format!("{name}.step"), meta))?.into_bytes()
+            step_part(&bs, name, meta)?
         }
         Format::Iges => {
             let bs: Vec<solidcraft_kernel::ExportBody> =

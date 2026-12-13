@@ -376,6 +376,7 @@ pub(super) fn build(
     // Body assignment may put externally authored geometry into this graph. Freeze it explicitly.
     let owned_features: BTreeSet<_> = feats.iter().map(|f| f.id).collect();
     let declared = Declarations::new(source, &state);
+    let sheets = source.linked_sheet_bodies(origin.model);
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b)) && !owned_features.contains(&b.feature)) {
         if body.body.is_mesh() {
             return Err(bad(CMD, "Paste New of a reassigned mesh body is not supported yet"));
@@ -420,8 +421,11 @@ pub(super) fn build(
         if let Some(f) = scratch.doc_mut().feature_mut(id) {
             f.component = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
             f.body_names = vec![new_name];
-            if let Some(mass) = declared.carried_alone(&state, body) {
-                f.unlinked = vec![UnlinkedBodyProperties { declared: Some(mass) }];
+            let name = |path: &&str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+            let alone =
+                UnlinkedBodyProperties { declared: declared.carried_alone(&state, body), sheet_metal: sheets.get(body.definition_name()).map(name) };
+            if alone != UnlinkedBodyProperties::default() {
+                f.unlinked = vec![alone];
             }
         }
         new_ids.push(id);
