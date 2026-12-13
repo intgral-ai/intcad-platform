@@ -3122,6 +3122,10 @@ pub struct UnlinkedBodyProperties {
     /// The declared mass that covered it in that design ([`LinkedBodyProperties::declared`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<crate::declared_mass::CarriedMass>,
+    /// The design the body is sheet metal in ([`LinkedBodyProperties::sheet_metal`]), by its
+    /// file's name: its flat pattern is there, not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_metal: Option<String>,
 }
 
 impl DesignLink {
@@ -3131,6 +3135,7 @@ impl DesignLink {
         let name = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
         let kept = |p: &LinkedBodyProperties| UnlinkedBodyProperties {
             declared: p.declared.clone().map(|c| crate::declared_mass::CarriedMass { file: c.file.or_else(|| Some(name.to_string())), ..c }),
+            sheet_metal: p.sheet_metal.then(|| name.to_string()),
         };
         let mut out: Vec<_> = self.inherited.iter().map(kept).collect();
         while out.last().is_some_and(|p| *p == UnlinkedBodyProperties::default()) {
@@ -3993,34 +3998,38 @@ impl Document {
         bodies.into_iter().zip(found).filter_map(|(name, slot)| Some((name, slot.or_else(|| rest.next())?))).collect()
     }
 
-    /// The bodies of `model` that are sheet metal in the design they are linked from
-    /// ([`LinkedBodyProperties::sheet_metal`]), and the copies a pattern, a mirror or a move made
-    /// of them, by name, with that design's path as the link keeps it. Their flat patterns are
-    /// not here.
+    /// The bodies of `model` that are sheet metal in the design they come from, linked
+    /// ([`LinkedBodyProperties::sheet_metal`]) or no longer ([`UnlinkedBodyProperties::sheet_metal`]),
+    /// and the copies a pattern, a mirror or a move made of them, by name, with that design's path
+    /// as the link keeps it, or its file's name. Their flat patterns are not here.
     pub fn linked_sheet_bodies(&self, model: &crate::Model) -> std::collections::HashMap<String, &str> {
-        let links: std::collections::HashMap<u64, &DesignLink> =
-            self.links.values().filter(|l| l.inherited.iter().any(|p| p.sheet_metal)).map(|l| (l.feature, l)).collect();
-        if links.is_empty() {
+        // By Import, the design of each slot's body that is sheet metal there.
+        let kept = self.features.iter().filter(|f| !f.unlinked.is_empty() && matches!(f.kind, FeatureKind::Import { .. }));
+        let mut imports: std::collections::HashMap<u64, Vec<Option<&str>>> =
+            kept.map(|f| (f.id, f.unlinked.iter().map(|b| b.sheet_metal.as_deref()).collect())).collect();
+        imports.extend(self.links.values().map(|l| (l.feature, l.inherited.iter().map(|p| p.sheet_metal.then_some(l.path.as_str())).collect())));
+        imports.retain(|_, designs| designs.iter().any(Option::is_some));
+        if imports.is_empty() {
             return Default::default();
         }
         // Each with the feature that made it: a later body may take the name of one removed.
         let mut sheets: std::collections::HashMap<String, (u64, &str)> = std::collections::HashMap::new();
         for f in &self.features {
-            let link = links.get(&f.id);
+            let import = imports.get(&f.id);
             let sources = match &f.kind {
                 FeatureKind::Pattern { bodies, .. }
                 | FeatureKind::Mirror { bodies, combine: false, .. }
                 | FeatureKind::Move { bodies, copy: true, .. } => bodies.as_slice(),
                 _ => &[],
             };
-            if link.is_none() && !sources.iter().any(|b| sheets.contains_key(&**b)) {
+            if import.is_none() && !sources.iter().any(|b| sheets.contains_key(&**b)) {
                 continue;
             }
             let Some(result) = model.result(f.id).filter(|r| r.error.is_none() && !r.skipped) else { continue };
-            if let Some(link) = link {
-                for (name, slot) in self.linked_body_slots(link, &result.state) {
-                    if link.inherited.get(slot).is_some_and(|p| p.sheet_metal) {
-                        sheets.insert(name.to_string(), (f.id, link.path.as_str()));
+            if let Some(designs) = import {
+                for (name, slot) in self.linked_body_slots(f.id, &result.state) {
+                    if let Some(design) = designs.get(slot).copied().flatten() {
+                        sheets.insert(name.to_string(), (f.id, design));
                     }
                 }
                 continue;

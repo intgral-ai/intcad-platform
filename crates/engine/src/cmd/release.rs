@@ -7,7 +7,7 @@
 //! whether the package is ready to send and why not. A bought part has no files. A package that
 //! is not ready is written all the same, less the files that can't be: a part with a mesh body or
 //! an open surface has no STEP file, and a sheet metal body no flat pattern when another feature
-//! changed it or when it comes from a linked design.
+//! changed it or when it comes from another design, linked here or once linked here.
 //!
 //! The folder changes all at once or not at all: every file is made first, then written into a
 //! new folder beside it, which takes its place in one rename ([`vfs::replace_folder`]). Refused,
@@ -479,8 +479,8 @@ fn unlisted(s: &Session, ix: &Index, state: &ModelState, rows: &[BomRow], files:
 /// A planned part's files: its STEP file, and the DXF of each sheet metal body whose flat
 /// pattern is here and still describes it. What can't be written goes to `skipped` with why: the
 /// STEP file of a part with a mesh body or a surface (without that body it would be another
-/// part), the flat pattern of a body another feature changed, and that of a body linked from
-/// another design.
+/// part), the flat pattern of a body another feature changed, and that of a body
+/// that comes from another design, linked here or once linked here.
 fn make(s: &Session, state: &ModelState, plan: &Plan, named: &Named, files: &mut Vec<PackageFile>, skipped: &mut Vec<ReleaseSkipped>) -> Result<()> {
     match no_step(&named.step, Some(plan.item), &plan.meshes, &plan.surfaces) {
         None => files.push(step_file(s, state, plan, named)?),
@@ -499,7 +499,7 @@ fn make(s: &Session, state: &ModelState, plan: &Plan, named: &Named, files: &mut
         match &flat.from {
             FlatFrom::Linked(path) => {
                 let design = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
-                let reason = format!("the body comes from the linked design {design}; its flat pattern is not in this package");
+                let reason = format!("the body comes from the design {design}; its flat pattern is not in this package");
                 skipped.push(skip(None, Some(design), reason));
             }
             FlatFrom::Sheet(k) => {

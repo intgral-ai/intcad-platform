@@ -206,7 +206,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              package that is not ready is written all the same: not_ready: [{code: part_number_conflict|material_not_graded (a made \
              part's material_status is not grade)|step_not_written (a mesh body, which STEP can't hold)|body_not_closed (an open \
              surface in a made part, which gets no STEP file; a part without any body needs none, nor a finish or a process)|\
-             flat_pattern_not_written (a feature that is not sheet metal changed the body, or it is in the linked design the body comes from)|finish_missing|\
+             flat_pattern_not_written (a feature that is not sheet metal changed the body, or it is in the design the body comes from)|finish_missing|\
              process_missing|feature_failed|timeline_rolled_back|unsaved_changes|never_saved (no design digest)|\
              design_file_unreadable|design_file_changed (written again since this design was read or saved), rows: [item], bodies, \
              details?}]. The folder changes all at once or not at all: an earlier package in it (its manifest and the files \

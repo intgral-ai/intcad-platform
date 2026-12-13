@@ -594,7 +594,7 @@ pub enum ReleaseReasonCode {
     /// has no STEP file (see `not_written`). A part without any body does not count.
     BodyNotClosed,
     /// A sheet metal body's flat pattern could not be written (see `not_written`; `details` says
-    /// why, naming the feature that changed the body, or the linked design it comes from).
+    /// why, naming the feature that changed the body, or the design it comes from).
     FlatPatternNotWritten,
     /// A made part without a finish (a row without bodies does not count).
     FinishMissing,
@@ -658,7 +658,7 @@ pub struct ReleaseSkipped {
     /// The feature that is not sheet metal and changed the body (such as a fillet), when that is
     /// why.
     pub feature: Option<String>,
-    /// The file of the linked design the body comes from, when that is why.
+    /// The file of the design the body comes from, when that is why.
     pub design: Option<String>,
     /// Why, in words.
     pub reason: String,

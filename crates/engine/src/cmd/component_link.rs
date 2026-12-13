@@ -4,8 +4,8 @@
 //! join a new component through an Import feature (exact B-rep, kept in this design so it opens
 //! without the part file). The link remembers the absolute file in a session and a path relative
 //! to the design's folder on disk; Update Links reads it again and replaces the Import feature's
-//! bodies, and Break Link keeps the bodies, with what they weigh where that design declares it
-//! (`Feature::unlinked`), and forgets the file. The bodies' faces are named after the names
+//! bodies, and Break Link keeps the bodies, with what they weigh where that design declares it and
+//! which are sheet metal there (`Feature::unlinked`), and forgets the file. The bodies' faces are named after the names
 //! the design gives them (`Feature::link_faces`), so a joint on a linked face stays on that face
 //! when the design changes, as it would inside the design, and reports it when the face is gone.
 
@@ -51,7 +51,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.break_link", "Break Link", break_link)
         .icon("break")
         .params("component: id or name of a linked component — keeps its bodies as they are, with the masses declared in that design, whatever is done to \
-             their shape here (component.mass.set with mass_g null clears them), and forgets the design file"),
+             their shape here (component.mass.set with mass_g null clears them), and which of them are sheet metal there \
+             (file.export_release names their flat patterns as missing), and forgets the design file"),
     CommandSpec::new("component.extract", "Extract to File", extract::extract).icon("export").params(
         "component: id or name of a component that is not linked; path: the .sc design to write → its history, subcomponents and their joints \
          move to that design, and the component becomes linked to it (as component.insert_design makes it); returns path, file, feature, bodies, \

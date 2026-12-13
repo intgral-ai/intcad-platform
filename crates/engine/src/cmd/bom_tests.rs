@@ -3231,8 +3231,10 @@ fn a_linked_sheet_metal_part_says_its_flat_pattern_is_missing() {
 /// A linked body stays known as sheet metal whatever the assembly does with the bodies beside it
 /// and with its copies: the body before it in the linked design removed here, the opposite hand
 /// mirrored from it with the original kept or removed, a pattern of it and of the plain body, and
-/// a link made before the mark was kept, once Update Links has read its design. The plain body is
-/// never named, and neither is a sheet metal body that is gone.
+/// a link made before the mark was kept, once Update Links has read its design. So it does once
+/// Break Link has forgotten the design, also cut afterwards, moved to a component of its own or
+/// copied from there, and in a free copy of the linked part (Paste New). The plain body is never
+/// named, and neither is a sheet metal body that is gone.
 #[test]
 fn linked_sheet_metal_is_known_after_a_neighbour_goes_and_in_copies() {
     let dir = scratch("release-linked-copies");
@@ -3255,6 +3257,15 @@ fn linked_sheet_metal_is_known_after_a_neighbour_goes_and_in_copies() {
         ("mirrored, the original removed", 1),
         ("a copy moved, then mirrored", 3),
         ("patterned", 3),
+        ("the link broken", 1),
+        ("the link broken, undone and redone", 1),
+        ("the link broken, then the block removed", 1),
+        ("the link broken, then the bracket removed", 0),
+        ("the link broken, then mirrored", 2),
+        ("the link broken, then cut", 1),
+        ("the link broken, then the bracket moved out", 1),
+        ("the link broken, the bracket moved out and only its copy left", 1),
+        ("only a free copy left", 1),
     ] {
         let mut s = Session::default();
         let component = run(&mut s, "component.insert_design", json!({"path": dir.join("pair.sc"), "name": "Linked"}))["component"].clone();
@@ -3278,6 +3289,45 @@ fn linked_sheet_metal_is_known_after_a_neighbour_goes_and_in_copies() {
                 run(&mut s, "solid.mirror", json!({"bodies": made["created_bodies"], "plane": "YZ"}));
             }
             "patterned" => pattern(&mut s, json!(["Block", "BracketBody"])),
+            "only a free copy left" => {
+                run(&mut s, "component.paste_new", json!({"component": component, "translate": [0, 200, 0]}));
+                run(&mut s, "component.delete", json!({"component": component}));
+            }
+            _ => {}
+        }
+        if case.starts_with("the link broken") {
+            run(&mut s, "component.break_link", json!({"component": component}));
+            assert!(s.doc.links.is_empty());
+        }
+        match case {
+            "the link broken, undone and redone" => {
+                run(&mut s, "edit.undo", json!({}));
+                run(&mut s, "edit.redo", json!({}));
+            }
+            "the link broken, then the block removed" => drop(remove(&mut s, "Block")),
+            "the link broken, then the bracket removed" => drop(remove(&mut s, "BracketBody")),
+            "the link broken, then mirrored" => mirror(&mut s),
+            "the link broken, then cut" => {
+                run(&mut s, "component.activate", json!({"component": component}));
+                let at = run(&mut s, "inspect.measure", json!({"bodies": ["BracketBody"]}))["bodies"][0]["bbox"]["min"].clone();
+                let before = s.model.state().body("BracketBody").unwrap().body.clone();
+                run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": at, "operation": "cut"}));
+                assert!(!s.model.state().body("BracketBody").unwrap().body.same(&before), "cut");
+            }
+            "the link broken, then the bracket moved out" | "the link broken, the bracket moved out and only its copy left" => {
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "component.from_bodies", json!({"bodies": ["BracketBody"]}));
+                let own = s.doc.components.last().unwrap().id;
+                run(
+                    &mut s,
+                    "component.metadata.set",
+                    json!({"component": own, "part_number": "BR-201", "process": "Laser cutting", "finish": "None"}),
+                );
+                if case.ends_with("left") {
+                    run(&mut s, "component.paste_new", json!({"component": own, "translate": [0, 200, 0]}));
+                    remove(&mut s, "BracketBody");
+                }
+            }
             _ => {}
         }
         let r = run(&mut s, "file.export_release", json!({"path": dir.join("release")}));
