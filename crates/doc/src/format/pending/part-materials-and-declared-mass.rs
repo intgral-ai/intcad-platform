@@ -28,9 +28,11 @@
 //! (`inherited[slot].declared`: `{component, part?, mass_g, source, share, file?, contradicted?}`,
 //! the bodies of one declared placement sharing one `share`; `file` is the design that declares it,
 //! however many links below; `contradicted`, `{by, mass_g}`, is there when a design `by` between
-//! that one and this declares the standard size at another value: the mass is then not known). A
-//! design without any saves none of these keys, and an older design has none: its masses are
-//! unchanged, and opening it gives it none.
+//! that one and this declares the standard size at another value: the mass is then not known).
+//! When the link is broken the component takes the link's `declared_mass` as its own, and the
+//! Import keeps what its bodies carried (`unlinked`, on the feature: `[{declared?}]`, by the same
+//! slots as `inherited`). A design without any saves none of these keys, and an older design has
+//! none: its masses are unchanged, and opening it gives it none.
 
 use serde_json::Value;
 

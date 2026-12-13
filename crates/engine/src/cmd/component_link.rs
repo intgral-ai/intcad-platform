@@ -4,7 +4,8 @@
 //! join a new component through an Import feature (exact B-rep, kept in this design so it opens
 //! without the part file). The link remembers the absolute file in a session and a path relative
 //! to the design's folder on disk; Update Links reads it again and replaces the Import feature's
-//! bodies, and Break Link keeps the bodies and forgets the file. The bodies' faces are named after the names
+//! bodies, and Break Link keeps the bodies, with what they weigh where that design declares it
+//! (`Feature::unlinked`), and forgets the file. The bodies' faces are named after the names
 //! the design gives them (`Feature::link_faces`), so a joint on a linked face stays on that face
 //! when the design changes, as it would inside the design, and reports it when the face is gone.
 
@@ -49,7 +50,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
     CommandSpec::new("component.break_link", "Break Link", break_link)
         .icon("break")
-        .params("component: id or name of a linked component — keeps its bodies as they are and forgets the design file"),
+        .params("component: id or name of a linked component — keeps its bodies as they are, with the masses declared in that design, whatever is done to \
+             their shape here (component.mass.set with mass_g null clears them), and forgets the design file"),
     CommandSpec::new("component.extract", "Extract to File", extract::extract).icon("export").params(
         "component: id or name of a component that is not linked; path: the .sc design to write → its history, subcomponents and their joints \
          move to that design, and the component becomes linked to it (as component.insert_design makes it); returns path, file, feature, bodies, \
@@ -114,11 +116,13 @@ struct SourceProperties {
 
 /// Which linked bodies share one declared mass: those below one placement of the declaring
 /// definition (the path down to it), or, where a linked component carries the declaration in, the
-/// ones that share it there, once per placement of them.
+/// ones that share it there, once per placement of them. Once those are in different components,
+/// which may be placed another number of times each, every body goes on with its own part.
 #[derive(PartialEq)]
 enum Share {
     Placed(Vec<u64>),
-    Carried { link: u64, share: u64, placement: usize },
+    Carried { import: u64, share: u64, placement: usize },
+    Alone { body: String, placement: usize },
 }
 
 /// The declared mass that covers each body of a design where the world shows it, as a linked
@@ -154,11 +158,18 @@ fn carried_masses(part: &Session, world: &solidcraft_doc::ModelState, shown: &st
         let path = paths.get(&b.name).cloned().unwrap_or_default();
         let chain = declared.chain(0, &path);
         // What a linked design's declaration says one link further up.
-        let mut hand_on = |link: u64, carried: &CarriedMass, contradicted: Option<Contradicted>| CarriedMass {
-            share: share(Share::Carried { link, share: carried.share, placement }),
-            file: carried.file.clone().or_else(|| part.doc.links.get(&link).map(|l| name_of(&l.path))),
-            contradicted,
-            ..carried.clone()
+        let mut hand_on = |link: u64, carried: &CarriedMass, contradicted: Option<Contradicted>| {
+            let alone = state.body(b.definition_name()).filter(|_| declared.parted(b)).and_then(|body| declared.carried_alone(&state, body));
+            let key = match alone {
+                Some(_) => Share::Alone { body: b.definition_name().to_string(), placement },
+                None => Share::Carried { import: declared.carried_by(b).unwrap_or_default(), share: carried.share, placement },
+            };
+            CarriedMass {
+                share: share(key),
+                file: carried.file.clone().or_else(|| part.doc.links.get(&link).map(|l| name_of(&l.path))),
+                contradicted,
+                ..alone.unwrap_or_else(|| carried.clone())
+            }
         };
         let carried = match declared.cover(&chain, b) {
             Cover::Carried { link, carried, .. } => hand_on(link, carried, None),
@@ -526,8 +537,10 @@ fn inherit_faces(
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
+    name_linked_bodies(s, link.feature);
     let state = s.model.state();
-    let bodies: Vec<(String, usize)> = s.doc.linked_body_slots(&link, &state).into_iter().map(|(name, slot)| (name.to_string(), slot)).collect();
+    let bodies: Vec<(String, usize)> =
+        s.doc.linked_body_slots(link.feature, &state).into_iter().map(|(name, slot)| (name.to_string(), slot)).collect();
     let mut inherited = link.inherited.clone();
     inherited.resize(sources.len(), LinkedBodyProperties::default());
     let mut changed = false;
@@ -899,10 +912,39 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         "warnings": warnings, "joint_errors": diagnostics(&sol.errors), "joint_conflicts": diagnostics(&sol.conflicts)}))
 }
 
+/// Store the names the bodies of a linked component's Import have here, where they differ from
+/// the ones its design gave them (`Plate (2)` beside another `Plate`): once one is removed, the
+/// others are told apart by them. Nothing is built again, and nothing is stored while the Import
+/// has no result of this design's (rolled back or suppressed).
+fn name_linked_bodies(s: &mut Session, import: u64) {
+    let Some(f) = s.doc.feature(import).filter(|f| matches!(f.kind, FeatureKind::Import { .. })) else { return };
+    let Some(r) = s.model.result(import).filter(|r| r.error.is_none() && !r.skipped) else { return };
+    let names: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == import).map(|b| b.name.clone()).collect();
+    let stored = f.body_name_slots(names.len()).into_iter().zip(&names).all(|(slot, name)| f.body_names.get(slot) == Some(name));
+    if stored || !s.model.is_current(&s.doc) {
+        return;
+    }
+    let keep = s.model.pinned_prefix(&s.doc, &[import]);
+    if let Some(f) = s.doc_mut().feature_mut(import) {
+        f.pin_body_names(&names);
+    }
+    s.model.refingerprint_shared(&s.doc, keep);
+}
+
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.break_link";
     let comp = component_key(s, p, "component", cmd)?;
-    let link = s.doc_mut().links.remove(&comp).ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
+    let link = s.doc.links.get(&comp).ok_or_else(|| bad(cmd, "that component is not linked to a design"))?.clone();
+    // A link made before its bodies' names here were stored gets them now.
+    name_linked_bodies(s, link.feature);
+    let d = s.doc_mut();
+    d.links.remove(&comp);
+    if let Some(f) = d.feature_mut(link.feature).filter(|f| matches!(f.kind, FeatureKind::Import { .. })) {
+        f.unlinked = link.unlinked();
+    }
+    if let Some(c) = d.components.iter_mut().find(|c| c.id == comp) {
+        c.declared_mass.clone_from(&link.declared_mass);
+    }
     Ok(json!({"component": comp, "path": stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path))}))
 }
 

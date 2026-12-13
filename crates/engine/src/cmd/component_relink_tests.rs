@@ -1092,3 +1092,451 @@ fn a_contradicted_declared_mass_is_left_out_of_dynamics() {
     assert!(about.len() == 1 && about[0].starts_with("mass_declared_mismatch"), "once, with why: {:?}", urdf.warnings);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Everything that says what a design weighs: its bill of materials, its components' properties,
+/// its assembly's mass properties and its URDF. A design a mass comes from goes by its file's
+/// name: a link gives its path, a body a broken link left the name alone.
+fn weighed(s: &mut Session) -> Value {
+    let bom = run(s, "assembly.bom", json!({}));
+    let rows: Vec<Value> =
+        bom["rows"].as_array().unwrap().iter().map(|r| json!([r["part_number"], r["mass_g"], r["mass_status"], r["mass_source"]])).collect();
+    let root = run(s, "component.properties", json!({"component": 0}));
+    let dynamics = run(s, "assembly.mass_properties", json!({}));
+    let placed: Vec<Value> =
+        dynamics["occurrences"].as_array().unwrap().iter().map(|o| json!([o["occurrence"], o["mass"], o["mass_status"], o["bodies"]])).collect();
+    let mut declared = root["declared"].clone();
+    for d in declared.as_array_mut().into_iter().flatten() {
+        d["file"] = json!(d["file"].as_str().and_then(|f| f.rsplit(['/', '\\']).next()));
+    }
+    let options = solidcraft_io::urdf::UrdfOptions::default();
+    let urdf = solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    json!({"rows": rows, "total_mass_g": bom["total_mass_g"], "properties": root["total"], "declared": declared, "placed": placed,
+        "urdf": link_masses(&urdf), "warnings": [bom["warnings"], root["warnings"], dynamics["warnings"], urdf.warnings]})
+}
+
+/// Break Link forgets the design file, not what its bought parts weigh: two screws of one size
+/// declared there, in a component placed twice here, weigh their catalogue mass as before, with
+/// its source and the design that declares it, in every reading; undone, saved and read again,
+/// and in a design that links this one. Where this design declares that size at another value the
+/// mass is unknown, as it was while linked, until the kept one is cleared here.
+#[test]
+fn break_link_keeps_what_the_designs_own_declared_parts_weigh() {
+    let dir = folder("break-link-masses");
+    let screw = |s: &mut Session, x: u32, mass: f64| {
+        let r = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [x, 0, 0]}));
+        run(s, "component.mass.set", json!({"component": r["component"], "mass_g": mass, "source": "catalogue A"}));
+        run(s, "component.material.set", json!({"component": r["component"], "material": "Steel"}));
+        r["component"].as_u64().unwrap()
+    };
+    let mut sub = Session::default();
+    screw(&mut sub, 0, 4.0);
+    screw(&mut sub, 30, 4.0);
+    run(&mut sub, "file.save", json!({"path": dir.join("sub.solidcraft")}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": dir.join("sub.solidcraft"), "name": "Linked"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": c, "part_number": "SUB-1"}));
+    run(&mut s, "occurrence.copy", json!({"component": c, "translate": [0, 50, 0]}));
+    let linked = weighed(&mut s);
+    assert_eq!(linked["rows"], json!([["SUB-1", 8.0, "declared", "catalogue A"]]), "{linked}");
+    assert_eq!(linked["total_mass_g"], 16.0, "{linked}");
+
+    assert_eq!(linked["declared"][0]["file"], "sub.solidcraft", "{linked}");
+    let same = |s: &mut Session, when: &str| assert_eq!(weighed(s), linked, "{when}");
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert!(s.doc.links.is_empty());
+    same(&mut s, "broken");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.links.len(), 1, "undone in one step");
+    same(&mut s, "undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.links.is_empty());
+    same(&mut s, "redone");
+    run(&mut s, "file.save", json!({"path": dir.join("top.solidcraft")}));
+    let mut cold = Session::default();
+    run(&mut cold, "doc.open", json!({"path": dir.join("top.solidcraft")}));
+    same(&mut cold, "opened again");
+    let mut above = Session::default();
+    let top = run(&mut above, "component.insert_design", json!({"path": dir.join("top.solidcraft")}))["component"].as_u64().unwrap();
+    assert_link_mass(&mut above, top, 16.0);
+
+    let own = screw(&mut s, 100, 5.0);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let row = |r: &Value| r["rows"].as_array().unwrap().iter().find(|row| row["part_number"] == "SUB-1").cloned().unwrap();
+    assert_eq!((&row(&r)["mass_g"], &row(&r)["mass_status"]), (&Value::Null, &json!("unknown")), "{r}");
+    let warning = r["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "mass_declared_mismatch").cloned().unwrap_or_default();
+    assert!(warning["details"].to_string().contains("at 4 g in `sub.solidcraft` and at 5 g here"), "{r}");
+    let cleared = run(&mut s, "component.mass.set", json!({"component": c, "mass_g": null}));
+    assert_eq!(cleared["changed"], json!([{"component": c, "name": "Linked"}]), "{cleared}");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(row(&r)["mass_status"], "measured", "they weigh by their own material now: {r}");
+    assert!(!r.to_string().contains("mass_declared_mismatch"), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "component.mass.set", json!({"component": own, "mass_g": 4, "source": "catalogue A"}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!((&row(&r)["mass_g"], &row(&r)["mass_status"]), (&json!(8.0), &json!("declared")), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The mass a design declares for itself, used here while it is linked and bought, is the
+/// component's own once the link is broken: it weighs the same with the same source, and it can
+/// be changed here now. A component made here keeps the value without using it, and says so.
+#[test]
+fn break_link_gives_the_component_its_designs_own_declared_mass() {
+    let dir = folder("break-link-own-mass");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut part, "component.mass.set", json!({"component": 0, "mass_g": 50, "source": "module datasheet"}));
+    run(&mut part, "file.save", json!({"path": dir.join("module.solidcraft")}));
+    for bought in [true, false] {
+        let mut s = Session::default();
+        let c = run(&mut s, "component.insert_design", json!({"path": dir.join("module.solidcraft"), "name": "Linked"}))["component"].clone();
+        if bought {
+            run(&mut s, "component.metadata.set", json!({"component": c, "bom_type": "purchased"}));
+        }
+        let (status, mass) = if bought { ("declared", json!(50.0)) } else { ("unknown", Value::Null) };
+        let before = weighed(&mut s);
+        assert_eq!((&before["total_mass_g"], &before["properties"]["mass_status"]), (&mass, &json!(status)), "{before}");
+        run(&mut s, "component.break_link", json!({"component": c}));
+        let mut broken = weighed(&mut s);
+        if bought {
+            assert!(broken["declared"][0]["file"].is_null(), "the component's own now: {broken}");
+            broken["declared"][0]["file"] = before["declared"][0]["file"].clone();
+            assert_eq!(broken, before);
+        } else {
+            assert_eq!((&broken["rows"], &broken["total_mass_g"]), (&before["rows"], &before["total_mass_g"]), "{broken}");
+            assert!(broken["warnings"][0].to_string().contains("mass_declared_on_make"), "{broken}");
+        }
+        let kept = run(&mut s, "component.metadata", json!({"component": c}))["declared_mass"].clone();
+        assert_eq!(kept, json!({"mass_g": 50.0, "source": "module datasheet"}));
+        if bought {
+            run(&mut s, "component.mass.set", json!({"component": c, "mass_g": 55, "source": "weighed here"}));
+            assert_eq!(weighed(&mut s)["total_mass_g"], 55.0);
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(weighed(&mut s), before, "undone in one step");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A disagreement between two designs below stays known once the link is broken, and a body
+/// removed afterwards leaves the others what each of them weighs.
+#[test]
+fn break_link_keeps_a_disagreement_and_each_bodys_own_mass() {
+    let dir = folder("break-link-disagreement");
+    let screw = |s: &mut Session, mass: u32| {
+        let r = run(s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20}));
+        run(s, "component.mass.set", json!({"component": r["component"], "mass_g": mass, "source": "catalogue"}));
+    };
+    let mut low = Session::default();
+    screw(&mut low, 4);
+    run(&mut low, "file.save", json!({"path": dir.join("low.solidcraft")}));
+    let mut mid = Session::default();
+    run(&mut mid, "component.insert_design", json!({"path": dir.join("low.solidcraft")}));
+    screw(&mut mid, 5);
+    run(&mut mid, "file.save", json!({"path": dir.join("mid.solidcraft")}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": dir.join("mid.solidcraft"), "name": "Linked"}))["component"].clone();
+    let before = weighed(&mut s);
+    assert!(before["warnings"][0].to_string().contains("at 4 g in `low.solidcraft` and at 5 g in `mid.solidcraft`"), "{before}");
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert_eq!(weighed(&mut s), before);
+
+    let mut kit = Session::default();
+    for (k, (name, mass)) in [("Light", 5), ("Heavy", 20)].into_iter().enumerate() {
+        run(&mut kit, "component.create", json!({"name": name}));
+        run(&mut kit, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40 * k, 0, 0], "body_name": format!("{name}Body")}));
+        run(&mut kit, "component.activate", json!({"component": 0}));
+        run(&mut kit, "component.metadata.set", json!({"component": name, "bom_type": "purchased"}));
+        run(&mut kit, "component.mass.set", json!({"component": name, "mass_g": mass, "source": "catalogue"}));
+    }
+    run(&mut kit, "file.save", json!({"path": dir.join("kit.solidcraft")}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": dir.join("kit.solidcraft")}))["component"].as_u64().unwrap();
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert_link_mass(&mut s, c, 25.0);
+    run(&mut s, "solid.remove", json!({"bodies": ["LightBody"]}));
+    assert_link_mass(&mut s, c, 20.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two bodies beside another of their name: the first is `Part (2)` here, as the second is in
+/// its own design. With one of them removed the other keeps its own mass, linked and once the
+/// link is broken, also while the timeline was rolled back to before it, and in a design that an
+/// earlier build saved with that design's names. Naming them builds nothing again.
+#[test]
+fn bodies_named_like_each_other_keep_their_own_mass_after_break_link() {
+    let dir = folder("break-link-names");
+    let mut kit = Session::default();
+    for (k, (name, body, mass)) in [("Light", "Part", 5), ("Heavy", "Part (2)", 20)].into_iter().enumerate() {
+        run(&mut kit, "component.create", json!({"name": name}));
+        run(&mut kit, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40 * k, 0, 0], "body_name": body}));
+        run(&mut kit, "component.activate", json!({"component": 0}));
+        run(&mut kit, "component.metadata.set", json!({"component": name, "bom_type": "purchased"}));
+        run(&mut kit, "component.mass.set", json!({"component": name, "mass_g": mass, "source": "catalogue"}));
+    }
+    run(&mut kit, "file.save", json!({"path": dir.join("parts.solidcraft")}));
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "Part"}));
+        let c = run(&mut s, "component.insert_design", json!({"path": dir.join("parts.solidcraft")}))["component"].as_u64().unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Part", "Part (2)", "Part (2) (2)"]);
+        (s, c)
+    };
+    let keeps_the_light_one = |s: &mut Session, c: u64, when: &str| {
+        assert_link_mass(s, c, 25.0);
+        run(s, "solid.remove", json!({"bodies": ["Part (2) (2)"]}));
+        let p = run(s, "component.properties", json!({"component": c}));
+        assert_eq!((&p["total"]["mass_g"], &p["total"]["mass_status"]), (&json!(5.0), &json!("declared")), "{when}: {p}");
+    };
+    let (mut s, c) = start();
+    keeps_the_light_one(&mut s, c, "linked");
+    let (mut s, c) = start();
+    run(&mut s, "component.break_link", json!({"component": c}));
+    keeps_the_light_one(&mut s, c, "broken");
+    let (mut s, c) = start();
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    run(&mut s, "component.break_link", json!({"component": c}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    keeps_the_light_one(&mut s, c, "broken while rolled back");
+    let (mut s, c) = start();
+    let feature = s.doc.links[&c].feature;
+    s.doc_mut().feature_mut(feature).unwrap().body_names = vec!["Part".into(), "Part (2)".into()];
+    s.refresh();
+    let built = s.model.result(feature).unwrap().state.clone();
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert_eq!(s.doc.feature(feature).unwrap().body_names, ["Part (2)", "Part (2) (2)"]);
+    assert!(std::sync::Arc::ptr_eq(&built, &s.model.result(feature).unwrap().state), "not built again");
+    keeps_the_light_one(&mut s, c, "saved by an earlier build, then broken");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Bodies that share one declared mass and were moved to components placed another number of
+/// times each go on one link up with their own part of it, linked here or no longer.
+#[test]
+fn parted_bodies_of_one_declared_mass_weigh_their_part_one_link_up_after_break_link() {
+    let dir = folder("break-link-parted");
+    let mut kit = Session::default();
+    run(&mut kit, "component.create", json!({"name": "Kit"}));
+    run(&mut kit, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Small"}));
+    run(&mut kit, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Large"}));
+    run(&mut kit, "component.activate", json!({"component": 0}));
+    run(&mut kit, "component.metadata.set", json!({"component": "Kit", "bom_type": "purchased"}));
+    run(&mut kit, "component.mass.set", json!({"component": "Kit", "mass_g": 2, "source": "catalogue"}));
+    run(&mut kit, "file.save", json!({"path": dir.join("kit.solidcraft")}));
+    for (k, (broken, moved, total)) in [(true, "Small", 2.5), (false, "Small", 2.5), (true, "Large", 3.5)].into_iter().enumerate() {
+        let file = dir.join(format!("middle{k}.solidcraft"));
+        let mut middle = Session::default();
+        let c = run(&mut middle, "component.insert_design", json!({"path": dir.join("kit.solidcraft")}))["component"].clone();
+        if broken {
+            run(&mut middle, "component.break_link", json!({"component": c}));
+        }
+        run(&mut middle, "component.activate", json!({"component": 0}));
+        let own = run(&mut middle, "component.from_bodies", json!({"bodies": [moved]}))["components"][0]["component"].clone();
+        run(&mut middle, "occurrence.copy", json!({"component": own, "translate": [0, 60, 0]}));
+        assert_link_mass(&mut middle, 0, total);
+        run(&mut middle, "file.save", json!({"path": file}));
+        let mut top = Session::default();
+        let c = run(&mut top, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        assert_link_mass(&mut top, c, total);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body that kept its mass keeps it in the component it is moved to after Break Link: a Paste
+/// New of that component has it too, and cleared there it goes from that body alone. Bodies that
+/// shared one mass divide it by volume once they are parted. Break Link itself builds nothing
+/// again: what is kept is no part of the model.
+#[test]
+fn a_body_moved_after_break_link_takes_its_declared_mass_along() {
+    let dir = folder("break-link-moved");
+    let (_, file) = two_screws(&dir, "sub.solidcraft");
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let feature = s.doc.links[&c].feature;
+    let built = s.model.result(feature).unwrap().state.clone();
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert!(std::sync::Arc::ptr_eq(&built, &s.model.result(feature).unwrap().state), "not built again");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let body = s.model.state().bodies[0].name.clone();
+    let own = run(&mut s, "component.from_bodies", json!({"bodies": [body]}));
+    let own = own["components"][0]["component"].as_u64().unwrap();
+    assert_link_mass(&mut s, own, 4.0);
+    assert_link_mass(&mut s, c, 4.0);
+    let listed = run(&mut s, "component.properties", json!({"component": own}))["declared"].clone();
+    assert_eq!((&listed[0]["component"], &listed[0]["file"]), (&json!(own), &json!("sub.solidcraft")), "{listed}");
+    let copy = run(&mut s, "component.paste_new", json!({"component": own, "translate": [0, 60, 0]}))["component"].as_u64().unwrap();
+    assert_link_mass(&mut s, copy, 4.0);
+    let undo = s.undo.len();
+    let cleared = run(&mut s, "component.mass.set", json!({"component": own, "mass_g": null}));
+    assert_eq!(cleared["changed"][0]["component"], json!(own), "{cleared}");
+    assert_eq!(run(&mut s, "component.properties", json!({"component": own}))["total"]["mass_status"], "measured");
+    assert_link_mass(&mut s, c, 4.0);
+    assert_link_mass(&mut s, copy, 4.0);
+    assert_eq!(run(&mut s, "component.mass.set", json!({"component": own, "mass_g": null}))["changed"], json!([]), "nothing more to clear");
+    assert_eq!(s.undo.len(), undo + 1);
+
+    // A bought kit of two bodies, one three times the other, declared at 2 g together.
+    let mut kit = Session::default();
+    run(&mut kit, "component.create", json!({"name": "Kit"}));
+    run(&mut kit, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Small"}));
+    run(&mut kit, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Large"}));
+    run(&mut kit, "component.activate", json!({"component": 0}));
+    run(&mut kit, "component.metadata.set", json!({"component": "Kit", "bom_type": "purchased"}));
+    run(&mut kit, "component.mass.set", json!({"component": "Kit", "mass_g": 2, "source": "catalogue"}));
+    run(&mut kit, "file.save", json!({"path": dir.join("kit.solidcraft")}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": dir.join("kit.solidcraft")}))["component"].as_u64().unwrap();
+    run(&mut s, "component.break_link", json!({"component": c}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let own = run(&mut s, "component.from_bodies", json!({"bodies": ["Small"]}));
+    let own = own["components"][0]["component"].as_u64().unwrap();
+    assert_link_mass(&mut s, own, 0.5);
+    assert_link_mass(&mut s, c, 1.5);
+    for (part, mass) in [(own, 0.5), (c, 1.5)] {
+        let copy = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}))["component"].as_u64().unwrap();
+        assert_link_mass(&mut s, copy, mass);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What was declared a link further down keeps saying so after Break Link: a screw of the lowest
+/// design weighs what that design says and names it, not the silent design it came through.
+#[test]
+fn break_link_names_the_design_that_declares_a_mass_further_down() {
+    let dir = folder("break-link-further-down");
+    let (_, low) = two_screws(&dir, "low.solidcraft");
+    let mut mid = Session::default();
+    run(&mut mid, "component.insert_design", json!({"path": low}));
+    run(&mut mid, "file.save", json!({"path": dir.join("mid.solidcraft")}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": dir.join("mid.solidcraft")}))["component"].as_u64().unwrap();
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert_link_mass(&mut s, c, 8.0);
+    let listed = run(&mut s, "component.properties", json!({"component": c}))["declared"].clone();
+    assert_eq!((&listed[0]["file"], &listed[0]["source"]), (&json!("low.solidcraft"), &json!("catalogue A")), "{listed}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design of two M5 screws declared at 4 g each and made of steel, saved as `name` in `dir`.
+fn two_screws(dir: &Path, name: &str) -> (Session, PathBuf) {
+    let mut sub = Session::default();
+    for x in [0, 30] {
+        let r = run(&mut sub, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 20, "point": [x, 0, 0]}));
+        run(&mut sub, "component.mass.set", json!({"component": r["component"], "mass_g": 4, "source": "catalogue A"}));
+        run(&mut sub, "component.material.set", json!({"component": r["component"], "material": "Steel"}));
+    }
+    let file = dir.join(name);
+    run(&mut sub, "file.save", json!({"path": file}));
+    (sub, file)
+}
+
+/// Paste New of a linked component is a copy without the link, so it keeps what Break Link keeps:
+/// a copy of one placed twice weighs its screws' catalogue mass and is the same part in the bill
+/// of materials, and stays so when the design changes and the links are updated; pasted into
+/// another design it weighs the same. A bought design's own mass goes with its copy too.
+#[test]
+fn paste_new_keeps_what_break_link_keeps() {
+    let dir = folder("paste-new-masses");
+    let (mut sub, file) = two_screws(&dir, "sub.solidcraft");
+    let mut s = Session::default();
+    let r = run(&mut s, "component.insert_design", json!({"path": file, "name": "Linked"}));
+    let c = r["component"].as_u64().unwrap();
+    run(&mut s, "component.metadata.set", json!({"component": c, "part_number": "SUB-1"}));
+    run(&mut s, "occurrence.copy", json!({"component": c, "translate": [0, 50, 0]}));
+    let copy = run(&mut s, "component.paste_new", json!({"component": c, "translate": [0, 100, 0]}))["component"].as_u64().unwrap();
+    assert!(copy != c && s.doc.links.len() == 1, "the copy is not linked");
+    assert_link_mass(&mut s, copy, 8.0);
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let row = &bom["rows"][0];
+    assert_eq!(bom["rows"].as_array().map(Vec::len), Some(1), "one part: {bom}");
+    assert_eq!((&row["mass_g"], &row["mass_source"], &bom["total_mass_g"]), (&json!(8.0), &json!("catalogue A"), &json!(24.0)), "{bom}");
+    let screw = sub.doc.parts.keys().next().copied().unwrap();
+    run(&mut sub, "component.mass.set", json!({"component": screw, "mass_g": 5, "source": "catalogue B"}));
+    run(&mut sub, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_link_mass(&mut s, c, 10.0);
+    assert_link_mass(&mut s, copy, 8.0);
+
+    let mut other = Session::default();
+    other.doc_mut().name = "Other".into();
+    s.doc_mut().name = "Source".into();
+    let placed = s.doc.occurrences.iter().find(|o| o.component == c).unwrap().id;
+    other.foreign_copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).ok().map(std::sync::Arc::new);
+    run(&mut other, "component.paste_from_design", json!({}));
+    let pasted = other.doc.components.iter().find(|c| c.name == "Linked").unwrap().id;
+    assert!(other.doc.links.is_empty());
+    assert_link_mass(&mut other, pasted, 10.0);
+
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut part, "component.mass.set", json!({"component": 0, "mass_g": 50, "source": "module datasheet"}));
+    run(&mut part, "file.save", json!({"path": dir.join("module.solidcraft")}));
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": dir.join("module.solidcraft")}))["component"].clone();
+    run(&mut s, "component.metadata.set", json!({"component": c, "bom_type": "purchased"}));
+    let copy = run(&mut s, "component.paste_new", json!({"component": c, "translate": [0, 50, 0]}))["component"].as_u64().unwrap();
+    assert_link_mass(&mut s, copy, 50.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A declared mass is what the supplier says, not what the shape gives: a body cut here keeps it,
+/// linked or after Break Link, as a bought part of this design does. Cleared, the body weighs by
+/// its material and the shape it has now.
+#[test]
+fn a_body_cut_after_break_link_keeps_its_declared_mass_until_it_is_cleared() {
+    let dir = folder("break-link-cut");
+    let (_, file) = two_screws(&dir, "sub.solidcraft");
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": c}));
+    let whole = volume(&mut s);
+    let cut = |s: &mut Session, z: i32| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 3, "corner": [-10, -10, z], "operation": "cut"}));
+        volume(s)
+    };
+    let linked = cut(&mut s, -20);
+    assert!(linked < whole, "the cut takes some of a screw: {linked} of {whole}");
+    assert_link_mass(&mut s, c, 8.0);
+    run(&mut s, "component.break_link", json!({"component": c}));
+    assert_link_mass(&mut s, c, 8.0);
+    let now = cut(&mut s, -17);
+    assert!(now < linked, "{now} of {linked}");
+    assert_link_mass(&mut s, c, 8.0);
+    run(&mut s, "component.mass.set", json!({"component": c, "mass_g": null}));
+    let steel = solidcraft_doc::material_density("Steel").unwrap();
+    assert_link_mass(&mut s, c, now * steel / 1000.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A design whose link an older build broke has no record of what its bodies weighed: it opens
+/// and weighs them by their material, as that build did. One that is still linked weighs its
+/// declared masses, and breaking the link now keeps them.
+#[test]
+fn a_design_saved_after_break_link_by_an_older_build_opens() {
+    let dir = folder("break-link-older");
+    let (_, file) = two_screws(&dir, "sub.solidcraft");
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let material = {
+        run(&mut s, "component.break_link", json!({"component": c}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let removed = saved["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.as_object_mut()?.remove("unlinked")).count();
+        assert_eq!(removed, 1, "the record is on the Import");
+        let mut old = Session::default();
+        *old.doc_mut() = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+        old.refresh();
+        run(&mut old, "component.properties", json!({"component": c}))["total"].clone()
+    };
+    assert_eq!(material["mass_status"], "measured", "{material}");
+    run(&mut s, "edit.undo", json!({}));
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("\"unlinked\""), "a linked design saves what it did");
+    let mut old = Session::default();
+    *old.doc_mut() = solidcraft_doc::Document::from_json(&saved).unwrap();
+    old.refresh();
+    run(&mut old, "component.break_link", json!({"component": c}));
+    assert_link_mass(&mut old, c, 8.0);
+    let _ = std::fs::remove_dir_all(dir);
+}

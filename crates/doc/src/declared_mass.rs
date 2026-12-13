@@ -3,7 +3,8 @@
 //! standard part) can carry one; a standard part's belongs to its size and the design keeps it
 //! ([`StandardMass`]). The design itself can carry one too, used only where another design links
 //! this one and buys it ([`crate::DesignLink::declared_mass`]); and a linked design's own
-//! declarations come with its bodies ([`CarriedMass`]).
+//! declarations come with its bodies ([`CarriedMass`]), which keep them when the link is broken
+//! ([`crate::Feature::unlinked`]).
 //!
 //! [`Declarations`] is how every mass reader resolves them: within what is measured, the outermost
 //! declared bought definition on a body's path covers it, and its declared mass spreads over the
@@ -105,8 +106,8 @@ pub enum Cover<'a> {
     /// The outermost declared definition on its path covers it, at `density` (g/cm³: the
     /// declared mass over the closed volume below that definition; `None` when there is none).
     Declared { by: &'a Declaration, density: Option<f64> },
-    /// It carries a linked design's declaration (`link`: the linked component), shared with the
-    /// linked bodies that carry the same one, at `density` as above.
+    /// It carries a linked design's declaration (`link`: the linked component, or the one that
+    /// has the body when its Import is not linked any more), shared with the bodies of its Import that carry the same one, at `density` as above.
     Carried { link: u64, carried: &'a CarriedMass, density: Option<f64> },
     /// It carries a linked design's declaration for a standard size that this design, or a
     /// linked design it came through, declares at another value (`other`): its mass is not known.
@@ -158,6 +159,53 @@ impl Document {
         })
     }
 
+    /// The declared masses that bodies of `st` keep from designs no longer linked
+    /// ([`crate::Feature::unlinked`]): the component that has the body, its Import, its name and
+    /// the mass.
+    fn kept_masses<'a>(&'a self, st: &'a ModelState) -> Vec<(u64, u64, &'a str, &'a CarriedMass)> {
+        let imports: Vec<_> =
+            self.features.iter().filter(|f| !f.unlinked.is_empty() && matches!(f.kind, crate::FeatureKind::Import { .. })).collect();
+        if imports.is_empty() {
+            return Vec::new();
+        }
+        let owners: HashMap<&str, u64> = st.bodies.iter().map(|b| b.name.as_str()).zip(self.model_body_components(st)).collect();
+        let mut out = Vec::new();
+        for f in imports {
+            for (name, slot) in self.linked_body_slots(f.id, st) {
+                if let Some(mass) = f.unlinked.get(slot).and_then(|b| b.declared.as_ref()) {
+                    out.push((owners.get(name).copied().unwrap_or(f.component), f.id, name, mass));
+                }
+            }
+        }
+        out
+    }
+
+    /// Clear the declared masses that the bodies of `component` keep from a design no longer
+    /// linked, with those of the bodies that share them; those of bodies that are gone go with
+    /// their Import's component. The components whose bodies had one.
+    pub fn clear_kept_masses(&mut self, component: u64, st: &ModelState) -> BTreeSet<u64> {
+        let kept: Vec<(u64, (u64, u64))> = self.kept_masses(st).into_iter().map(|(owner, import, _, c)| (owner, (import, c.share))).collect();
+        let mut clear: BTreeSet<(u64, u64)> = kept.iter().filter(|(owner, _)| *owner == component).map(|(_, key)| *key).collect();
+        let shown: BTreeSet<(u64, u64)> = kept.iter().map(|(_, key)| *key).collect();
+        let mut cleared: BTreeSet<u64> = kept.iter().filter(|(_, key)| clear.contains(key)).map(|(owner, _)| *owner).collect();
+        for f in self.features.iter().filter(|f| f.component == component) {
+            for key in f.unlinked.iter().filter_map(|b| b.declared.as_ref()).map(|c| (f.id, c.share)).filter(|key| !shown.contains(key)) {
+                clear.insert(key);
+                cleared.insert(component);
+            }
+        }
+        for f in self.features.iter_mut().filter(|f| !f.unlinked.is_empty()) {
+            // By slot, so one that keeps nothing stays while another keeps something.
+            for b in &mut f.unlinked {
+                b.declared.take_if(|c| clear.contains(&(f.id, c.share)));
+            }
+            if f.unlinked.iter().all(|b| *b == crate::UnlinkedBodyProperties::default()) {
+                f.unlinked.clear();
+            }
+        }
+        cleared
+    }
+
     /// The definitions whose own declared mass is kept but not used, as they are made: neither
     /// purchased nor a standard part.
     pub fn declared_on_make(&self) -> BTreeSet<u64> {
@@ -195,6 +243,17 @@ fn density(mass_g: f64, volume_mm3: f64) -> Option<f64> {
     (volume_mm3 > 0.0 && d.is_finite()).then_some(d)
 }
 
+/// A declaration a body carries from the design it came from.
+#[derive(Debug)]
+struct Carried {
+    /// The component linked to that design, or the one that has the body now when its Import is
+    /// not linked any more.
+    component: u64,
+    /// The Import that makes the body.
+    import: u64,
+    mass: CarriedMass,
+}
+
 /// Every declared mass of a design and its evaluated state, resolved once for a reader.
 #[derive(Debug, Default)]
 pub struct Declarations {
@@ -202,10 +261,12 @@ pub struct Declarations {
     used: BTreeMap<u64, Declaration>,
     /// The closed volume below each declared definition, in its own frame, placements counted.
     volumes: BTreeMap<u64, f64>,
-    /// The declarations linked bodies carry, by body name, with their linked component.
-    carried: HashMap<String, (u64, CarriedMass)>,
-    /// The volume of the linked bodies that share one carried declaration.
+    /// The declarations bodies carry from a design linked here, or once linked here, by body name.
+    carried: HashMap<String, Carried>,
+    /// The volume of the bodies of one Import that share one carried declaration.
     shares: HashMap<(u64, u64), f64>,
+    /// Those of them whose bodies are in different components here.
+    parted: BTreeSet<(u64, u64)>,
     /// Standard sizes' declared masses here.
     standard: Vec<StandardMass>,
     /// Definitions whose kept value is not used: they are made.
@@ -225,10 +286,15 @@ impl Declarations {
         let used: BTreeMap<u64, Declaration> =
             doc.components.iter().filter(keeps).filter_map(|c| doc.declaration(c.id)).map(|d| (d.component, d)).collect();
         let mut carried = HashMap::new();
+        for (component, import, name, declared) in doc.kept_masses(st) {
+            if usable_mass(declared.mass_g) {
+                carried.insert(name.to_string(), Carried { component, import, mass: declared.clone() });
+            }
+        }
         for (component, link) in &doc.links {
-            for (name, slot) in doc.linked_body_slots(link, st) {
-                if let Some(c) = link.inherited.get(slot).and_then(|p| p.declared.clone()).filter(|c| usable_mass(c.mass_g)) {
-                    carried.insert(name.to_string(), (*component, c));
+            for (name, slot) in doc.linked_body_slots(link.feature, st) {
+                if let Some(mass) = link.inherited.get(slot).and_then(|p| p.declared.clone()).filter(|c| usable_mass(c.mass_g)) {
+                    carried.insert(name.to_string(), Carried { component: *component, import: link.feature, mass });
                 }
             }
         }
@@ -237,6 +303,7 @@ impl Declarations {
             volumes: BTreeMap::new(),
             carried,
             shares: HashMap::new(),
+            parted: BTreeSet::new(),
             standard: doc.standard_masses.iter().filter(|m| usable_mass(m.mass_g)).cloned().collect(),
             on_make: doc.declared_on_make(),
             placed: HashMap::new(),
@@ -250,12 +317,15 @@ impl Declarations {
         }
         let owners = doc.model_body_components(st);
         let mut bodies: HashMap<u64, Vec<(f64, Option<&Mat>)>> = HashMap::new();
+        let mut holds: HashMap<(u64, u64), u64> = HashMap::new();
         for (b, owner) in st.bodies.iter().zip(&owners) {
             let v = volume(st, b);
-            if let Some((link, c)) = out.carried.get(&b.name)
-                && b.feature == doc.links.get(link).map_or(u64::MAX, |l| l.feature)
-            {
-                *out.shares.entry((*link, c.share)).or_default() += v;
+            if let Some(c) = out.carried.get(&b.name).filter(|c| c.import == b.feature) {
+                let key = (c.import, c.mass.share);
+                *out.shares.entry(key).or_default() += v;
+                if *holds.entry(key).or_insert(*owner) != *owner {
+                    out.parted.insert(key);
+                }
             }
             bodies.entry(*owner).or_default().push((v, doc.model_body_offset(b)));
         }
@@ -333,9 +403,25 @@ impl Declarations {
         chain.iter().filter(|c| self.used.contains_key(*c)).skip(1).copied().collect()
     }
 
-    /// The linked design's declaration a body carries, with its linked component.
-    pub fn carried(&self, body: &ModelBody) -> Option<(u64, &CarriedMass)> {
-        self.carried.get(body.definition_name()).map(|(link, c)| (*link, c))
+    /// What `body` carries when it goes on without the bodies it shares a declaration with, as an
+    /// Import of its own: its part of that mass, by volume. `st`: the state these were resolved in.
+    pub fn carried_alone(&self, st: &ModelState, body: &ModelBody) -> Option<CarriedMass> {
+        let Carried { import, mass, .. } = self.carried.get(body.definition_name())?;
+        let shared = self.shares.get(&(*import, mass.share)).copied().unwrap_or_default();
+        let part = volume(st, body) / shared;
+        let mass_g = if part < 1.0 { mass.mass_g * part } else { mass.mass_g };
+        Some(CarriedMass { mass_g, ..mass.clone() })
+    }
+
+    /// Whether the bodies that share the declaration `body` carries are in different components,
+    /// each of which may be placed another number of times.
+    pub fn parted(&self, body: &ModelBody) -> bool {
+        self.carried.get(body.definition_name()).is_some_and(|c| self.parted.contains(&(c.import, c.mass.share)))
+    }
+
+    /// The Import whose bodies share the declaration `body` carries, when it carries one.
+    pub fn carried_by(&self, body: &ModelBody) -> Option<u64> {
+        self.carried.get(body.definition_name()).map(|c| c.import)
     }
 
     /// How `body`, placed below `chain` (the definitions from what is measured down to the body's
@@ -344,12 +430,13 @@ impl Declarations {
         if let Some(by) = self.outermost(chain) {
             return Cover::Declared { by, density: self.density(by.component) };
         }
-        let Some((link, carried)) = self.carried(body) else { return Cover::None };
+        let Some(Carried { component, import, mass: carried }) = self.carried.get(body.definition_name()) else { return Cover::None };
+        let link = *component;
         let here = || carried.part.as_ref().and_then(|p| self.standard.iter().find(|m| m.part == *p)).map(|m| m.mass_g);
         if let Some(other) = carried.contradicted.as_ref().map(|c| c.mass_g).or_else(|| here().filter(|here| *here != carried.mass_g)) {
             return Cover::Mismatch { link, carried, other };
         }
-        let shared = self.shares.get(&(link, carried.share)).copied().unwrap_or_default();
+        let shared = self.shares.get(&(*import, carried.share)).copied().unwrap_or_default();
         Cover::Carried { link, carried, density: density(carried.mass_g, shared) }
     }
 }

@@ -102,6 +102,16 @@ pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         changed = sharing.iter().map(|c| definition(s, *c)).collect();
     }
+    // Clearing a component's value clears those its bodies keep from a design no longer linked too.
+    if value.is_none() && s.doc.features.iter().any(|f| !f.unlinked.is_empty()) {
+        let mut next = (*s.doc).clone();
+        let cleared = next.clear_kept_masses(id, &s.model.state());
+        if !cleared.is_empty() {
+            *s.doc_mut() = next;
+            let more: Vec<_> = cleared.into_iter().filter(|c| !changed.iter().any(|d| d.component == *c)).collect();
+            changed.extend(more.into_iter().map(|c| definition(s, c)));
+        }
+    }
     let mut warnings = Vec::new();
     if id == 0 && value.is_some() {
         warnings.push(

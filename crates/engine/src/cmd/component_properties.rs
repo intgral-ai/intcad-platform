@@ -323,7 +323,7 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], from_root: bool, de
             let cover = declared.cover(&chain, body);
             notes.body(doc, &cover, body);
             if let Cover::Carried { link, carried, .. } = &cover {
-                let file = doc.links.get(link).map(|l| l.path.as_str());
+                let file = doc.links.get(link).filter(|l| l.feature == body.feature).map(|l| l.path.as_str()).or(carried.file.as_deref());
                 let entry = declared_entry(doc, *link, carried.mass_g, &carried.source, carried.part.as_ref(), file, Some(&carried.component));
                 if !listed.contains(&entry) {
                     listed.push(entry);
