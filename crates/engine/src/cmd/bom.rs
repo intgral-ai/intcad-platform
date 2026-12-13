@@ -93,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              definition of that size has it, those inserted later too, and the design keeps it when none is left), or 0 / \
              \"root\": the design itself, not used here but by a design that links this one and buys it. Not a made part (mark it \
              purchased first) nor a linked component (its value comes from its source design). mass_g: grams above 0 and at most 1e9, or null to \
-             clear it; source: where the value comes from (a datasheet, a catalogue, a weighing), required with a mass. The part \
+             clear it (with those its bodies kept when its link was broken, see component.break_link); source: where the value comes from (a datasheet, a catalogue, a weighing), required with a mass. The part \
              then weighs the declared mass in the bill of materials (mass_status declared, mass_source), the properties, \
              inspect.measure, assembly.mass_properties and URDF, spread over every closed body below it by volume at one density; a \
              value inside a part with one is not counted again. A part made again keeps its value but does not use it. One undo \

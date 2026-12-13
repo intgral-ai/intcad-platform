@@ -3004,6 +3004,11 @@ pub struct Feature {
     /// its faces are named after them and references follow them through Update Links (#3330).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub link_faces: Vec<Vec<String>>,
+    /// The Import feature of a design that was linked here and is not any more (Break Link), or of
+    /// a free copy of a linked component (Paste New): what its bodies keep from that design, by
+    /// the slots of [`DesignLink::inherited`]. Empty when they keep nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<UnlinkedBodyProperties>,
     /// What a join of this feature makes of pieces that share no face: those that touch along an
     /// edge or at a point become separate bodies and those that touch nothing stay one body (the
     /// default), or every piece stays one body.
@@ -3107,6 +3112,31 @@ impl DesignLink {
     pub fn file_digest(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(bytes))
+    }
+}
+
+/// What a body keeps from the design it was linked from once the link is gone, where nothing else
+/// in this design says it. Its material, its part's name and its look are this design's own already.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UnlinkedBodyProperties {
+    /// The declared mass that covered it in that design ([`LinkedBodyProperties::declared`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<crate::declared_mass::CarriedMass>,
+}
+
+impl DesignLink {
+    /// What the linked bodies keep without the link, for their Import ([`Feature::unlinked`]):
+    /// empty when that is nothing.
+    pub fn unlinked(&self) -> Vec<UnlinkedBodyProperties> {
+        let name = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
+        let kept = |p: &LinkedBodyProperties| UnlinkedBodyProperties {
+            declared: p.declared.clone().map(|c| crate::declared_mass::CarriedMass { file: c.file.or_else(|| Some(name.to_string())), ..c }),
+        };
+        let mut out: Vec<_> = self.inherited.iter().map(kept).collect();
+        while out.last().is_some_and(|p| *p == UnlinkedBodyProperties::default()) {
+            out.pop();
+        }
+        out
     }
 }
 
@@ -3930,13 +3960,13 @@ impl Document {
             .collect()
     }
 
-    /// The bodies of `state` that a linked component's Import made, by name, each with its slot in
-    /// [`DesignLink::inherited`]. While all are there they take the slots in order; once one is
-    /// removed, each of the others keeps its own by its stored name, as it is or numbered
-    /// (`Plate (2)`) beside another body of that name.
-    pub fn linked_body_slots<'a>(&self, link: &DesignLink, state: &'a crate::ModelState) -> Vec<(&'a str, usize)> {
-        let Some(f) = self.feature(link.feature) else { return Vec::new() };
-        let bodies: Vec<&str> = state.bodies.iter().filter(|b| b.feature == link.feature).map(|b| b.name.as_str()).collect();
+    /// The bodies of `state` that a linked component's Import made (`import`: that feature), by
+    /// name, each with its slot in [`DesignLink::inherited`] or [`Feature::unlinked`]. While all
+    /// are there they take the slots in order; once one is removed, each of the others keeps its
+    /// own by its stored name, as it is or numbered (`Plate (2)`) beside another body of that name.
+    pub fn linked_body_slots<'a>(&self, import: u64, state: &'a crate::ModelState) -> Vec<(&'a str, usize)> {
+        let Some(f) = self.feature(import) else { return Vec::new() };
+        let bodies: Vec<&str> = state.bodies.iter().filter(|b| b.feature == import).map(|b| b.name.as_str()).collect();
         let slots = f.body_name_slots(bodies.len().max(f.body_names.len()));
         let mut free: Vec<usize> =
             slots.into_iter().enumerate().filter(|(k, slot)| *k < bodies.len() || *slot < f.body_names.len()).map(|(_, slot)| slot).collect();
@@ -4160,6 +4190,7 @@ impl Document {
             kernel_piece_order: false,
             inserted: false,
             link_faces: Vec::new(),
+            unlinked: Vec::new(),
             touching: Touching::Separate,
             kind,
         };

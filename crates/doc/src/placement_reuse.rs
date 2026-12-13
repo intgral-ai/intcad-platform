@@ -224,6 +224,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         inserted,
         link_faces,
+        unlinked,
         kind,
     } = a;
     *id == b.id
@@ -241,6 +242,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces
+        && *unlinked == b.unlinked
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b

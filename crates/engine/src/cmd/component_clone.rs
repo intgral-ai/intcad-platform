@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::params::bad;
 use crate::{Result, Sel, Session};
 use serde_json::{Value, json};
-use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
+use solidcraft_doc::declared_mass::{CarriedMass, Declarations};
+use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence, UnlinkedBodyProperties};
 
 const CMD: &str = "component.paste_new";
 const MAX_WORK: usize = 10_000;
@@ -297,11 +298,12 @@ pub(super) fn build(
         };
         let name = unique(&c.name, &mut used_components, origin.other_design);
         let new = scratch.doc_mut().add_component(Some(&name), mapped_parent)?;
-        // A copy keeps the definition's part properties, part material and declared mass.
+        // A copy keeps the definition's part properties, part material and declared mass: a linked
+        // component's, whose copy is not linked, as Break Link leaves it.
         if let Some(added) = scratch.doc_mut().components.iter_mut().find(|x| x.id == new) {
             added.metadata = c.metadata.clone();
             added.part_material = c.part_material.clone();
-            added.declared_mass = c.declared_mass.clone();
+            added.declared_mass = source.links.get(old).map_or_else(|| c.declared_mass.clone(), |link| link.declared_mass.clone());
             added.properties = c.properties.clone();
             added.identification_color = c.identification_color;
         }
@@ -373,6 +375,7 @@ pub(super) fn build(
     }
     // Body assignment may put externally authored geometry into this graph. Freeze it explicitly.
     let owned_features: BTreeSet<_> = feats.iter().map(|f| f.id).collect();
+    let declared = Declarations::new(source, &state);
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b)) && !owned_features.contains(&b.feature)) {
         if body.body.is_mesh() {
             return Err(bad(CMD, "Paste New of a reassigned mesh body is not supported yet"));
@@ -417,6 +420,9 @@ pub(super) fn build(
         if let Some(f) = scratch.doc_mut().feature_mut(id) {
             f.component = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
             f.body_names = vec![new_name];
+            if let Some(mass) = declared.carried_alone(&state, body) {
+                f.unlinked = vec![UnlinkedBodyProperties { declared: Some(mass) }];
+            }
         }
         new_ids.push(id);
         frozen.push(body.name.clone());
@@ -480,6 +486,17 @@ pub(super) fn build(
         f.id = *features.get(&old.id).ok_or_else(|| bad(CMD, "missing feature mapping"))?;
         f.name = names.get(&old.name).cloned().ok_or_else(|| bad(CMD, "missing feature name"))?;
         f.component = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
+        if let Some(link) = source.links.values().find(|link| link.feature == old.id) {
+            f.unlinked = link.unlinked();
+        }
+        // Bodies that shared a declared mass with one that was moved out weigh their own part of it.
+        if !f.unlinked.is_empty() && state.bodies.iter().any(|b| b.feature == old.id && !selected.contains(&source.model_body_component(b))) {
+            for (name, slot) in source.linked_body_slots(old.id, &state) {
+                if let (Some(kept), Some(body)) = (f.unlinked.get_mut(slot), state.body(name)) {
+                    kept.declared = declared.carried_alone(&state, body).map(|mass| CarriedMass { share: slot as u64, ..mass });
+                }
+            }
+        }
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.

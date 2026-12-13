@@ -461,7 +461,8 @@ pub struct DeclaredMassParams {
     #[serde(default, deserialize_with = "component")]
     #[schemars(schema_with = "component_schema")]
     pub component: Option<String>,
-    /// Grams, above 0; `null` clears the value.
+    /// Grams, above 0; `null` clears the value, and those the component's bodies kept when its link
+    /// was broken.
     #[serde(default, deserialize_with = "declared_mass")]
     #[schemars(schema_with = "declared_mass_schema")]
     pub mass_g: Option<f64>,
