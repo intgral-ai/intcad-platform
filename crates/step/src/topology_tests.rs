@@ -1237,3 +1237,285 @@ fn parabola_and_hyperbola_edges_bound_faces() {
         }
     }
 }
+
+// Arcs, whole turns and slivers beside the quarter lines of the NURBS forms
+// (`solidcraft_geom::brep::form`), read with SMLib making the pcurves no closed form gives, as an
+// import reads them.
+
+/// [`W::file`] with an uncertainty of `uncertainty` mm.
+fn file_within(mut w: W, items: &[u64], uncertainty: f64) -> p21::Exchange {
+    let l = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let a = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+    let s = w.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
+    let u = w.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{l},'distance_accuracy_value','')", real(uncertainty)));
+    let c = w.add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{u}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{l},#{a},#{s}))REPRESENTATION_CONTEXT('',''))"
+    ));
+    w.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{c})", list(items)));
+    parse(&w.s)
+}
+
+/// The file's one solid read with SMLib's pcurves, validated and checked; or why not.
+fn read_by_smlib(ex: &p21::Exchange) -> Result<Solid, String> {
+    let r = read_solids_with(ex, &solidcraft_smlib::pcurves::SmlibTrims);
+    let why: Vec<&str> = r.failures.iter().map(|f| f.message.as_str()).collect();
+    if !(why.is_empty() && r.solids.len() == 1) {
+        return Err(format!("{} solids, {why:?}", r.solids.len()));
+    }
+    let s = r.solids.into_iter().next().ok_or("no solid")?;
+    solidcraft_geom::brep::check::validate(&s.brep).map_err(|e| format!("{e:?}"))?;
+    solidcraft_geom::brep::geometry::check(&s.brep).map_err(|e| format!("{e}"))?;
+    Ok(s)
+}
+
+/// A one-face sheet on a cylinder of radius 0.75 about z (its frame turned 0.3 rad, so none of
+/// its quarter lines lies near the arc's ends): bounded below by the arc from `t0` to `t1` of the
+/// ellipse (radii 0.776457 and 0.75) that a plane tilted about y cuts from the cylinder, its
+/// eccentric angle the angle about z; above by the circle at z = 2; at the sides by rulings.
+fn ellipse_arc_sheet(t0: f64, t1: f64) -> p21::Exchange {
+    let (a, b) = (0.776457f64, 0.75f64);
+    let tilt = (b / a).acos();
+    let (x, n) = ([tilt.cos(), 0.0, tilt.sin()], [-tilt.sin(), 0.0, tilt.cos()]);
+    let low = |t: f64| [a * t.cos() * x[0], b * t.sin(), a * t.cos() * x[2]];
+    let high = |t: f64| [b * t.cos(), b * t.sin(), 2.0];
+    let mut w = W::default();
+    let (p0, p1, q0, q1) = (low(t0), low(t1), high(t0), high(t1));
+    let (v0, v1, u0, u1) = (w.vertex(p0), w.vertex(p1), w.vertex(q0), w.vertex(q1));
+    let frame = w.axis([0.0; 3], n, x);
+    let ellipse = w.add(format!("ELLIPSE('',#{frame},{},{})", real(a), real(b)));
+    let bottom = w.add(format!("EDGE_CURVE('',#{v0},#{v1},#{ellipse},.T.)"));
+    let circle = w.circle([0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], b);
+    let top = w.add(format!("EDGE_CURVE('',#{u0},#{u1},#{circle},.T.)"));
+    let (left, right) = (w.line_edge((v0, p0), (u0, q0), true, 1.0), w.line_edge((v1, p1), (u1, q1), true, 1.0));
+    let ring = [(bottom, true), (right, true), (top, false), (left, false)];
+    let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+    let bound = w.bound(&oes, true, true);
+    let turn = 0.3f64;
+    let frame = w.axis([0.0; 3], [0.0, 0.0, 1.0], [turn.cos(), turn.sin(), 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{frame},{})", real(b)));
+    let face = w.face(&[bound], cylinder, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    w.file(&[model])
+}
+
+/// An ellipse arc whose start lies a hair before a quarter line of its frame (4.4e-12 rad before
+/// 3π/2; 1.68e-12 and 1.48e-12 rad short of 2π, either side of the old rounding boundary) bounds a
+/// face that reads, SMLib making its pcurve, and SMLib takes the whole sheet: its form keeps no
+/// knot span shorter than the angle the file's uncertainty makes, the span whose trim SMLib's knot
+/// check refused ("knot multiplicity").
+#[test]
+fn an_ellipse_arc_a_hair_before_a_quarter_line_reads_through_smlib() {
+    let reach = 1e-7 / 0.776457;
+    // Every arc is tried, and every one that fails is named.
+    let mut wrong = Vec::new();
+    for (name, t0) in
+        [("4.4e-12 rad before 3π/2", 1.5 * PI - 4.4e-12), ("1.68e-12 rad short of 2π", TAU - 1.68e-12), ("1.48e-12 rad short of 2π", TAU - 1.48e-12)]
+    {
+        let s = match read_by_smlib(&ellipse_arc_sheet(t0, t0 + 1.0)) {
+            Ok(s) => s,
+            Err(why) => {
+                wrong.push(format!("{name}: {why}"));
+                continue;
+            }
+        };
+        let Some(e) = s.brep.edges.iter().find(|e| matches!(e.curve, BCurve::Ellipse { .. })) else {
+            wrong.push(format!("{name}: no ellipse edge"));
+            continue;
+        };
+        let Some(BCurve::RationalSpline { knots, .. }) = &e.nurbs else {
+            wrong.push(format!("{name}: no form: {:?}", e.nurbs));
+            continue;
+        };
+        let [s0, s1] = e.interval;
+        let mut at = vec![s0];
+        at.extend(knots.iter().copied().filter(|k| *k > s0 && *k < s1));
+        at.push(s1);
+        let shortest =
+            at.windows(2).map(|w| solidcraft_geom::brep::form::angle(w[1]) - solidcraft_geom::brep::form::angle(w[0])).fold(f64::INFINITY, f64::min);
+        eprintln!("{name}: form interval {:?}, shortest span {shortest:e} rad (reach {reach:e})", e.interval);
+        if !(shortest >= reach) {
+            wrong.push(format!("{name}: a span of {shortest:e} rad"));
+        }
+        let whole = solidcraft_smlib::Brep::from_record(&s.brep, true)
+            .and_then(|b| b.to_native().map_err(|e| solidcraft_smlib::Error::Solidcore(format!("{e:?}"))));
+        if let Err(e) = whole {
+            wrong.push(format!("{name}: SMLib refused the sheet: {e:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A solid: the side of a cylinder of radius 2.7 about z going exactly once round from its seam
+/// at angle `seam`, between two planes tilted `tilt` about y (at z = 0 and 3 on the axis), and
+/// the two caps; its rims are the ellipses the planes cut (circles when `tilt` is 0), each with
+/// its one vertex on the seam. The file's uncertainty is 0.01 mm.
+fn band(seam: f64, tilt: f64) -> p21::Exchange {
+    let r = 2.7;
+    let (x, n) = ([tilt.cos(), 0.0, tilt.sin()], [-tilt.sin(), 0.0, tilt.cos()]);
+    let mut w = W::default();
+    let rim = |w: &mut W, h: f64| -> (u64, (u64, V)) {
+        let p = [r * seam.cos(), r * seam.sin(), h + r * tilt.tan() * seam.cos()];
+        let v = w.vertex(p);
+        let frame = w.axis([0.0, 0.0, h], n, x);
+        let curve = if tilt == 0.0 {
+            w.add(format!("CIRCLE('',#{frame},{})", real(r)))
+        } else {
+            w.add(format!("ELLIPSE('',#{frame},{},{})", real(r / tilt.cos()), real(r)))
+        };
+        (w.add(format!("EDGE_CURVE('',#{v},#{v},#{curve},.T.)")), (v, p))
+    };
+    let ((bottom, vb), (top, vt)) = (rim(&mut w, 0.0), rim(&mut w, 3.0));
+    let seam_edge = w.line_edge(vb, vt, true, 1.0);
+    let ring = [(bottom, true), (seam_edge, true), (top, false), (seam_edge, false)];
+    let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+    let bound = w.bound(&oes, true, true);
+    let frame = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{frame},{})", real(r)));
+    let side = w.face(&[bound], cylinder, true);
+    let o = w.oe(bottom, false);
+    let b = w.bound(&[o], true, true);
+    let plane = w.plane([0.0; 3], n, x);
+    let low = w.face(&[b], plane, false);
+    let o = w.oe(top, true);
+    let b = w.bound(&[o], true, true);
+    let plane = w.plane([0.0, 0.0, 3.0], n, x);
+    let high = w.face(&[b], plane, true);
+    let shell = closed_shell(&mut w, &[low, side, high]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('band',#{shell})"));
+    file_within(w, &[solid], 0.01)
+}
+
+/// A cylinder band going exactly once round its axis, its seam 1e-3, 1e-9, 1e-6 and 3e-3 rad
+/// below a quarter line or 1e-9 and 1e-2 rad above it (the angle 0.01 mm makes on it is 3.7e-3
+/// rad), between circles and between tilted ellipses (whose pcurves SMLib makes): each reads,
+/// every edge of the band within its tolerance of the band's form. With the form a quarter early,
+/// the loop jumped across the form's seam, or SMLib found the edges millimetres off it.
+#[test]
+fn a_band_once_round_its_axis_beside_a_quarter_line_reads() {
+    // Every band is tried, and every one that fails is named.
+    let mut wrong = Vec::new();
+    for tilt in [0.0, 15f64.to_radians()] {
+        for off in [-1e-3, -1e-9, -1e-6, -3e-3, 1e-9, 1e-2] {
+            let name = format!("seam {off:e} rad from π/2, rims tilted {tilt:.3}");
+            let s = match read_by_smlib(&band(FRAC_PI_2 + off, tilt)) {
+                Ok(s) => s,
+                Err(why) => {
+                    wrong.push(format!("{name}: {why}"));
+                    continue;
+                }
+            };
+            if counts(&s.brep) != [2, 1, 3, 3, 2] {
+                wrong.push(format!("{name}: counts {:?}", counts(&s.brep)));
+            }
+            if s.notes.iter().any(|n| n.contains("lie off")) {
+                wrong.push(format!("{name}: {:?}", s.notes));
+            }
+            // Each use's pcurve lifted onto the band's form against its edge.
+            let Some((fi, f)) = s.brep.faces.iter().enumerate().find(|(_, f)| matches!(f.surface, BSurface::Cylinder { .. })) else {
+                wrong.push(format!("{name}: no cylinder face"));
+                continue;
+            };
+            let on = SurfaceEval::new(f.parameters()).unwrap();
+            let Loop::Edges { edges } = &f.loops[0] else { panic!("{name}: a vertex loop") };
+            let (mut off_by, mut worst) = (0f64, None);
+            for u in edges {
+                let e = &s.brep.edges[u.edge as usize];
+                let c = CurveEval::new(e.parameters()).unwrap();
+                let [t0, t1] = e.interval;
+                for k in 0..=64 {
+                    let t = if k == 64 { t1 } else { t0 + (t1 - t0) * f64::from(k) / 64.0 };
+                    let lifted = pcurve::eval(&u.pcurve, t).and_then(|q| on.point(q));
+                    let d = lifted.zip(c.point(t)).map_or(f64::INFINITY, |(p, q)| p.dist(q));
+                    if !(d <= e.tolerance) {
+                        worst.get_or_insert(format!("{name}: face {fi}, edge {}: {d:e} mm off at {t}", u.edge));
+                    }
+                    off_by = off_by.max(d);
+                }
+            }
+            wrong.extend(worst);
+            eprintln!("{name}: band u {:?} on its form, edges at most {off_by:e} mm off it", f.domain[0]);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A one-face sheet on a cylinder of radius 0.15 about z over angles −0.0186 … −4.3e-6, 0.04 high,
+/// with an uncertainty of 0.01 mm.
+fn cylinder_sliver() -> p21::Exchange {
+    let (r, h, u0, u1) = (0.15, 0.04, -0.0186f64, -4.3e-6f64);
+    let at = |u: f64, z: f64| [r * u.cos(), r * u.sin(), z];
+    let mut w = W::default();
+    let v: Vec<(u64, V)> = [at(u0, 0.0), at(u1, 0.0), at(u1, h), at(u0, h)].iter().map(|p| (w.vertex(*p), *p)).collect();
+    let arc = |w: &mut W, from: u64, to: u64, z: f64| {
+        let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))
+    };
+    let (bottom, top) = (arc(&mut w, v[0].0, v[1].0, 0.0), arc(&mut w, v[3].0, v[2].0, h));
+    let (right, left) = (w.line_edge(v[1], v[2], true, 1.0), w.line_edge(v[0], v[3], true, 1.0));
+    let ring = [(bottom, true), (right, true), (top, false), (left, false)];
+    let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+    let bound = w.bound(&oes, true, true);
+    let frame = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{frame},{})", real(r)));
+    let face = w.face(&[bound], cylinder, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    file_within(w, &[model], 0.01)
+}
+
+/// A one-face sheet on a sphere of radius 0.15 over longitudes −0.0572 … 1.2e-11 and latitudes
+/// 0.2 … 0.6, bounded by two arcs of latitude and two of meridians, with an uncertainty of 0.01 mm.
+fn sphere_patch() -> p21::Exchange {
+    let (r, u0, u1, v0, v1) = (0.15, -0.0572f64, 1.2e-11f64, 0.2f64, 0.6f64);
+    let at = |u: f64, v: f64| [r * v.cos() * u.cos(), r * v.cos() * u.sin(), r * v.sin()];
+    let mut w = W::default();
+    let [bl, br, tr, tl] = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)].map(|p| w.vertex(p));
+    let latitude = |w: &mut W, from: u64, to: u64, v: f64| {
+        let k = w.circle([0.0, 0.0, r * v.sin()], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r * v.cos());
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))
+    };
+    // A meridian's angle is the latitude: its x axis the equator's direction there, its y up.
+    let meridian = |w: &mut W, from: u64, to: u64, u: f64| {
+        let k = w.circle([0.0; 3], [u.sin(), -u.cos(), 0.0], [u.cos(), u.sin(), 0.0], r);
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))
+    };
+    let (bottom, top) = (latitude(&mut w, bl, br, v0), latitude(&mut w, tl, tr, v1));
+    let (right, left) = (meridian(&mut w, br, tr, u1), meridian(&mut w, bl, tl, u0));
+    let ring = [(bottom, true), (right, true), (top, false), (left, false)];
+    let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+    let bound = w.bound(&oes, true, true);
+    let frame = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{frame},{})", real(r)));
+    let face = w.face(&[bound], sphere, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    file_within(w, &[model], 0.01)
+}
+
+/// Faces narrower than the angle their file's uncertainty makes, just below a quarter line (a
+/// cylinder sliver and a sphere patch of radius 0.15, 0.01 mm: 0.067 rad) read and pass the
+/// record check, their forms keeping width; with both ends put on the line their loops enclosed
+/// no (u, v) area.
+#[test]
+fn slivers_narrower_than_their_reach_read_with_their_width() {
+    let mut wrong = Vec::new();
+    for (name, file) in [("cylinder sliver", cylinder_sliver()), ("sphere patch", sphere_patch())] {
+        let s = match read_by_smlib(&file) {
+            Ok(s) => s,
+            Err(why) => {
+                wrong.push(format!("{name}: {why}"));
+                continue;
+            }
+        };
+        if counts(&s.brep) != [1, 1, 1, 4, 4] {
+            wrong.push(format!("{name}: counts {:?}", counts(&s.brep)));
+        }
+        let [u, _] = s.brep.faces[0].domain;
+        eprintln!("{name}: form u {u:?}, {:e} rad wide", solidcraft_geom::brep::form::angle(u[1]) - solidcraft_geom::brep::form::angle(u[0]));
+        if !(u[1] > u[0]) {
+            wrong.push(format!("{name}: the form's u {u:?} has no width"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
