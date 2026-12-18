@@ -10,6 +10,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
 use super::run;
+use super::step_import_options::{Place, StepWriter, write_step};
 use crate::*;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -477,5 +478,145 @@ fn renaming_an_imported_body_after_a_repeated_part_keeps_every_body_in_its_compo
     rename(&mut s, "Pin", "Peg");
     rename(&mut s, "Knob", "Handle");
     assert_eq!(names(&s), ["Bracket", "Peg", "Base plate", "Handle"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mirror through the plane x = 25: x reversed, then moved 50 along X.
+const MIRRORED: Place = Place::Operator([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [50.0, 0.0, 0.0], 1.0);
+
+/// `root` → `S` (turned a quarter about Z and moved to (100, 0, 0)) → `L1` (a 10 × 20 × 30 box at
+/// (10, 20, 30)) and `L2` (a 4 × 5 × 6 box placed by `l2`), every solid named 'Body1': the path of
+/// that TEST-ONLY file, `<name>.step`.
+fn leaves_file(tag: &str, name: &str, l2: Place) -> String {
+    let mut w = StepWriter::default();
+    let (big, small) = (w.box_shell([10.0, 20.0, 30.0], false), w.box_shell([4.0, 5.0, 6.0], false));
+    let (text, _) = w.assembly(
+        &[("root", None), ("S", None), ("L1", Some(big)), ("L2", Some(small))],
+        &[(0, 1, Place::Frame([100.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])), (1, 2, Place::at([10.0, 20.0, 30.0])), (1, 3, l2)],
+    );
+    write_step(tag, name, &text)
+}
+
+/// The world box of the body `name` as the design shows it: its lowest and highest corners.
+fn world_box(s: &Session, name: &str) -> (Vec3, Vec3) {
+    let world = s.world_state().unwrap();
+    let b = world.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
+    let bbox = solidcraft_kernel::measure(&b.body).unwrap().bbox;
+    (bbox.min, bbox.max)
+}
+
+fn assert_box(got: (Vec3, Vec3), min: [f64; 3], max: [f64; 3]) {
+    let (lo, hi) = (Vec3::new(min[0], min[1], min[2]), Vec3::new(max[0], max[1], max[2]));
+    assert!(got.0.dist(lo) < 1e-6 && got.1.dist(hi) < 1e-6, "{got:?} vs {lo:?} {hi:?}");
+}
+
+/// The placement of the (only) occurrence of component `c`.
+fn placement_of(s: &Session, c: &Value) -> [[f64; 4]; 4] {
+    let id = c["id"].as_u64().unwrap();
+    let mut placed = s.doc.occurrences.iter().filter(|o| o.component == id);
+    let o = placed.next().unwrap_or_else(|| panic!("no occurrence of {c}"));
+    assert!(placed.next().is_none(), "one occurrence of {c}");
+    o.transform
+}
+
+fn assert_placement(got: [[f64; 4]; 4], want: [[f64; 4]; 4]) {
+    assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} vs {want:?}");
+}
+
+/// The reply's warnings that name `path`.
+fn warnings_naming(r: &Value, path: &str) -> usize {
+    r["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {r}")).iter().filter(|w| w.as_str().is_some_and(|w| w.contains(path))).count()
+}
+
+/// A mirrored leaf deep in an assembly is built in place in its parent, and only it: its rigid
+/// parent and sibling keep their components at the file's placements, and the reply names it
+/// in `flattened` and in one warning. It once flattened its whole top-level branch, silently.
+#[test]
+fn a_mirrored_leaf_flattens_only_itself_and_is_reported() {
+    let path = leaves_file("mirrored-leaf", "mirrored", MIRRORED);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["flattened"], json!([{"path": "root/S/L2", "reason": "mirrored"}]), "{r}");
+    assert_eq!(warnings_naming(&r, "root/S/L2"), 1, "{r}");
+    let list = components(&mut s);
+    assert!(list.iter().all(|c| c["name"] != "L2"), "{list:?}");
+    let (sub, l1) = (component(&list, "S"), component(&list, "L1"));
+    assert_eq!((&sub["parent"], &l1["parent"]), (&r["component"], &sub["id"]), "{list:?}");
+    assert_eq!((&sub["bodies"], &l1["bodies"]), (&json!(["L2"]), &json!(["L1"])), "only L2's bodies sit in S: {list:?}");
+    assert_placement(placement_of(&s, sub), turned(100.0, 0.0, 0.0));
+    assert_placement(placement_of(&s, l1), at(10.0, 20.0, 30.0));
+    // Each body where the file puts it: (x, y, z) in S is (100 - y, x, z) in the world, and L2
+    // is mirrored to x 46..50 in S.
+    assert_box(world_box(&s, "L1"), [60.0, 10.0, 30.0], [80.0, 20.0, 60.0]);
+    assert_box(world_box(&s, "L2"), [95.0, 46.0, 0.0], [100.0, 50.0, 6.0]);
+}
+
+/// A mirrored part placed straight in the root keeps its bodies in the import's own component
+/// and is reported; the rigid part beside it keeps its component.
+#[test]
+fn a_mirrored_top_level_part_keeps_its_bodies_in_the_import_and_is_reported() {
+    let mut w = StepWriter::default();
+    let (big, small) = (w.box_shell([10.0, 20.0, 30.0], false), w.box_shell([4.0, 5.0, 6.0], false));
+    let (text, _) = w.assembly(&[("root", None), ("L1", Some(big)), ("L2", Some(small))], &[(0, 1, Place::at([0.0; 3])), (0, 2, MIRRORED)]);
+    let path = write_step("mirrored-top", "top", &text);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["flattened"], json!([{"path": "root/L2", "reason": "mirrored"}]), "{r}");
+    assert_eq!(warnings_naming(&r, "root/L2"), 1, "{r}");
+    assert_eq!(r["subcomponents"], 1, "L1: {r}");
+    let list = components(&mut s);
+    let top = list.iter().find(|c| c["id"] == r["component"]).unwrap_or_else(|| panic!("{list:?}"));
+    assert_eq!((&top["bodies"], &component(&list, "L1")["bodies"]), (&json!(["L2"]), &json!(["L1"])), "{list:?}");
+    assert_box(world_box(&s, "L2"), [46.0, 0.0, 0.0], [50.0, 5.0, 6.0]);
+}
+
+/// A part placed scaled is built in place in its parent, reported as scaled.
+#[test]
+fn a_scaled_leaf_flattens_only_itself_and_is_reported() {
+    let doubled = Place::Operator([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [50.0, 0.0, 0.0], 2.0);
+    let path = leaves_file("scaled-leaf", "scaled", doubled);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["flattened"], json!([{"path": "root/S/L2", "reason": "scaled"}]), "{r}");
+    assert_eq!(warnings_naming(&r, "root/S/L2"), 1, "{r}");
+    let list = components(&mut s);
+    assert_eq!((&component(&list, "S")["bodies"], &component(&list, "L1")["bodies"]), (&json!(["L2"]), &json!(["L1"])), "{list:?}");
+    // 8 × 10 × 12 from x 50 in S.
+    assert_box(world_box(&s, "L2"), [90.0, 50.0, 0.0], [100.0, 58.0, 12.0]);
+}
+
+/// A part nested deeper than an import makes components keeps its bodies, built in place in the
+/// deepest component made, and the reply names the first node past that depth. A chain of 33
+/// sub-assemblies, each 1 mm along X in its parent, holds a 10 × 20 × 30 box at the bottom.
+#[test]
+fn a_part_nested_too_deep_keeps_its_bodies_and_is_reported() {
+    let mut w = StepWriter::default();
+    let shell = w.box_shell([10.0, 20.0, 30.0], false);
+    let chain: Vec<String> = (1..=33).map(|k| format!("S{k}")).collect();
+    let mut products: Vec<(&str, Option<u64>)> = vec![("root", None)];
+    products.extend(chain.iter().map(|n| (n.as_str(), None)));
+    products.push(("Leaf", Some(shell)));
+    let places: Vec<(usize, usize, Place)> = (0..products.len() - 1).map(|k| (k, k + 1, Place::at([1.0, 0.0, 0.0]))).collect();
+    let (text, _) = w.assembly(&products, &places);
+    let path = write_step("too-deep", "deep", &text);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let deep = format!("root/{}", chain.join("/"));
+    assert_eq!(r["flattened"], json!([{"path": deep, "reason": "too deep"}]), "{r}");
+    assert_eq!(warnings_naming(&r, &deep), 1, "{r}");
+    let list = components(&mut s);
+    assert!(list.iter().all(|c| c["name"] != "S33" && c["name"] != "Leaf"), "{list:?}");
+    assert_eq!(component(&list, "S32")["bodies"], json!(["Leaf"]), "{list:?}");
+    assert_box(world_box(&s, "Leaf"), [34.0, 0.0, 0.0], [44.0, 20.0, 30.0]);
+}
+
+/// Rigid assemblies come in as they did: nothing is flattened, and the reply says nothing of it.
+#[test]
+fn rigid_assemblies_flatten_nothing() {
+    let dir = temp_dir("nothing-flattened");
+    for path in [rig_file(&dir), nested_file(&dir)] {
+        let r = run(&mut Session::default(), "file.insert_step", json!({"path": path}));
+        assert!(r.get("flattened").is_none(), "{r}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
