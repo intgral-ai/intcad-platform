@@ -47,6 +47,9 @@ fn bad(what: &str) -> DocError {
     DocError::Invalid(what.into())
 }
 
+/// Why [`Model::adopt`] refuses a model saved for another version of the document.
+const DOCUMENT_CHANGED: &str = "saved model: the document changed";
+
 /// A design holding a face or edge name saved before format 14 (marked
 /// [`crate::naming::LEGACY_MARK`]): it saves without a model.
 fn has_legacy_names(doc: &Document) -> bool {
@@ -736,6 +739,12 @@ impl SavedModel {
 }
 
 impl Model {
+    /// Whether [`Model::adopt`] refused with `error` because the model was saved for another
+    /// version of the document (its features, or a fingerprint, differ).
+    pub fn refused_as_changed(error: &DocError) -> bool {
+        matches!(error, DocError::Invalid(what) if what == DOCUMENT_CHANGED)
+    }
+
     /// The model a design file kept for `doc` ([`Model::saved`]), taken as `doc`'s evaluation:
     /// every feature's result as saved, nothing evaluated but the features whose state the file
     /// did not keep ([`SavedModel::thinned`]), under the check mode it was evaluated in
@@ -757,7 +766,7 @@ impl Model {
         let validation =
             records.get("validation").and_then(Json::as_str).and_then(kernel::Validation::parse).ok_or_else(|| bad("saved model: validation"))?;
         if features.len() != doc.features.len() {
-            return Err(bad("saved model: features"));
+            return Err(bad(DOCUMENT_CHANGED));
         }
         let (vals, param_errors) = evaluation_values(doc);
         let import_digests = ImportDigests::of(doc, &ImportDigests::default());
@@ -778,7 +787,7 @@ impl Model {
             // out, checks the fingerprints after it, and evaluates again from one that differs.
             prev = if exact { chain_fingerprint(doc, &vals, f, prev, i >= marker, &import_digests, Some(&before)) } else { saved };
             if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
-                return Err(bad("saved model: the document changed"));
+                return Err(bad(DOCUMENT_CHANGED));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
             // A file without room for every state keeps some features without one (#3220).
