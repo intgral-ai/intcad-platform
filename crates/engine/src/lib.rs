@@ -541,6 +541,10 @@ pub struct Session {
     /// How calls that break a command's parameter contract are treated (off by default). It
     /// belongs to the session, not the design, so it survives opening and starting designs.
     pub param_check: schema::ParamCheck,
+    /// What a body without a material weighs in the properties and measure commands (unknown by
+    /// default). It belongs to the session like `param_check`: the host sets it when the session
+    /// starts, no command changes it, and it survives opening and starting designs.
+    pub unassigned_material_mass: schema::mass_properties::UnassignedMaterialMass,
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
@@ -853,6 +857,7 @@ impl Session {
             followed: None,
             auto_project: true,
             param_check: schema::ParamCheck::Off,
+            unassigned_material_mass: Default::default(),
             easyprint_upload: None,
             live_links: None,
             active_component: 0,
@@ -921,6 +926,7 @@ impl Session {
         let validation = self.validation();
         let single_surface_analysis = self.single_surface_analysis;
         let param_check = self.param_check;
+        let unassigned_material_mass = self.unassigned_material_mass;
         let easyprint_upload = self.easyprint_upload.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
@@ -943,6 +949,7 @@ impl Session {
         self.set_validation(validation);
         self.set_single_surface_analysis(single_surface_analysis);
         self.param_check = param_check;
+        self.unassigned_material_mass = unassigned_material_mass;
         self.easyprint_upload = easyprint_upload;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
@@ -2006,6 +2013,7 @@ impl Session {
             followed: None,
             auto_project: self.auto_project,
             param_check: self.param_check,
+            unassigned_material_mass: self.unassigned_material_mass,
             easyprint_upload: self.easyprint_upload.clone(),
             live_links: None,
             active_component: self.active_component,

@@ -864,6 +864,7 @@ mod tests {
     #[test]
     fn center_of_mass_measures_occurrences_where_they_are_placed() {
         let mut s = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
         for (c, p) in [
             ("solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "Plate"})),
             ("component.create", json!({"name": "Fixture"})),

@@ -8,7 +8,9 @@ use solidcraft_doc::{Document, Mat};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
+use crate::cmd::mass_properties::{unassigned_warning, weigh};
 use crate::params::bad;
+use crate::schema::mass_properties::MassStatus;
 use crate::{Result, Session};
 
 fn descendants(p: &Value, cmd: &str) -> Result<bool> {
@@ -209,6 +211,9 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
     let (mut faces, mut edges, mut vertices) = (0, 0, 0);
     let mut placement_count = 0;
     let mut skipped = 0;
+    // How the total mass is known, and the closed bodies weighed without a material.
+    let mut status = MassStatus::NotApplicable;
+    let mut no_material: Vec<String> = Vec::new();
     let selected_placements = if selected.is_empty() {
         subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?
     } else {
@@ -270,20 +275,27 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
                 measured.area = corrected.area;
                 measured.centroid = corrected.centroid;
             }
-            let density = doc.density(&body.name);
-            let body_mass = measured.volume * density / 1000.0;
+            // Without a material: unknown, or at the default density, as the session says.
+            let weighing = weigh(doc, &body.name, s.unassigned_material_mass);
             let closed = measured.closed;
+            let density = weighing.density.filter(|_| closed);
+            let body_mass = density.map(|density| measured.volume * density / 1000.0);
             // The mesh's spread with the exact mass, so the tensor agrees with the mass shown.
-            let body_inertia = spread
-                .get(&index)
-                .filter(|_| closed)
-                .map(|g| inertia::from_gyration(&inertia::transformed(g, &linear(&transform)), body_mass))
+            let body_inertia = body_mass
+                .zip(spread.get(&index))
+                .map(|(body_mass, g)| inertia::from_gyration(&inertia::transformed(g, &linear(&transform)), body_mass))
                 .filter(|i| i.iter().flatten().all(|x| x.is_finite()));
             if closed {
                 volume += measured.volume;
-                mass += body_mass;
-                moment += measured.centroid * body_mass;
-                parts.push((body_mass, measured.centroid, body_inertia));
+                status = status.max(weighing.status);
+                if weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
+                    no_material.push(body.name.clone());
+                }
+                if let Some(body_mass) = body_mass {
+                    mass += body_mass;
+                    moment += measured.centroid * body_mass;
+                    parts.push((body_mass, measured.centroid, body_inertia));
+                }
             } else {
                 skipped += 1;
             }
@@ -293,9 +305,10 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
             edges += measured.edges;
             vertices += measured.vertices;
             bodies.push(json!({"name": body.name, "component": component, "path": path,
-                "material": doc.body_material(&body.name),
-                "closed": closed, "density_g_cm3": closed.then_some(density),
-                "mass_g": closed.then_some(body_mass), "volume_mm3": closed.then_some(measured.volume),
+                "material": weighing.material,
+                "closed": closed, "density_g_cm3": density,
+                "mass_g": body_mass, "mass_status": if closed { weighing.status } else { MassStatus::NotApplicable },
+                "volume_mm3": closed.then_some(measured.volume),
                 "area_mm2": measured.area, "center_of_mass": closed.then_some(measured.centroid),
                 "inertia_g_mm2": body_inertia,
                 "bbox": {"min": measured.bbox.min, "max": measured.bbox.max}}));
@@ -307,7 +320,9 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
     if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite()) {
         return Err(bad(cmd, "physical properties exceed supported numeric range"));
     }
-    let centroid = if mass > 0.0 { Some(moment / mass) } else { None };
+    // A total that includes a body of unknown mass is unknown: never a partial sum.
+    let known = status != MassStatus::Unknown;
+    let centroid = if known && mass > 0.0 { Some(moment / mass) } else { None };
     if centroid.is_some_and(|point| !point.is_finite()) {
         return Err(bad(cmd, "center of mass exceeds supported numeric range"));
     }
@@ -324,14 +339,17 @@ fn properties(s: &Session, doc: &Document, selected: &[u64], descendants: bool, 
     let bbox = if bodies.is_empty() { Value::Null } else { json!({"min": bounds.min, "max": bounds.max}) };
     let mut out = json!({"path": selected, "coordinate_frame": "world", "descendants": descendants,
         "placement_count": placement_count, "body_count": bodies.len(), "bodies": bodies,
-        "total": {"open_bodies_skipped": skipped, "volume_mm3": volume, "area_mm2": area, "mass_g": mass,
-            "center_of_mass": centroid, "first_moment_g_mm": moment, "inertia_g_mm2": at_centre,
+        "total": {"open_bodies_skipped": skipped, "volume_mm3": volume, "area_mm2": area, "mass_g": known.then_some(mass),
+            "mass_status": status, "center_of_mass": centroid, "first_moment_g_mm": known.then_some(moment), "inertia_g_mm2": at_centre,
             "principal_moments_g_mm2": principal.map(|(moments, _)| moments), "principal_axes": principal.map(|(_, axes)| axes),
             "bbox": bbox, "faces": faces, "edges": edges, "vertices": vertices}});
     if let Some(point) = about {
         let shifted =
             centroid.zip(at_centre).map(|(c, i)| inertia::shifted(&i, mass, point - c)).filter(|i| i.iter().flatten().all(|x| x.is_finite()));
         out["total"]["inertia_about"] = json!({"point": point, "inertia_g_mm2": shifted});
+    }
+    if let Some(warning) = unassigned_warning(s.unassigned_material_mass.status(), &no_material) {
+        out["warnings"] = json!([warning]);
     }
     Ok(out)
 }

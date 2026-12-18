@@ -8,6 +8,11 @@
 //! each placement moves its centre and turns its tensor, and an occurrence's bodies combine by
 //! the parallel-axis theorem. An open body adds no mass and is counted.
 //!
+//! A body without a material is weighed at the default material's density here whatever the
+//! session's `unassigned_material_mass` says, since a dynamics model needs a mass: the result
+//! lists it in `assumed_material`, and each body, occurrence and group says how its mass is
+//! known (`mass_status`). The properties and measure commands weigh it as the session says.
+//!
 //! Rigid groups are the occurrences that move as one body: those an unsuppressed rigid joint
 //! ties together, and a nested occurrence that no joint places with the occurrence it sits in
 //! (the joint solver leaves it where its parent puts it). A group holding the design itself or
@@ -21,12 +26,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::Value;
 use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointKind, MAX_JOINTS};
-use solidcraft_doc::{Document, IDENTITY, MAX_PLACEMENTS, Mat, ModelState, apply_point, mat_inverse, mat_mul};
+use solidcraft_doc::{DEFAULT_DENSITY, DEFAULT_MATERIAL, Document, IDENTITY, MAX_PLACEMENTS, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::inertia::{self, Tensor3};
 
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::mass_properties::{AssemblyMassParams, AssemblyMassResult, BodyMassEntry, MassFrame, OccurrenceMass, RigidGroupMass, RigidMass};
+use crate::schema::mass_properties::{
+    AssemblyMassParams, AssemblyMassResult, BodyMassEntry, MassFrame, MassStatus, OccurrenceMass, RigidGroupMass, RigidMass, UnassignedMaterialMass,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -40,12 +47,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
     .output(output_schema_for::<AssemblyMassResult>)
     .params(
         "no parameters → occurrences: [{occurrence (0: the design's own bodies), name, component, path, group, fixed, frame \
-         {origin, x, y, z}, bodies: [{name, material, density_g_cm3, closed, volume_mm3, mass_kg}], open_bodies_skipped, mass}], \
-         groups: [{group, occurrences, fixed, frame_occurrence, frame, mass}] (occurrences an unsuppressed rigid joint ties \
-         together, and a nested occurrence no joint places with its parent; fixed: holds the design or a grounded occurrence), \
-         warnings. mass: {mass_kg, center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, \
-         inertia_local_kg_mm2 (about the centre of mass, in world and frame axes)} or null when massless. Read-only; pending \
-         moves count; each body at its material's density (the default material's when none is assigned)",
+         {origin, x, y, z}, bodies: [{name, material, density_g_cm3, closed, volume_mm3, mass_kg, mass_status}], \
+         open_bodies_skipped, mass, mass_status}], groups: [{group, occurrences, fixed, frame_occurrence, frame, mass, \
+         mass_status}] (occurrences an unsuppressed rigid joint ties together, and a nested occurrence no joint places with \
+         its parent; fixed: holds the design or a grounded occurrence), assumed_material, warnings. mass: {mass_kg, \
+         center_of_mass_mm (world), center_of_mass_local_mm, inertia_world_kg_mm2, inertia_local_kg_mm2 (about the centre of \
+         mass, in world and frame axes)} or null when massless. Read-only; pending moves count; each body at its material's \
+         density. A closed body without a material is weighed at the default material's density, listed in \
+         assumed_material and warned about; mass_status: measured, assumed (holds such a body) or not_applicable (no closed \
+         body), never unknown",
     )];
 
 /// One rigid body's mass properties: mass (kg), centre of mass (mm, world) and the inertia
@@ -184,6 +194,74 @@ impl Session {
         let state = self.model.state();
         assembly(&doc, &state)
     }
+
+    /// The closed bodies that have no material, by name in model order: their mass is unknown
+    /// unless the session weighs them at the default density (`unassigned_material_mass`).
+    pub fn bodies_without_material(&self) -> Vec<String> {
+        let state = self.model.state();
+        let mut names: Vec<String> = Vec::new();
+        for body in &state.bodies {
+            if !has_material(&self.doc, &body.name) && !names.contains(&body.name) && crate::cmd::inspect::encloses_volume(&body.body) {
+                names.push(body.name.clone());
+            }
+        }
+        names
+    }
+}
+
+/// How one body is weighed: its material and density, and how its mass is known.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Weighing {
+    /// The material it is weighed as; `None` when it has none and its mass is unknown.
+    pub material: Option<String>,
+    /// g/cm³; `None` as above.
+    pub density: Option<f64>,
+    pub status: MassStatus,
+}
+
+/// Whether `body` has a material: an assignment that names a usable material other than the
+/// default one. The library's default material counts as none, since linking a part once wrote
+/// it for a body that had no material.
+pub(crate) fn has_material(doc: &Document, body: &str) -> bool {
+    !doc.body_material(body).eq_ignore_ascii_case(DEFAULT_MATERIAL)
+}
+
+/// How `body` is weighed when a body without a material weighs as `unassigned` says: by its
+/// material (`measured`), at the default material's density (`assumed`), or not at all
+/// (`unknown`).
+pub(crate) fn weigh(doc: &Document, body: &str, unassigned: UnassignedMaterialMass) -> Weighing {
+    let status = if has_material(doc, body) { MassStatus::Measured } else { unassigned.status() };
+    if status == MassStatus::Unknown {
+        return Weighing { material: None, density: None, status };
+    }
+    Weighing { material: Some(doc.body_material(body)), density: Some(doc.density(body)), status }
+}
+
+/// For tests that read a total mass, centre of mass or inertia of bodies they give no material:
+/// the session weighs such a body at the default density, as sessions did before
+/// `unassigned_material_mass`.
+#[cfg(test)]
+pub(crate) fn weigh_unassigned_as_before(s: &mut Session) {
+    s.unassigned_material_mass = UnassignedMaterialMass::DefaultDensity;
+}
+
+/// The warning naming the closed bodies without a material (the first 20) and what they weigh:
+/// `None` when there are none, or for a status that is neither unknown nor assumed.
+pub(crate) fn unassigned_warning(status: MassStatus, names: &[String]) -> Option<String> {
+    const NAMED: usize = 20;
+    if names.is_empty() {
+        return None;
+    }
+    let what = match status {
+        MassStatus::Unknown => "the mass is unknown".to_string(),
+        MassStatus::Assumed => format!("the mass is assumed at the default density ({DEFAULT_DENSITY} g/cm³)"),
+        MassStatus::NotApplicable | MassStatus::Measured => return None,
+    };
+    let mut listed: Vec<String> = names.iter().take(NAMED).map(|b| format!("`{b}`")).collect();
+    if names.len() > NAMED {
+        listed.push(format!("and {} more", names.len() - NAMED));
+    }
+    Some(format!("no material assigned, so {what}: {}", listed.join(", ")))
 }
 
 /// A body measured once: closed, and if so its volume (mm³), centre (mm) and spread, all in its
@@ -264,6 +342,7 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
 
     let mut occurrences = Vec::with_capacity(ids.len());
     let mut totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
+    let mut assumed_material: Vec<String> = Vec::new();
     for (i, &id) in ids.iter().enumerate() {
         let (component, name, world, path, fixed) = if id == 0 {
             (0, doc.name.clone(), IDENTITY, Vec::new(), true)
@@ -276,18 +355,25 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
         if world.iter().flatten().any(|x| !x.is_finite()) {
             return Err(out_of_range());
         }
-        let (mut bodies, mut parts, mut skipped) = (Vec::new(), Vec::new(), 0);
+        let (mut bodies, mut parts, mut skipped, mut status) = (Vec::new(), Vec::new(), 0, MassStatus::NotApplicable);
         for (k, body) in state.bodies.iter().enumerate().filter(|(k, _)| owners.get(*k) == Some(&component)) {
             let Some(s) = shape.get(&k) else { continue };
-            let density = doc.density(&body.name);
+            // A dynamics model needs a mass: without a material, the default material's density.
+            let weighing = weigh(doc, &body.name, UnassignedMaterialMass::DefaultDensity);
+            let density = weighing.density.unwrap_or(DEFAULT_DENSITY);
             let mut entry = BodyMassEntry {
                 name: body.name.clone(),
-                material: doc.body_material(&body.name),
+                material: weighing.material.unwrap_or_else(|| DEFAULT_MATERIAL.to_string()),
                 density_g_cm3: density,
                 closed: s.closed,
                 ..BodyMassEntry::default()
             };
             if s.closed {
+                entry.mass_status = weighing.status;
+                status = status.max(weighing.status);
+                if weighing.status == MassStatus::Assumed && !assumed_material.contains(&body.name) {
+                    assumed_material.push(body.name.clone());
+                }
                 let at = doc.model_body_offset(body).map_or(world, |offset| mat_mul(&world, offset));
                 let l = linear(&at);
                 let volume = s.volume * det3(&l).abs();
@@ -329,6 +415,7 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
             bodies,
             open_bodies_skipped: skipped,
             mass: total.map(|t| rigid_mass(&t, &world)),
+            mass_status: status,
         });
     }
 
@@ -343,6 +430,7 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
         let frame_occurrence = members.first().and_then(|&m| ids.get(m)).copied().unwrap_or(0);
         let world = if frame_occurrence == 0 { IDENTITY } else { joints::occurrence_world(doc, frame_occurrence) };
         let parts: Vec<MassBody> = members.iter().filter_map(|&m| totals.get(m).copied().flatten()).collect();
+        let status = members.iter().filter_map(|&m| occurrences.get(m)).map(|o| o.mass_status).max().unwrap_or_default();
         let total = MassBody::combine(&parts);
         if total.is_none() && !parts.is_empty() {
             return Err(out_of_range());
@@ -359,9 +447,11 @@ pub fn assembly(doc: &Document, state: &ModelState) -> Result<AssemblyMassResult
             frame_occurrence,
             frame: frame_of(&world),
             mass: total.map(|t| rigid_mass(&t, &world)),
+            mass_status: status,
         });
     }
-    Ok(AssemblyMassResult { occurrences, groups: out_groups, warnings, param_warnings: Vec::new() })
+    warnings.extend(unassigned_warning(MassStatus::Assumed, &assumed_material));
+    Ok(AssemblyMassResult { occurrences, groups: out_groups, assumed_material, warnings, param_warnings: Vec::new() })
 }
 
 fn run(s: &mut Session, _p: &Value) -> Result<Value> {

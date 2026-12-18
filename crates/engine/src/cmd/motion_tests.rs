@@ -712,6 +712,7 @@ fn motion_list_round_trips_key_units_through_motion_study() {
 #[test]
 fn exploded_views_show_without_changing_the_design() {
     let mut s = rail();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let before = s.doc.occurrences.clone();
     let r = run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
     assert_eq!(r["moves"].as_array().map(Vec::len), Some(2), "{r}");

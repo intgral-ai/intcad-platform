@@ -35,13 +35,18 @@ fn local_path(path: &mut Vec<u64>, own: &BTreeSet<u64>) {
 /// Whether two solids measure the same, within what a STEP round trip changes in the measure
 /// of a curved face (a cylinder's volume by about 1e-5).
 fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
-    let (ma, mb) = (solidcraft_kernel::measure(a)?, solidcraft_kernel::measure(b)?);
+    Ok(same_measure(&solidcraft_kernel::measure(a)?, &solidcraft_kernel::measure(b)?))
+}
+
+/// [`same_solid`] of two measured solids: volume, area, centre of mass and bounding box agree
+/// within about 1e-4 of their size. The bill of materials compares parts with it (#19).
+pub(in crate::cmd) fn same_measure(ma: &solidcraft_kernel::BodyMeasure, mb: &solidcraft_kernel::BodyMeasure) -> bool {
     let tolerance = 1e-4 * (1.0 + (ma.bbox.max - ma.bbox.min).len());
-    Ok((ma.volume - mb.volume).abs() <= 1e-4 * (1.0 + ma.volume.abs())
+    (ma.volume - mb.volume).abs() <= 1e-4 * (1.0 + ma.volume.abs())
         && (ma.area - mb.area).abs() <= 1e-4 * (1.0 + ma.area.abs())
         && ma.centroid.dist(mb.centroid) <= tolerance
         && ma.bbox.min.dist(mb.bbox.min) <= tolerance
-        && ma.bbox.max.dist(mb.bbox.max) <= tolerance)
+        && ma.bbox.max.dist(mb.bbox.max) <= tolerance
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.

@@ -985,9 +985,8 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         }
         written.push(t.clone());
     }
-    Ok(
-        json!({"path": path, "format": "Urdf", "files": written, "links": pkg.model.links.len(), "joints": pkg.model.joints.len(), "warnings": pkg.warnings}),
-    )
+    Ok(json!({"path": path, "format": "Urdf", "files": written, "links": pkg.model.links.len(), "joints": pkg.model.joints.len(),
+            "assumed_material": pkg.assumed_material, "warnings": pkg.warnings}))
 }
 
 fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {

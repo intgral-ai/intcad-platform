@@ -267,3 +267,54 @@ fn combining_two_point_like_bodies_adds_the_parallel_axis_terms() {
     near(t[0][1], -sxy, 1e-12);
     near(t[1][0], -sxy, 1e-12);
 }
+
+/// The rigid group `occurrence` is in.
+fn group_of(r: &Value, occurrence_id: u64) -> &Value {
+    let g = occurrence(r, occurrence_id)["group"].as_u64().unwrap_or_else(|| panic!("no group for {occurrence_id} in {r}"));
+    &r["groups"][g as usize]
+}
+
+/// A dynamics solver needs a number, so a body without a material is weighed at the
+/// default material's density whatever the session's setting, and `assumed_material` lists it.
+/// Each occurrence and rigid group says how its mass is known: `assumed` with such a body,
+/// `measured` with only assigned materials, `not_applicable` when it holds no body.
+#[test]
+fn a_body_without_a_material_is_weighed_at_the_default_density_and_listed_as_assumed() {
+    use crate::schema::mass_properties::UnassignedMaterialMass;
+    use solidcraft_doc::DEFAULT_DENSITY;
+    for setting in UnassignedMaterialMass::ALL {
+        let what = setting.name();
+        let mut s = Session { unassigned_material_mass: setting, ..Session::default() };
+        let (_, plate, _) = part(&mut s, "Plate", [40.0, 20.0, 3.0], "Steel");
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let bolt = run(&mut s, "component.create", json!({"name": "Bolt", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "BoltBody"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let hinge = run(&mut s, "component.create", json!({"name": "Hinge", "grounded": false, "activate": false}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": "Hinge"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 30, "corner": [0, 50, 0], "body_name": "PinBody"}));
+        run(&mut s, "material.assign", json!({"bodies": ["PinBody"], "material": "Stainless Steel"}));
+        let (bolt, hinge, pin) = (bolt["occurrence"].as_u64().unwrap(), hinge["occurrence"].as_u64().unwrap(), pin["occurrence"].as_u64().unwrap());
+        let r = run(&mut s, "assembly.mass_properties", json!({}));
+        assert_eq!(r["assumed_material"], json!(["BoltBody"]), "{what}: {r}");
+        let b = occurrence(&r, bolt);
+        assert_eq!(b["mass_status"], "assumed", "{what}: {r}");
+        assert_eq!((&b["bodies"][0]["material"], &b["bodies"][0]["mass_status"]), (&json!("Default"), &json!("assumed")), "{what}: {r}");
+        near(num(&b["bodies"][0]["density_g_cm3"]), DEFAULT_DENSITY, 1e-12);
+        near(num(&b["mass"]["mass_kg"]), 1000.0 * DEFAULT_DENSITY * 1e-6, 1e-9);
+        assert_eq!(occurrence(&r, plate)["mass_status"], "measured", "{what}: {r}");
+        assert_eq!(occurrence(&r, pin)["mass_status"], "measured", "{what}: {r}");
+        for empty in [hinge, 0] {
+            assert_eq!(occurrence(&r, empty)["mass_status"], "not_applicable", "{what}: {empty} in {r}");
+            assert!(occurrence(&r, empty)["mass"].is_null(), "{what}: {r}");
+        }
+        // The hinge moves with its pin: their group weighs what the pin does.
+        assert_eq!(group_of(&r, hinge)["occurrences"], json!([hinge, pin]), "{what}: {r}");
+        assert_eq!(group_of(&r, hinge)["mass_status"], "measured", "{what}: {r}");
+        assert_eq!(group_of(&r, bolt)["mass_status"], "assumed", "{what}: {r}");
+        assert_eq!(group_of(&r, plate)["mass_status"], "measured", "{what}: {r}");
+        assert_eq!(group_of(&r, 0)["mass_status"], "not_applicable", "{what}: {r}");
+        let warned = r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("BoltBody"))));
+        assert!(warned, "{what}: {r}");
+    }
+}
