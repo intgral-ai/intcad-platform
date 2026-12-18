@@ -9,6 +9,7 @@
 use super::placing::{parent_path, placement_of};
 use super::*;
 use crate::Sel;
+use solidcraft_doc::joints::{Coupling, JointOrigin, Size, Snap};
 
 /// `path` with its leading `from` replaced by `to`, when it starts with `from`.
 fn rebased(path: &[u64], from: &[u64], to: &[u64]) -> Option<Vec<u64>> {
@@ -100,6 +101,63 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => {}
         }
+    }
+    // Joint origins on a face picked through a sub-assembly follow it the same way while their
+    // path still starts at the same top-level placement, the one the joint moves. A move that would
+    // change that placement would change what the joint does, so it is refused. Into a parent the
+    // path already runs through, the path keeps its own placement of it: what goes into a definition
+    // goes into each of its placements, not only the one the move names.
+    let components: std::collections::BTreeMap<u64, u64> = scratch.doc.occurrences.iter().map(|x| (x.id, x.component)).collect();
+    let mut moves_another = Vec::new();
+    let mut follow = |what: String, origin: &mut JointOrigin| {
+        let Snap::FaceCenter { path, .. } = &mut origin.snap else { return };
+        let Some(at) = path.iter().position(|x| *x == id) else { return };
+        let parent = path[..at].iter().rposition(|x| components.get(x) == Some(&to)).map_or(to_path.as_slice(), |k| &path[..=k]);
+        let moved: Vec<u64> = parent.iter().chain([&id]).chain(&path[at + 1..]).copied().collect();
+        if moved.first() != path.first() {
+            moves_another.push(what);
+        } else {
+            too_deep |= moved.len() > 64;
+            *path = moved;
+        }
+    };
+    let assembly = &mut scratch.doc_mut().assembly;
+    for named in &mut assembly.origins {
+        follow(format!("joint origin `{}`", named.name), &mut named.origin);
+    }
+    for joint in &mut assembly.joints {
+        follow(format!("joint `{}`", joint.name), &mut joint.a);
+        follow(format!("joint `{}`", joint.name), &mut joint.b);
+    }
+    for link in &mut assembly.links {
+        let name = format!("motion link `{} → {}`", link.a, link.b);
+        let Some(coupling) = &mut link.coupling else { continue };
+        for size in coupling.sizes_mut() {
+            if let Size::Circle(origin) = size {
+                follow(name.clone(), origin);
+            }
+        }
+        if let Coupling::Cam(cam) = coupling
+            && let Some(tip) = &mut cam.tip
+        {
+            follow(name, tip);
+        }
+    }
+    moves_another.dedup();
+    if let Some(first) = moves_another.first() {
+        let (records, verb, them) = match moves_another.as_slice() {
+            [_] => (first.clone(), "moves (it was", "it"),
+            [_, second] => (format!("{first} and {second}"), "move (each was", "them"),
+            [_, second, rest @ ..] => (format!("{first}, {second} and {} more", rest.len()), "move (each was", "them"),
+            [] => (String::new(), "", ""),
+        };
+        return Err(bad(
+            cmd,
+            format!(
+                "moving {} would change which top-level placement {records} {verb} picked through a sub-assembly): re-pick or delete {them} first",
+                o.name
+            ),
+        ));
     }
     if too_deep {
         return Err(bad(cmd, format!("moving {} would nest a face attachment more than 64 placements deep", o.name)));

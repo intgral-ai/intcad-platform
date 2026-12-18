@@ -217,17 +217,15 @@ pub(super) fn paste(
     source_occurrence: Option<Occurrence>,
     transform: Mat,
     parent: u64,
-    params: &Value,
+    parent_path: Vec<u64>,
 ) -> Result<Value> {
-    let (scratch, out) = build(s, &Source::of(s), component, source_occurrence, transform, parent, None, params)?;
+    let (scratch, out) = build(s, &Source::of(s), component, source_occurrence, transform, parent, parent_path)?;
     s.accept_computed(scratch);
     Ok(out)
 }
 
 /// [`paste`] from `origin` into `s`: the computed session to accept, and what the paste made.
-/// `parent_path`: the placement of `parent` the copy is placed by (default: the source
-/// placement's parent's).
-#[allow(clippy::too_many_arguments)]
+/// `parent_path` is the destination placement of `parent`.
 pub(super) fn build(
     s: &Session,
     origin: &Source<'_>,
@@ -235,8 +233,7 @@ pub(super) fn build(
     source_occurrence: Option<Occurrence>,
     transform: Mat,
     parent: u64,
-    parent_path: Option<Vec<u64>>,
-    params: &Value,
+    parent_path: Vec<u64>,
 ) -> Result<(Session, Value)> {
     let source = origin.doc;
     let source_parameters: BTreeMap<_, _> = source.params.iter().map(|p| (p.name.as_str(), p)).collect();
@@ -310,16 +307,7 @@ pub(super) fn build(
     }
     let root = *components.get(&component).ok_or_else(|| bad(CMD, "missing clone root"))?;
     let root_occurrence = scratch.doc.occurrence_of(root).map(|o| o.id).ok_or_else(|| bad(CMD, "missing cloned placement"))?;
-    let mut clone_path = if let Some(path) = parent_path {
-        path
-    } else if let Some(o) = &source_occurrence {
-        let mut path = super::component::occurrence_path(s, params, o.id, CMD)?;
-        path.pop();
-        path
-    } else {
-        s.doc.first_path(parent)
-    };
-    clone_path.push(root_occurrence);
+    let clone_path: Vec<_> = parent_path.iter().copied().chain([root_occurrence]).collect();
     if let Some(o) = scratch.doc_mut().occurrences.iter_mut().find(|o| o.id == root_occurrence) {
         o.transform = transform;
         // A copy starts free, even of a grounded part (#2804); the parts inside it keep theirs.
@@ -587,7 +575,7 @@ pub(super) fn build(
             parameters: parameters.clone(),
         })?;
     }
-    let mut notices = super::component_clone_assembly::clone_assembly(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+    let mut notices = super::component_clone_assembly::clone_assembly(scratch.doc_mut(), source, &occurrences, &features, &bodies, &parent_path)?;
     // Joints and motion to the outside are left behind (those notices); what follows is what
     // the copied features point at outside it.
     let assembly_notices = notices.len();
