@@ -456,3 +456,25 @@ fn point_tangency_accepts_only_the_exact_refusal() {
     assert!(!point_tangency(&a, &miss, error), "a sphere that misses the box is not a tangency");
     assert!(!point_tangency(&a, &b, "SMLib boolean: SmBSplineSurface::Test #5 Bad NonMonotonic CPts"), "another refusal is not accepted");
 }
+
+/// The positive-overlap fixture from solidcore#3402, with volume from independent
+/// integration of horizontal circle overlaps, not either operand order.
+#[test]
+fn overlapping_sphere_cylinder_union_is_valid_in_both_orders() {
+    let sphere = Prim::Sph { at: [2.5, 2.5, 5.0], r: 2.5 }.body();
+    let cylinder = Prim::Cyl { at: [2.5, 5.0, 0.0], axis: 2, r: 2.5, h: 5.0 }.body();
+    let results = [("sphere first", &sphere, &cylinder), ("cylinder first", &cylinder, &sphere)].map(|(name, a, b)| {
+        let observed = (|| {
+            let body = boolean(a, b, BoolOp::Union).map_err(|e| e.to_string())?.ok_or("empty union")?;
+            let problems = body.validity();
+            if !problems.is_empty() {
+                return Err(problems.join("; "));
+            }
+            let solids = body.smlib().map_err(|e| e.to_string())?.solid_count().map_err(|e| e.to_string())?;
+            let volume = measure(&body).map_err(|e| e.to_string())?.volume;
+            Ok((solids, volume))
+        })();
+        (name, observed)
+    });
+    assert!(results.iter().all(|(_, result)| matches!(result, Ok((1, volume)) if (volume - 150.39906531).abs() < 1e-5)), "{results:#?}");
+}

@@ -486,17 +486,41 @@ fn bodies_move_between_kernels_and_calls_run_side_by_side() {
     }
 }
 
-/// Each kernel has its own range of blend serials: a body keeps the serials of the kernel that
-/// made it, and another kernel's memo of solved stations must not take them for its own.
+/// Another kernel's memo of solved stations must not answer for a different definition.
+/// Solidcore now keys the memo by definition identity instead of kernel-local serials.
 #[test]
-fn kernels_never_issue_the_same_blend_serial() {
-    let range = core::BLEND_SERIALS_PER_KERNEL as usize;
-    let ranges = core::run("outer", |outer| {
-        let inner = core::run("inner", |inner| Ok(inner.blend_last_serial.get() as usize)).unwrap_or_default();
-        Ok([outer.blend_last_serial.get() as usize / range, inner / range])
-    });
-    let [outer, inner] = ranges.unwrap();
-    assert_ne!(outer, inner);
+fn kernels_keep_blend_stations_separate() {
+    use solidcore::surface::procedural_blend::{BlendRef, ProceduralBlend};
+    use solidcore::topology::brep::p1::faces;
+
+    fn definition(radius: f64) -> ProceduralBlend {
+        let b = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
+        let b = b.blend(Blend::Curvature, &[[5.0, 0.0, 10.0]], &[radius], 1e-6).unwrap();
+        let b = b.core().0.lock().unwrap();
+        faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find_map(|f| match b.face(f).unwrap().surface.as_ref()?.procedural_blend()? {
+                BlendRef::Procedural(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("a curvature round must keep its procedural definition")
+    }
+
+    let shared = definition(1.0);
+    let other = definition(2.0);
+    core::run("outer", |outer| {
+        let reference = shared.evaluate_definition(outer, 0.37, 0.6, 2, 2)?;
+        core::run("inner", |inner| {
+            let unrelated = other.evaluate_definition(inner, 0.37, 0.6, 2, 2)?;
+            assert_ne!(unrelated, reference);
+            assert_eq!(shared.evaluate_definition(inner, 0.37, 0.6, 2, 2)?, reference);
+            Ok(())
+        })
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// A panic in a call running beside another costs neither: the panicking call's kernel is thrown

@@ -328,6 +328,14 @@ fn a_variable_round_with_a_corner_in_its_law_is_its_balls_union() {
     assert_close(volume(&corner), 8000.0 - 39.542073, 1e-5, "corner law");
 }
 
+#[test]
+fn a_variable_round_with_a_corner_in_its_law_is_refused_on_a_curved_edge() {
+    let cylinder = Brep::make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let rim = [0.0, 10.0, 20.0];
+    let result = cylinder.fillet_variable(rim, 0.1, [10.0, 0.0, 20.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]);
+    assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
+}
+
 /// Unequal chamfers of a cube's top edge y = 20: 5 back along the face facing `first` most and 2
 /// along the other take away a triangle 5 × 2 / 2 along the 20 mm edge, either way round; 5 at
 /// 30° to the first face is 5 and 5 tan 30°.
