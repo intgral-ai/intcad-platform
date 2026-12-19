@@ -8,15 +8,126 @@ use solidcraft_sketch::LinkSource;
 
 use crate::eval::ModelState;
 
-/// The body of a body or face reference, and the face (its index in the body's face order) for a
-/// face reference: the face nearest its point, on the named body or else the nearest body.
-pub(crate) fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, Option<usize>)> {
+/// A whole body or the exact surface patch containing the picked face.
+pub(crate) fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, Option<Vec<usize>>)> {
     match src {
         LinkSource::Body { body } => Some((st.body(body)?, None)),
         LinkSource::Face { body, at } => {
             let b = st.body(body).or_else(|| st.bodies.iter().min_by(|x, y| dist_to(&x.mesh(), *at).total_cmp(&dist_to(&y.mesh(), *at))))?;
             let (f, _, _) = crate::project::nearest_face(&b.mesh(), *at)?;
-            Some((b, usize::try_from(f).ok()))
+            Some((b, Some(smooth_patch(&b.body, usize::try_from(f).ok()?))))
+        }
+        _ => None,
+    }
+}
+
+/// A fitted spline's wall can have a face per span. Join those spans for intersection
+/// only when both exact surfaces meet tangentially; display seam flags do not decide.
+fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
+    use crate::kernel::{ContinuityTolerances, MIN_SAMPLES, SeamVerdict, seam_diagnostics};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let record = body.record();
+    let rulings: Vec<_> = record.faces.iter().map(|f| spline_ruling(&f.surface)).collect();
+    if rulings.get(face).is_none_or(Option::is_none) {
+        return vec![face];
+    }
+    let sides: BTreeMap<_, _> = record
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(i, edge)| {
+            let along = line_direction(&edge.curve)?;
+            let pair: BTreeSet<_> = edge.uses.iter().map(|u| u.face as usize).collect();
+            let [a, b] = pair.into_iter().collect::<Vec<_>>().try_into().ok()?;
+            // Across a straight extrusion ruling the normals are constant along the seam.
+            // A few continuity samples cannot establish that for a general spline surface.
+            let along_ruling = |f: usize| rulings.get(f).copied().flatten().is_some_and(|r| r.cross(along) == Vec3::ZERO);
+            (along_ruling(a) && along_ruling(b)).then_some((i, [a, b]))
+        })
+        .collect();
+    if sides.is_empty() {
+        return vec![face];
+    }
+    let edges: Vec<_> = sides.keys().copied().collect();
+    let Ok(report) = seam_diagnostics(body, &edges, MIN_SAMPLES, ContinuityTolerances::default()) else { return vec![face] };
+    let mut adjacent = BTreeMap::<usize, Vec<usize>>::new();
+    for seam in
+        report.seams.iter().filter(|s| s.stations.len() == MIN_SAMPLES && matches!(s.verdict, SeamVerdict::Smooth | SeamVerdict::CurvatureJump))
+    {
+        if let Some([a, b]) = sides.get(&seam.edge) {
+            adjacent.entry(*a).or_default().push(*b);
+            adjacent.entry(*b).or_default().push(*a);
+        }
+    }
+    let mut patch = BTreeSet::from([face]);
+    let mut pending = vec![face];
+    while let Some(current) = pending.pop() {
+        for &next in adjacent.get(&current).into_iter().flatten() {
+            if patch.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    patch.into_iter().collect()
+}
+
+fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn linear_pair(n: usize, knots: &[f64]) -> bool {
+    n == 2 && matches!(*knots, [a, b, c, d] if a == b && c == d && b < c)
+}
+
+fn line_direction(curve: &solidcore_record::brep::Curve) -> Option<Vec3> {
+    use solidcore_record::brep::Curve;
+    let (a, b) = match curve {
+        Curve::Line { start, end } => (vec3(*start), vec3(*end)),
+        Curve::Spline { knots, points } if linear_pair(points.len(), knots) => {
+            let [a, b] = points.as_slice() else { return None };
+            (vec3(*a), vec3(*b))
+        }
+        Curve::RationalSpline { knots, homogeneous } if linear_pair(homogeneous.len(), knots) => {
+            let [a, b] = homogeneous.as_slice() else { return None };
+            let point = |[x, y, z, w]: [f64; 4]| (w.is_finite() && w > 0.0).then(|| Vec3::new(x / w, y / w, z / w));
+            (point(*a)?, point(*b)?)
+        }
+        _ => return None,
+    };
+    (b - a).normalized()
+}
+
+/// A clamped degree-one direction with the same translation across all control
+/// pairs is a straight extrusion, not a general ruled or lofted surface.
+pub(crate) fn spline_ruling(surface: &solidcore_record::brep::Surface) -> Option<Vec3> {
+    use solidcore_record::brep::Surface;
+    fn direction((nu, nv): (usize, usize), u: &[f64], v: &[f64], pair: impl Fn((usize, usize), (usize, usize)) -> Option<Vec3>) -> Option<Vec3> {
+        let along_u = linear_pair(nu, u);
+        let n = if along_u {
+            nv
+        } else if linear_pair(nv, v) {
+            nu
+        } else {
+            return None;
+        };
+        let delta = |i| if along_u { pair((0, i), (1, i)) } else { pair((i, 0), (i, 1)) };
+        let translation = delta(0)?;
+        let same = (1..n).all(|i| delta(i) == Some(translation));
+        same.then(|| translation.normalized()).flatten()
+    }
+    match surface {
+        Surface::Spline { u_knots, v_knots, points } => {
+            let point = |(u, v): (usize, usize)| Some(vec3(*points.get(u)?.get(v)?));
+            direction((points.len(), points.first()?.len()), u_knots, v_knots, |a, b| Some(point(b)? - point(a)?))
+        }
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            let point = |(u, v): (usize, usize)| homogeneous.get(u)?.get(v);
+            direction((homogeneous.len(), homogeneous.first()?.len()), u_knots, v_knots, |a, b| {
+                let [ax, ay, az, w] = *point(a)?;
+                let [bx, by, bz, v] = *point(b)?;
+                (w == v && w.is_finite() && w > 0.0).then(|| Vec3::new((bx - ax) / w, (by - ay) / w, (bz - az) / w))
+            })
         }
         _ => None,
     }

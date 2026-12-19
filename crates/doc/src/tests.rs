@@ -1150,3 +1150,24 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
         assert_eq!(names(&Document::from_json(&doc.to_json()).unwrap()), first, "reopened");
     }
 }
+
+#[test]
+fn a_spline_with_varying_normals_is_not_a_straight_extrusion_ruling() {
+    use solidcore_record::brep::Surface;
+
+    let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+    // Along u = 0 the edge is straight, but the first transversal differences
+    // vary as v(1-v)(1-2v). Endpoints and midpoint alone miss the varying normal.
+    let points = (0..4).map(|u| (0..4).map(|v| [u as f64, v as f64, if u == 1 { [0.0, 1.0, -1.0, 0.0][v] } else { 0.0 }]).collect()).collect();
+    let surface = Surface::Spline { u_knots: knots.clone(), v_knots: knots, points };
+    assert!(crate::project3d::spline_ruling(&surface).is_none());
+
+    // A tiny twist does not become a translation even on a much longer patch.
+    let linear = vec![0., 0., 1., 1.];
+    let twisted = Surface::Spline {
+        u_knots: linear.clone(),
+        v_knots: linear,
+        points: vec![vec![[0., 0., 0.], [0., 1_000., 0.]], vec![[1., 0., 0.], [1., 1_000., 1e-12]]],
+    };
+    assert!(crate::project3d::spline_ruling(&twisted).is_none());
+}
