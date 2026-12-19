@@ -1,0 +1,34 @@
+    #[test]
+    fn generated_section_replay_private_active_edges() {
+        let dir = std::path::PathBuf::from(std::env::var_os("GENERATED_SECTION_REPLAY").unwrap());
+        let mut count = 0;
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            for part in capture["split_parts"].as_array().unwrap() {
+                let record: brep::Brep = serde_json::from_value(part["record"].clone()).unwrap();
+                record.validate_built().unwrap();
+                for section in part["generated_sections"].as_array().unwrap() {
+                    let index = section["index"].as_u64().unwrap() as usize;
+                    let face = &record.faces[index];
+                    let section_face: brep::Face = serde_json::from_value(section["face"].clone()).unwrap();
+                    let section_form: Surface = serde_json::from_value(section["parameters"].clone()).unwrap();
+                    assert_eq!(serde_json::to_string(face).unwrap(), serde_json::to_string(&section_face).unwrap());
+                    assert_eq!(serde_json::to_string(face.parameters()).unwrap(), serde_json::to_string(&section_form).unwrap());
+                    let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { unreachable!() };
+                    assert_eq!(edges.len(), 4);
+                    let mut errors = Vec::new();
+                    for use_ in edges {
+                        let edge = &record.edges[use_.edge as usize];
+                        let form: brep::Curve = serde_json::from_value(section["edge_parameters"][use_.edge.to_string()].clone()).unwrap();
+                        assert_eq!(serde_json::to_string(edge.parameters()).unwrap(), serde_json::to_string(&form).unwrap());
+                        errors.push(super::source_band::generated::lift_bound(face, use_, edge, record.tolerance));
+                    }
+                    eprintln!("{name} part={} face={index} edge_bounds_mm={errors:?}", part["index"]);
+                    assert!(errors.iter().all(Option::is_some));
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 6);
+    }
+

@@ -1,0 +1,306 @@
+#[cfg(test)]
+mod selector_tdd {
+    use super::*;
+    use crate::history::{BodyHistory, Change, FaceOrigin, FaceProv, History};
+    use crate::splitface::{SplitTool, split_body};
+    use crate::{Body, BoolOp};
+    use solidcore_record::brep::Brep;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Refusal {
+        Unsplit,
+        MissingStart,
+        AmbiguousStart,
+        FarRetained,
+        SectionCount,
+        UncheckedHistory,
+        WrongSource,
+        CollarContact,
+    }
+
+    fn owns(history: &History, id: usize) -> Vec<usize> {
+        history.faces.iter().enumerate().filter_map(|(i, f)| {
+            f.origins.contains(&FaceOrigin::Face { operand: 0, face: id }).then_some(i)
+        }).collect()
+    }
+
+    fn generated(history: &History) -> Vec<usize> {
+        history.faces.iter().enumerate().filter_map(|(i, f)| {
+            (f.change == Change::Generated && f.origins.is_empty()).then_some(i)
+        }).collect()
+    }
+
+    // Deliberately incomplete RED baseline. Reuse the existing checked
+    // fixture histories but commit the three selector mistakes under test:
+    // filter far first, take the first owner, and fall back on no owner.
+    fn select_scaffold(prism: &Body, start: usize, far: usize, parts: &[Body]) -> Result<(usize, usize, usize), Refusal> {
+        let checked: Vec<_> = parts.iter().map(|p| {
+            let h = p.history().ok_or(Refusal::UncheckedHistory)?;
+            h.check(p, &[prism]).map_err(|_| Refusal::UncheckedHistory)?;
+            Ok(h)
+        }).collect::<Result<_, _>>()?;
+        let (i, cap) = checked.iter().enumerate().find_map(|(i, h)| {
+            owns(h, far).is_empty().then(|| owns(h, start).first().copied().map(|cap| (i, cap))).flatten()
+        }).unwrap_or((0, 0));
+        let section = generated(checked.get(i).ok_or(Refusal::MissingStart)?).first().copied().ok_or(Refusal::SectionCount)?;
+        Ok((i, cap, section))
+    }
+
+    // Test injection only. The real witness must be made by the collar gate,
+    // never by accepting these arbitrary intervals as actual Tube evidence.
+    struct CollarScaffold<'a> {
+        record: &'a Brep,
+        source_id: u32,
+        end_altitudes: [I; 2],
+    }
+
+    impl CollarScaffold<'_> {
+        fn require_gap(&self, source: &Brep, id: u32, part: &Brep, section_id: u32) -> Result<(), Refusal> {
+            let _actual_section = section::restricted_hull(part, section_id).ok_or(Refusal::CollarContact)?;
+            // RED: an enclosure alone neither proves identity nor separates it
+            // from the source's end collars. Replace with the real comparison.
+            let _ = (self.record, self.source_id, self.end_altitudes, source, id);
+            Ok(())
+        }
+    }
+
+    struct Case {
+        prism: Body,
+        tube: Body,
+        source: usize,
+        start: usize,
+        far: usize,
+        positive: bool,
+        parts: Vec<Body>,
+    }
+
+    fn y_caps(prism: &Body, entry_y: f64) -> (usize, usize, bool) {
+        let mut caps = [None; 2];
+        for (i, f) in prism.record().faces.iter().enumerate() {
+            if let Surface::Plane { origin, u_axis, v_axis } = f.parameters() {
+                if u_axis[1] == 0.0 && v_axis[1] == 0.0 {
+                    assert!(caps[usize::from(origin[1] != entry_y)].replace((i, origin[1])).is_none());
+                }
+            }
+        }
+        let [(start, _), (far, y)] = caps.map(Option::unwrap);
+        assert_ne!(y, entry_y);
+        (start, far, y > entry_y)
+    }
+
+    fn generated_case(outer: bool, axial_window: [f64; 2]) -> Case {
+        // Existing persistent Tube fixture construction; no capture constants
+        // or expected native face numbers are used to select a face.
+        let outer_body = crate::cylinder(Vec3::new(3.0, -2.0, 4.0), Vec3::Z, 13.0, 16.0).unwrap();
+        let bore_profile = Region2 { outer: Loop2::circle(Vec2::new(3.0, -2.0), 9.0), holes: vec![] };
+        let bore = crate::extrude_planar_regions(&Plane::XY, &[bore_profile], 4.0, 20.0).unwrap();
+        let tube = crate::boolean(&outer_body, &bore, BoolOp::Cut).unwrap().unwrap();
+        let tube = crate::decode_native_body(&crate::encode_native_body(&tube).unwrap()).unwrap();
+        let mut bands: Vec<_> = tube.record().faces.iter().enumerate().filter_map(|(i, f)| {
+            match f.surface { Surface::Cylinder { radius, .. } => Some((i, radius)), _ => None }
+        }).collect();
+        assert_eq!(bands.len(), 2);
+        bands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let source = bands[usize::from(outer)].0;
+        let [lo_y, hi_y] = if outer { [-17.0, -13.0] } else { [-13.0, -9.0] };
+        let prism = crate::box_solid(Vec3::new(1.0, lo_y, axial_window[0]), Vec3::new(5.0, hi_y, axial_window[1])).unwrap();
+        let (start, far, positive) = y_caps(&prism, if outer { lo_y } else { hi_y });
+        let parts = split_body(&prism, &SplitTool::Face { body: &tube, face: source }).unwrap();
+        assert_eq!(parts.len(), 2);
+        Case { prism, tube, source, start, far, positive, parts }
+    }
+
+    // Fixture oracle, not the result-selection implementation. Confirm the
+    // untouched native output is suitable before perturbing isolated gates.
+    fn fixture_owner(case: &Case) -> (usize, usize, usize) {
+        let mut owners = Vec::new();
+        for (i, p) in case.parts.iter().enumerate() {
+            let h = p.history().unwrap();
+            h.check(p, &[&case.prism]).unwrap();
+            let ids = owns(h, case.start);
+            if !ids.is_empty() {
+                let [cap] = ids.as_slice() else { panic!("fixture must inherit one cap face") };
+                assert!(owns(h, case.far).is_empty());
+                let sections = generated(h);
+                let [section] = sections.as_slice() else { panic!("fixture must have one section") };
+                owners.push((i, *cap, *section));
+            }
+        }
+        let [owner] = owners.as_slice() else { panic!("fixture must have one cap-owning part") };
+        *owner
+    }
+
+    fn relabel(case: &Case, part: &Body, at: usize, original: usize) -> Body {
+        let mut h = part.history().unwrap().clone();
+        h.faces[at] = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: original }], change: Change::Modified };
+        h.check(part, &[&case.prism]).unwrap();
+        let counts = crate::record::counts(&[&case.prism]);
+        let changed = part.clone().with_checked_history(Some(h), &counts);
+        changed.history().unwrap().check(&changed, &[&case.prism]).unwrap();
+        changed
+    }
+
+    // Independent enclosure fixture from the existing retained-orientation
+    // controls. The scalar-gate tests deliberately don't claim a source match.
+    fn section_enclosure_fixture() -> (Body, usize) {
+        let target = crate::cylinder(Vec3::ZERO, Vec3::Z, 12.0, 20.0).unwrap();
+        let face = target.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let stock = crate::box_solid(Vec3::new(-2.0, -16.0, 7.0), Vec3::new(2.0, -9.0, 10.0)).unwrap();
+        let part = split_body(&stock, &SplitTool::Face { body: &target, face }).unwrap().pop().unwrap();
+        let id = generated(part.history().unwrap())[0];
+        (part, id)
+    }
+
+    #[test]
+    fn collar_selector_reports_an_unsplit_native_miss() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let stock = crate::box_solid(Vec3::new(1.0, -30.0, 9.0), Vec3::new(5.0, -25.0, 12.0)).unwrap();
+        let (start, far, _) = y_caps(&stock, -30.0);
+        let parts = split_body(&stock, &SplitTool::Face { body: &c.tube, face: c.source }).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(generated(parts[0].history().unwrap()).is_empty());
+        assert_eq!(select_scaffold(&stock, start, far, &parts), Err(Refusal::Unsplit));
+    }
+
+    #[test]
+    fn collar_selector_refuses_missing_start_owner() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let (i, cap, _) = fixture_owner(&c);
+        let side = (0..c.prism.face_count()).find(|f| *f != c.start && *f != c.far).unwrap();
+        let no_owner = relabel(&c, &c.parts[i], cap, side);
+        assert!(owns(no_owner.history().unwrap(), c.start).is_empty());
+        assert_eq!(select_scaffold(&c.prism, c.start, c.far, &[no_owner]), Err(Refusal::MissingStart));
+    }
+
+    #[test]
+    fn collar_selector_counts_start_owners_before_filtering_far() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let (i, cap, section) = fixture_owner(&c);
+        let side = (0..c.parts[i].face_count()).find(|f| *f != cap && *f != section).unwrap();
+        // Synthetic checked lineage only: real manifold geometry is unchanged.
+        let both = relabel(&c, &c.parts[i], side, c.far);
+        let parts = [both, c.parts[i].clone()];
+        assert!(parts.iter().all(|p| owns(p.history().unwrap(), c.start).len() == 1));
+        assert_eq!(parts.iter().filter(|p| owns(p.history().unwrap(), c.far).is_empty()).count(), 1);
+        assert_eq!(select_scaffold(&c.prism, c.start, c.far, &parts), Err(Refusal::AmbiguousStart));
+    }
+
+    #[test]
+    fn collar_selector_refuses_far_on_the_only_start_owner() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let (i, cap, section) = fixture_owner(&c);
+        let side = (0..c.parts[i].face_count()).find(|f| *f != cap && *f != section).unwrap();
+        let both = relabel(&c, &c.parts[i], side, c.far);
+        assert_eq!(owns(both.history().unwrap(), c.start), vec![cap]);
+        assert_eq!(owns(both.history().unwrap(), c.far), vec![side]);
+        assert_eq!(select_scaffold(&c.prism, c.start, c.far, &[both]), Err(Refusal::FarRetained));
+    }
+
+    #[test]
+    fn collar_selector_requires_exactly_one_generated_face() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let (i, cap, section) = fixture_owner(&c);
+        let mut h = c.parts[i].history().unwrap().clone();
+        let side = (0..h.faces.len()).find(|f| *f != cap && *f != section).unwrap();
+        h.faces[side] = FaceProv { origins: vec![], change: Change::Generated };
+        let counts = crate::record::counts(&[&c.prism]);
+        let part = c.parts[i].clone().with_checked_history(Some(h), &counts);
+        assert_eq!(generated(part.history().unwrap()).len(), 2);
+        assert_eq!(select_scaffold(&c.prism, c.start, c.far, &[part]), Err(Refusal::SectionCount));
+    }
+
+    #[test]
+    fn collar_selector_requires_a_strict_world_z_gap_at_both_ends() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let (body, id) = section_enclosure_fixture();
+        let part = body.record();
+        let z = section::restricted_hull(part, id as u32).unwrap()[2];
+        // Anchor exact touch/one-ULP overlap to the actual certified enclosure,
+        // including the edge/join allowances, not to a nominal plane or mesh.
+        let separated = [I { lo: z.lo - 2.0, hi: z.lo - 1.0 }, I { lo: z.hi + 1.0, hi: z.hi + 2.0 }];
+        let check = |bounds| CollarScaffold { record: c.tube.record(), source_id: c.source as u32, end_altitudes: bounds }
+            .require_gap(c.tube.record(), c.source as u32, part, id as u32);
+        assert_eq!(check(separated), Ok(()));
+        let got = [
+            [I { hi: z.lo, ..separated[0] }, separated[1]],
+            [I { hi: z.lo.next_up(), ..separated[0] }, separated[1]],
+            [separated[0], I { lo: z.hi, ..separated[1] }],
+            [separated[0], I { lo: z.hi.next_down(), ..separated[1] }],
+        ].map(check);
+        assert_eq!(got, [Err(Refusal::CollarContact); 4]);
+    }
+
+    #[test]
+    fn collar_selector_refuses_source_record_or_selected_face_substitution() {
+        let c = generated_case(true, [9.0, 12.0]);
+        let (body, id) = section_enclosure_fixture();
+        let part = body.record();
+        let z = section::restricted_hull(part, id as u32).unwrap()[2];
+        let record = c.tube.record();
+        let clone = record.clone();
+        assert!(!std::ptr::eq(record, &clone));
+        let other_wall = record.faces.iter().enumerate().find(|(i, f)| {
+            *i != c.source && matches!(f.surface, Surface::Cylinder { .. })
+        }).unwrap().0 as u32;
+        let collar = CollarScaffold {
+            record,
+            source_id: c.source as u32,
+            end_altitudes: [I::point(z.lo - 1.0), I::point(z.hi + 1.0)],
+        };
+        assert_eq!(collar.require_gap(record, c.source as u32, part, id as u32), Ok(()));
+        assert_eq!(
+            [collar.require_gap(&clone, c.source as u32, part, id as u32), collar.require_gap(record, other_wall, part, id as u32)],
+            [Err(Refusal::WrongSource); 2]
+        );
+    }
+
+    #[test]
+    fn collar_selector_generated_native_parts_in_both_travel_directions() {
+        for outer in [true, false] {
+            let c = generated_case(outer, [9.0, 12.0]);
+            let (i, cap, section_id) = fixture_owner(&c);
+            assert_eq!(c.positive, outer);
+            assert_eq!(select_scaffold(&c.prism, c.start, c.far, &c.parts), Ok((i, cap, section_id)));
+            assert!(section::restricted_hull(c.parts[i].record(), section_id as u32).is_some());
+            // Before enabling the actual-entry assertion, verify original prism
+            // and retained signs on this same generated fixture; a conservative
+            // trim refusal is a fixture blocker, not a reason to weaken a gate.
+        }
+    }
+
+    #[test]
+    #[ignore = "private exact capture replay; set SELECTOR_REPLAY"]
+    fn collar_selector_exact_private_captures() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SELECTOR_REPLAY").unwrap());
+        let mut signs = Vec::new();
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let d: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let read_record = |v: &serde_json::Value| -> Brep { serde_json::from_value(v.clone()).unwrap() };
+            let source = d["selected_face"]["index"].as_u64().unwrap() as usize;
+            let prism = Body::from_smlib_record(read_record(&d["prism_record"])).unwrap();
+            let tube = Body::from_smlib_record(read_record(&d["tube_record"])).unwrap();
+            let (start, far, positive) = y_caps(&prism, d["start"][1].as_f64().unwrap());
+            signs.push(positive);
+            let counts = crate::record::counts(&[&prism]);
+            let saved_parts: Vec<_> = d["split_parts"].as_array().unwrap().iter().map(|p| {
+                let body = Body::from_smlib_record(read_record(&p["record"])).unwrap();
+                let h: History = serde_json::from_value(p["history"].clone()).unwrap();
+                h.check(&body, &[&prism]).unwrap();
+                body.with_checked_history(Some(h), &counts)
+            }).collect();
+            // Scope the two tests separately: exact saved result replay, then
+            // a real fresh selected-face split from the same stored operands.
+            let fresh_parts = split_body(&prism, &SplitTool::Face { body: &tube, face: source }).unwrap();
+            for parts in [saved_parts, fresh_parts] {
+                let c = Case { prism: prism.clone(), tube: tube.clone(), source, start, far, positive, parts };
+                let (i, cap, local_section) = fixture_owner(&c);
+                assert_eq!(select_scaffold(&c.prism, start, far, &c.parts), Ok((i, cap, local_section)));
+                assert!(section::restricted_hull(c.parts[i].record(), local_section as u32).is_some(), "{name}");
+                // Replace scaffold assertion with the real bounded-entry
+                // check after RED. Captures remain private and unchanged.
+            }
+        }
+        assert_ne!(signs[0], signs[1]);
+    }
+}

@@ -1,0 +1,43 @@
+    #[test]
+    fn cap_selection_native_orientation_diagnostic() {
+        fn inspect(label: &str, record: &brep::Brep) {
+            for inverted in [false, true] {
+                let mut record = record.clone();
+                if inverted {
+                    let [brep::Shell::Faces { faces, .. }] = record.shells.as_mut_slice() else { unreachable!() };
+                    for face in faces {
+                        face.forward = !face.forward;
+                    }
+                    record = record.canonical().unwrap().brep;
+                    record.validate_built().unwrap();
+                }
+                let result = solidcraft_smlib::Brep::from_record(&record, true).and_then(|native| {
+                    let manifold = native.is_manifold_solid()?;
+                    let report = native.check(solidcraft_smlib::CheckLevel::All)?;
+                    Ok((manifold, report.is_valid(), report.to_string()))
+                });
+                eprintln!("{label} inverted={inverted}: {result:?}");
+                if !inverted {
+                    assert!(matches!(result, Ok((true, true, _))));
+                }
+            }
+        }
+
+        let (target, _, parts) = section_fixture();
+        inspect("generated cylinder", target.record());
+        for (i, part) in parts.iter().enumerate() {
+            inspect(&format!("generated part {i}"), part.record());
+        }
+
+        let dir = std::path::PathBuf::from(std::env::var_os("LOOP_CLEARANCE_REPLAY").unwrap());
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            for key in ["tube_record", "prism_record"] {
+                inspect(&format!("{name} {key}"), &serde_json::from_value(capture[key].clone()).unwrap());
+            }
+            for part in capture["split_parts"].as_array().unwrap() {
+                inspect(&format!("{name} part {}", part["index"]), &serde_json::from_value(part["record"].clone()).unwrap());
+            }
+        }
+    }
+

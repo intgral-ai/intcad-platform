@@ -1,0 +1,40 @@
+diff --git a/crates/doc/src/eval.rs b/crates/doc/src/eval.rs
+index 44645a2..1a21e3b 100644
+--- a/crates/doc/src/eval.rs
++++ b/crates/doc/src/eval.rs
+@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
+ use std::sync::{Arc, OnceLock};
+ 
+ use serde::{Deserialize, Serialize};
++use solidcore_record::brep::Surface;
+ use solidcore_record::brep::part::Contact;
+ use solidcore_record::{Plane, Region2, Vec2, Vec3};
+ use solidcraft_geom::tess::TessPlan;
+@@ -5313,6 +5314,27 @@ fn feature_tools_with_constructor(
+             let (a, b) = extent_sides(vals, extent, d, direction)?;
+             // A negative distance flips the side.
+             let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
++            // The legacy curved trim uses the whole body, not the selected face's trim.
++            // Do not use it for a straight Cut to a cylindrical face with inner loops.
++            if *operation == Operation::Cut
++                && thin.is_none()
++                && !extent.through_all
++                && extent.direction != crate::Direction::Symmetric
++                && extent.distance2.is_none()
++                && extent.to_offset.is_none()
++                && let Some((bi, fi)) = to_face
++                && let Some(target) = tst.bodies.get(bi)
++                && let Some(face) = target.body.record().faces.get(fi)
++                && matches!(face.surface, Surface::Cylinder { .. })
++                && face.loops.len() > 1
++                && !target.body.is_mesh()
++                && target.is_closed()
++                && !tst.sheets.iter().any(|sheet| sheet.body == target.name)
++            {
++                return Err(DocError::Invalid(
++                    "cannot cut to a cylindrical face with inner trim loops; select an unperforated face or use a fixed cut distance".into(),
++                ));
++            }
+             // To a curved (or slanted) face: run right through the target body, then keep what
+             // lies before its surface (the tool less the body, the piece at the start).
+             let curved = curved_face(&tst, to_face, Some(n));

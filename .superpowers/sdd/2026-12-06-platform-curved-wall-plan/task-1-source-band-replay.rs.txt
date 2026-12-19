@@ -1,0 +1,36 @@
+    #[test]
+    fn source_band_carrier_replay_private() {
+        let dir = std::env::var_os("SOURCE_BAND_REPLAY").unwrap();
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("case-"))
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths.len(), 2);
+        for path in paths {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let record: brep::Brep = serde_json::from_value(capture["tube_record"].clone()).unwrap();
+            let index = capture["selected_face"]["index"].as_u64().unwrap() as usize;
+            let face = &record.faces[index];
+            let captured: brep::Face = serde_json::from_value(capture["selected_face"]["face"].clone()).unwrap();
+            assert_eq!(*face, captured);
+            let bounds = super::source_band::carrier(face, record.tolerance).expect("source carrier");
+            let Surface::Cylinder { radius, .. } = face.surface else { unreachable!() };
+            eprintln!("{} F{index} r={radius:?} budget={:?} {bounds:?}", path.display(), record.tolerance);
+            let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { unreachable!() };
+            let ends: Vec<_> = edges
+                .iter()
+                .map(|eu| {
+                    let brep::Curve2::Spline { points, .. } = &eu.pcurve else { unreachable!() };
+                    if eu.forward { [points[0], points[1]] } else { [points[1], points[0]] }
+                })
+                .collect();
+            for i in 0..ends.len() {
+                if ends[i][1] != ends[(i + 1) % ends.len()][0] {
+                    eprintln!("nonzero UV join after use {i}: {:?} -> {:?}", ends[i][1], ends[(i + 1) % ends.len()][0]);
+                }
+            }
+        }
+    }
+

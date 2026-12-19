@@ -1,0 +1,128 @@
+diff --git a/crates/doc/src/eval.rs b/crates/doc/src/eval.rs
+index 44645a2..1a21e3b 100644
+--- a/crates/doc/src/eval.rs
++++ b/crates/doc/src/eval.rs
+@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
+ use std::sync::{Arc, OnceLock};
+ 
+ use serde::{Deserialize, Serialize};
++use solidcore_record::brep::Surface;
+ use solidcore_record::brep::part::Contact;
+ use solidcore_record::{Plane, Region2, Vec2, Vec3};
+ use solidcraft_geom::tess::TessPlan;
+@@ -5313,6 +5314,27 @@ fn feature_tools_with_constructor(
+             let (a, b) = extent_sides(vals, extent, d, direction)?;
+             // A negative distance flips the side.
+             let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
++            // The legacy curved trim uses the whole body, not the selected face's trim.
++            // Do not use it for a straight Cut to a cylindrical face with inner loops.
++            if *operation == Operation::Cut
++                && thin.is_none()
++                && !extent.through_all
++                && extent.direction != crate::Direction::Symmetric
++                && extent.distance2.is_none()
++                && extent.to_offset.is_none()
++                && let Some((bi, fi)) = to_face
++                && let Some(target) = tst.bodies.get(bi)
++                && let Some(face) = target.body.record().faces.get(fi)
++                && matches!(face.surface, Surface::Cylinder { .. })
++                && face.loops.len() > 1
++                && !target.body.is_mesh()
++                && target.is_closed()
++                && !tst.sheets.iter().any(|sheet| sheet.body == target.name)
++            {
++                return Err(DocError::Invalid(
++                    "cannot cut to a cylindrical face with inner trim loops; select an unperforated face or use a fixed cut distance".into(),
++                ));
++            }
+             // To a curved (or slanted) face: run right through the target body, then keep what
+             // lies before its surface (the tool less the body, the piece at the start).
+             let curved = curved_face(&tst, to_face, Some(n));
+diff --git a/crates/engine/src/extent_tests.rs b/crates/engine/src/extent_tests.rs
+index 8a836ce..bb88e7d 100644
+--- a/crates/engine/src/extent_tests.rs
++++ b/crates/engine/src/extent_tests.rs
+@@ -234,3 +234,83 @@ fn cut_to_the_far_side_of_a_curved_wall() {
+     assert!((removed - want).abs() < want * 2e-2, "removed {removed}, want {want}");
+     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+ }
++
++#[test]
++fn cut_to_a_cylindrical_wall_refuses_a_section_crossing_its_hole() {
++    use solidcore_record::Vec3;
++    use solidcore_record::brep::{Loop, Surface};
++    use solidcraft_doc::{appearance, naming};
++    use solidcraft_geom::Vec3Geom;
++    use solidcraft_kernel::{PointClass, measure_mass};
++
++    let mut s = Session::default();
++    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "body_name": "Tube"}));
++    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
++    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
++    run(&mut s, "sketch.finish", json!({}));
++    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "distance": 20, "operation": "cut"}));
++
++    // Blind radial pocket from the bore at y = -15 to y = -19. Its opening is
++    // strictly between the rims, x in [-1, 1] and z in [9, 11].
++    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Pocket"}));
++    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, 9], "p1": [1, 11]}));
++    run(&mut s, "sketch.finish", json!({}));
++    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "distance": 4, "operation": "cut"}));
++
++    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Window"}));
++    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-3, 8], "p1": [3, 12]}));
++    run(&mut s, "sketch.finish", json!({}));
++
++    let to = [0.0, -18.0, 8.25];
++    let pick = Vec3::new(to[0], to[1], to[2]);
++    let state = s.model.state();
++    let tube = state.body("Tube").unwrap();
++    assert_eq!(state.bodies.len(), 1, "the pick must resolve on Tube");
++    assert!(!tube.body.is_mesh());
++    assert_eq!(tube.body.classify_point(pick).unwrap(), PointClass::OnBoundary);
++    let (distance, index) = appearance::nearest_face(tube, pick).expect("pick must resolve to a real face");
++    assert!(distance < 0.05, "pick missed the wall: {distance} mm");
++    let name = &naming::face_names(tube)[index];
++    let hit = naming::locate_face(&state, name, pick).expect("pick must resolve by its stored face name");
++    assert!(hit.on_point && hit.face == index && state.bodies[hit.body].name == "Tube", "{hit:?}");
++    let hit = naming::locate_face(&state, name, hit.pick_point(&state, pick)).expect("the reevaluated pick must resolve");
++    assert!(hit.on_point && hit.face == index && state.bodies[hit.body].name == "Tube", "{hit:?}");
++
++    let record = tube.body.record();
++    let selected = &record.faces[index];
++    assert!(matches!(selected.surface, Surface::Cylinder { radius, .. } if (radius - 18.0).abs() < 1e-8));
++    assert_eq!(selected.loops.len(), 2, "the selected inner wall must have a pocket loop");
++    let Loop::Edges { edges } = &selected.loops[1] else {
++        panic!("the pocket must be an edge loop on the selected wall");
++    };
++    // Identify the recorded loop as the pocket, rather than assuming any extra
++    // loop is the obstruction. Its four corners lie inside the Window footprint.
++    for x in [-1.0_f64, 1.0] {
++        for z in [9.0, 11.0] {
++            let corner = Vec3::new(x, -(18.0_f64.powi(2) - x * x).sqrt(), z);
++            assert!(
++                edges.iter().flat_map(|u| record.edges[u.edge as usize].vertices).any(|v| {
++                    let [x, y, z] = record.vertices[v as usize].point;
++                    Vec3::new(x, y, z).dist(corner) < 1e-5
++                }),
++                "the selected wall's pocket loop has no corner at {corner:?}"
++            );
++        }
++    }
++    // The Window's center ray reaches [0, -18, 10] on the carrier but inside
++    // the pocket, not on the bounded face. The selected point is outside the hole.
++    assert_eq!(tube.body.classify_point(Vec3::new(0.0, -18.0, 10.0)).unwrap(), PointClass::Outside);
++
++    let before = measure_mass(&tube.body).unwrap();
++    assert_eq!(before.measured_by, "smlib");
++    assert!(before.volume.is_finite() && before.volume > 0.0);
++    let result = s.execute("solid.extrude", &json!({"sketch": "Window", "to": to, "operation": "cut"}));
++    let after = measure_mass(&s.model.state().body("Tube").unwrap().body).unwrap();
++    assert_eq!(after.measured_by, "smlib");
++    assert!(
++        result.is_err() && after.volume == before.volume,
++        "a cut crossing the selected cylindrical face's hole must refuse without changing the target: {result:?}; volume {} -> {}",
++        before.volume,
++        after.volume
++    );
++}

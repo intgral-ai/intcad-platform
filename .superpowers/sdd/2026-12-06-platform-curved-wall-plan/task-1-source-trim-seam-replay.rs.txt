@@ -1,0 +1,16 @@
+    #[test]
+    fn source_trim_replays_private_seams_only() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SOURCE_TRIM_REPLAY").unwrap());
+        for (name, material_inside) in [("case-start-y-19.json", true), ("case-start-y-30.json", false)] {
+            let data = std::fs::read(dir.join(name)).unwrap();
+            let capture: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let record: brep::Brep = serde_json::from_value(capture["tube_record"].clone()).unwrap();
+            let i = capture["selected_face"]["index"].as_u64().unwrap() as u32;
+            let selected: brep::Face = serde_json::from_value(capture["selected_face"]["face"].clone()).unwrap();
+            assert_eq!(record.faces[i as usize], selected);
+            let proof = super::source_band::seamed_loop(&record, i).expect("routed loop and bounded seam, not whole rims");
+            assert_eq!(proof.material_inside, material_inside);
+            eprintln!("{name} F{i}: material_inside={} seam_and_join_bound_mm={:?}", proof.material_inside, proof.seam_error);
+        }
+    }
+

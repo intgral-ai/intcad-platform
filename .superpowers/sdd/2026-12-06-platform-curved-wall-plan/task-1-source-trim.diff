@@ -1,0 +1,432 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -728,6 +728,139 @@
+             homogeneous[8 - i] = homogeneous[i].clone();
+         }
+         assert!(super::source_band::carrier(&face, record.tolerance).is_none());
++    }
++
++    fn trim_source() -> (brep::Brep, u32) {
++        let body = cylinder(Vec3::new(3.0, -2.0, 5.0), Vec3::Z, 7.0, 11.0).unwrap();
++        let record = body.record();
++        let face = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
++        (record.clone(), face as u32)
++    }
++
++    fn trim_uses(record: &mut brep::Brep, face: u32) -> &mut Vec<brep::OrientedEdge> {
++        let [brep::Loop::Edges { edges }] = record.faces[face as usize].loops.as_mut_slice() else { unreachable!() };
++        edges
++    }
++
++    #[test]
++    fn source_trim_proves_routing_with_a_nonzero_seam_corner_gap() {
++        let (mut record, face) = trim_source();
++        let [[_, ang_hi], [_, ax_hi]] = record.faces[face as usize].domain;
++        let seam = trim_uses(&mut record, face)
++            .iter_mut()
++            .find_map(|u| match &mut u.pcurve {
++                brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_hi) => Some(points),
++                _ => None,
++            })
++            .unwrap();
++        let end = seam.iter_mut().find(|p| p[1] == ax_hi).unwrap();
++        end[1] = ax_hi.next_down();
++        let routing = super::source_band::seamed_loop(&record, face).expect("routed loop and bounded seam");
++        assert!(routing.material_inside);
++        assert!(0.0 < routing.seam_error && routing.seam_error < record.tolerance);
++    }
++
++    #[test]
++    fn source_trim_refuses_wrong_material_orientation() {
++        let (mut record, face) = trim_source();
++        let brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { unreachable!() };
++        let use_ = faces.iter_mut().find(|f| f.face == face).unwrap();
++        use_.forward = !use_.forward;
++        assert!(super::source_band::seamed_loop(&record, face).is_none());
++    }
++
++    #[test]
++    fn source_trim_refuses_a_pcurve_with_the_wrong_lift() {
++        let (mut record, face) = trim_source();
++        let [[_, ang_hi], _] = record.faces[face as usize].domain;
++        let [_, second] = trim_uses(&mut record, face)
++            .iter_mut()
++            .find_map(|u| match &mut u.pcurve {
++                brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_hi) => Some(points.as_mut_slice()),
++                _ => None,
++            })
++            .unwrap()
++        else {
++            unreachable!()
++        };
++        second[0] = ang_hi.next_down();
++        assert!(super::source_band::seamed_loop(&record, face).is_none());
++    }
++
++    #[test]
++    fn source_trim_refuses_a_displaced_seam_and_an_extra_loop() {
++        let (mut record, face) = trim_source();
++        let mut hole = record.clone();
++        let [[ang_lo, _], _] = record.faces[face as usize].domain;
++        let seam_id = trim_uses(&mut record, face)
++            .iter()
++            .find(|u| matches!(&u.pcurve, brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_lo)))
++            .unwrap()
++            .edge;
++        let brep::Curve::Line { start, end } = &mut record.edges[seam_id as usize].curve else { unreachable!() };
++        start[0] += 1.0;
++        end[0] += 1.0;
++        assert!(super::source_band::seamed_loop(&record, face).is_none());
++        hole.faces[face as usize].loops.push(brep::Loop::Vertex { vertex: 0 });
++        assert!(super::source_band::seamed_loop(&hole, face).is_none());
++    }
++
++    #[test]
++    fn source_trim_refuses_transposition_of_an_otherwise_valid_carrier() {
++        let (mut record, face) = trim_source();
++        let f = &mut record.faces[face as usize];
++        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = f.nurbs.as_mut().unwrap() else { unreachable!() };
++        std::mem::swap(u_knots, v_knots);
++        *homogeneous = (0..2).map(|v| homogeneous.iter().map(|r| r[v]).collect()).collect();
++        f.domain.swap(0, 1);
++        assert!(super::source_band::carrier(f, record.tolerance).is_some());
++        for u in trim_uses(&mut record, face) {
++            let brep::Curve2::Spline { points, .. } = &mut u.pcurve else { unreachable!() };
++            for p in points {
++                p.swap(0, 1);
++            }
++        }
++        reverse_trim_orientation(&mut record, face);
++        assert!(super::source_band::seamed_loop(&record, face).is_none());
++    }
++
++    fn reverse_trim_orientation(record: &mut brep::Brep, face: u32) {
++        let uses = trim_uses(record, face);
++        uses.reverse();
++        for u in uses {
++            u.forward = !u.forward;
++        }
++        for u in record.edges.iter_mut().flat_map(|e| e.uses.iter_mut()).filter(|u| u.face == face) {
++            u.position = 3 - u.position;
++            u.upper = !u.upper;
++        }
++        let brep::Shell::Faces { faces, .. } = &mut record.shells[0] else { unreachable!() };
++        let u = faces.iter_mut().find(|u| u.face == face).unwrap();
++        u.forward = !u.forward;
++    }
++
++    #[test]
++    fn source_trim_keeps_the_material_side_under_chart_axis_reversal() {
++        for axis in 0..2 {
++            let (mut record, face) = trim_source();
++            let f = &mut record.faces[face as usize];
++            let [lo, hi] = f.domain[axis];
++            let reverse = |x| lo + (hi - x);
++            let Surface::RationalSpline { u_knots, homogeneous, .. } = f.nurbs.as_mut().unwrap() else { unreachable!() };
++            if axis == 0 {
++                homogeneous.reverse();
++                u_knots.reverse();
++                u_knots.iter_mut().for_each(|k| *k = reverse(*k));
++            } else {
++                homogeneous.iter_mut().for_each(|row| row.reverse());
++            }
++            for u in trim_uses(&mut record, face) {
++                let brep::Curve2::Spline { points, .. } = &mut u.pcurve else { unreachable!() };
++                points.iter_mut().for_each(|p| p[axis] = reverse(p[axis]));
++            }
++            reverse_trim_orientation(&mut record, face);
++            assert!(super::source_band::seamed_loop(&record, face).expect("reversed chart").material_inside);
++        }
+     }
+ 
+     fn rel(a: f64, b: f64) -> f64 {
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -1,6 +1,9 @@
+-//! Carrier premise only; neither a trim certificate nor a supported cut route.
++//! Source carrier and seam premises; not a whole trim certificate or supported cut route.
+ 
+ use solidcore_record::brep::{Face, Surface};
++
++mod trim;
++pub(super) use trim::seamed_loop;
+ 
+ #[derive(Debug)]
+ pub(super) struct Carrier {
+@@ -8,6 +11,8 @@
+     pub(super) radial_error: f64,
+     /// World-axis coordinate enclosures of the two ends, in axial parameter order.
+     pub(super) axial: [[f64; 2]; 2],
++    axis: usize,
++    sweep_ccw: bool,
+ }
+ 
+ /// Prove a full-turn ruled carrier, restricted to a world-aligned cylinder axis and four
+@@ -108,26 +113,19 @@
+         }
+     }
+     radial_error = I::point(radial_error).add(radius.mul(drift)?)?.hi;
+-    (radial_error < budget && radial_error < radius.lo).then_some(Carrier { radial_error, axial })
++    (radial_error < budget && radial_error < radius.lo).then_some(Carrier { radial_error, axial, axis: k, sweep_ccw: sign })
+ }
+ 
+ /// Four clamped quadratic spans (only C0 knot joins) by one clamped linear span.
+ /// The active rectangle must cover every span; the knots do not prove trim coverage.
+ fn span_bounds(angular: &[f64], axial: &[f64], domain: [[f64; 2]; 2]) -> Option<()> {
+-    let &[a, a1, a2, b, b1, c, c1, d, d1, e, e1, e2] = angular else { return None };
+     let &[s, s1, t, t1] = axial else { return None };
+-    (a.is_finite()
+-        && e.is_finite()
+-        && s.is_finite()
+-        && t.is_finite()
+-        && a < b
+-        && b < c
+-        && c < d
+-        && d < e
+-        && s < t
+-        && [a1, a2, b1, c1, d1, e1, e2, s1, t1] == [a, a, b, c, d, e, e, s, t]
+-        && domain == [[a, e], [s, t]])
+-    .then_some(())
++    (s.is_finite() && t.is_finite() && s < t && [s1, t1] == [s, t] && domain == [quadratic_domain(angular)?, [s, t]]).then_some(())
++}
++
++fn quadratic_domain(knots: &[f64]) -> Option<[f64; 2]> {
++    let &[a, a1, a2, b, b1, c, c1, d, d1, e, e1, e2] = knots else { return None };
++    (a.is_finite() && e.is_finite() && a < b && b < c && c < d && d < e && [a1, a2, b1, c1, d1, e1, e2] == [a, a, b, c, d, e, e]).then_some([a, e])
+ }
+ 
+ fn dot([a, b]: [I; 2], [c, d]: [I; 2]) -> Option<I> {
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/trim.rs
+@@ -0,0 +1,231 @@
++//! One-loop routing and the affine seam. Physical rim interiors still need a separate proof.
++
++use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, OrientedFace, Shell, Surface};
++
++use super::{I, carrier, det, quadratic_domain, span_bounds};
++
++pub(in crate::splitface) struct SeamedLoop {
++    /// True when material is toward the cylinder axis; false for a bore.
++    pub(in crate::splitface) material_inside: bool,
++    /// Conservative distance bound for the seam and its joins (mm), not the rims' interiors.
++    pub(in crate::splitface) seam_error: f64,
++}
++
++/// Verify CCW routing in the natural chart, shell incidence, and both lifts of the same
++/// affine physical seam. Small seam-to-rim joins are bounded, not closed in UV by fiat.
++pub(in crate::splitface) fn seamed_loop(record: &Brep, face_id: u32) -> Option<SeamedLoop> {
++    let face = record.faces.get(face_id as usize)?;
++    let carrier = carrier(face, record.tolerance)?;
++    let Surface::Cylinder { frame, .. } = &face.surface else { return None };
++    let Surface::RationalSpline { u_knots, v_knots, homogeneous } = face.parameters() else { return None };
++    // This premise only consumes angular-U charts. The unoriented carrier also accepts V,
++    // but transposition changes the natural normal and the CCW routing rule below.
++    span_bounds(u_knots, v_knots, face.domain)?;
++    let [Loop::Edges { edges }] = face.loops.as_slice() else { return None };
++    let edges: &[OrientedEdge; 4] = edges.as_slice().try_into().ok()?;
++    let [Some(a), Some(b), Some(c), Some(d)] = edges.each_ref().map(|u| {
++        let edge = record.edges.get(u.edge as usize)?;
++        chart_side(u, edge.interval, face.domain)
++    }) else {
++        return None;
++    };
++    let routes = [a, b, c, d];
++    // Left, bottom, right, top, in cyclic order (start on any side).
++    if !routes.iter().enumerate().all(|(i, route)| route.side == (a.side + i) % 4) {
++        return None;
++    }
++    let position = |side| (side + 4 - a.side) % 4;
++    let at = |side| &edges[position(side)];
++    if at(LEFT).edge != at(RIGHT).edge
++        || at(LEFT).forward == at(RIGHT).forward
++        || at(BOTTOM).edge == at(TOP).edge
++        || [at(BOTTOM).edge, at(TOP).edge].contains(&at(LEFT).edge)
++    {
++        return None;
++    }
++    let physical = edges.each_ref().map(|u| record.edges.get(u.edge as usize));
++    let [Some(p), Some(q), Some(r), Some(s)] = physical else { return None };
++    let physical = [p, q, r, s];
++    let oriented_ends = |i: usize| if edges[i].forward { physical[i].vertices } else { [physical[i].vertices[1], physical[i].vertices[0]] };
++    if !(0..4).all(|i| oriented_ends(i)[1] == oriented_ends((i + 1) % 4)[0]) {
++        return None;
++    }
++
++    let (shell, face_forward) = material_shell(record, face_id)?;
++    for (i, (u, edge)) in edges.iter().zip(physical).enumerate() {
++        let (other, other_forward) = mate(record, face_id, i, u, edge)?;
++        if routes[i].side == LEFT || routes[i].side == RIGHT {
++            if other != face_id || edge.vertices[0] == edge.vertices[1] {
++                return None;
++            }
++        } else if other == face_id
++            || edge.vertices[0] != edge.vertices[1]
++            || (u.forward == face_forward) == (other_forward == shell_forward(shell, other)?)
++        {
++            return None;
++        }
++    }
++
++    // The normal's radial sense in angular-U order is the product of angular winding and
++    // axial direction. Express both relative to the label's axis (the frame cross product).
++    let i = (carrier.axis + 1) % 3;
++    let j = (carrier.axis + 2) % 3;
++    let planar = |p: [f64; 3]| [I::point(p[i]), I::point(p[j])];
++    let label_positive = det(planar(frame.x_axis), planar(frame.y_axis))?.sign()?;
++    let angular_along_label = carrier.sweep_ccw == label_positive;
++    let axial_along_label = (carrier.axial[0][1] < carrier.axial[1][0]) == label_positive;
++    let material_inside = (angular_along_label == axial_along_label) == face_forward;
++
++    let seam = physical[position(LEFT)];
++    let Curve::Line { start, end } = seam.parameters() else { return None };
++    // The clamped carrier is exactly periodic here, with equal weights at both axial ends.
++    // Its lift along either seam is therefore the same affine function of axial coordinate.
++    let [low, high] = homogeneous.first()?.as_slice() else { return None };
++    let [ax_lo, ax_hi] = face.domain[1];
++    let lift = |ax: f64| {
++        let fraction = I::point(ax).sub(I::point(ax_lo))?.div_pos(I::point(ax_hi).sub(I::point(ax_lo))?)?;
++        let [x, y, z] = affine([low[0], low[1], low[2]], [high[0], high[1], high[2]], fraction)?;
++        Some([x.div_pos(I::point(low[3]))?, y.div_pos(I::point(low[3]))?, z.div_pos(I::point(low[3]))?])
++    };
++    let mut seam_error: f64 = 0.0;
++    for side in [LEFT, RIGHT] {
++        let route = routes[position(side)];
++        // Pcurve controls and Edge vertices are both stored in edge parameter order.
++        let bottom_tip = usize::from(route.points[1][1] < route.points[0][1]);
++        for (tip, rim_side) in [(bottom_tip, BOTTOM), (1 - bottom_tip, TOP)] {
++            let rim = physical[position(rim_side)];
++            let vertex_id = seam.vertices[tip];
++            if rim.vertices != [vertex_id; 2] {
++                return None;
++            }
++            let vertex = record.vertices.get(vertex_id as usize)?;
++            let vertex_point = finite_point(vertex.point)?;
++            let line = affine(*start, *end, I::point(seam.interval[tip]))?;
++            let seam_tip = lift(route.points[tip][1])?;
++            let rim_tip = lift(if rim_side == BOTTOM { ax_lo } else { ax_hi })?;
++            let [rim_start, rim_end] = rational_rim_ends(rim)?;
++            let rim_to_vertex =
++                distance_upper(rim_tip, vertex_point)?.max(distance_upper(rim_start, vertex_point)?).max(distance_upper(rim_end, vertex_point)?);
++            let bound = I::point(distance_upper(seam_tip, line)?)
++                .add(I::point(distance_upper(line, vertex_point)?))?
++                .add(I::point(rim_to_vertex))?
++                .add(I::point(carrier.radial_error))?
++                .hi;
++            // The first term bounds the whole lift versus line by convexity: their
++            // difference is affine in the same active edge parameter. The remaining
++            // terms also bound the disagreement at the shared topological endpoint.
++            let budgets = [record.tolerance, seam.tolerance, rim.tolerance, vertex.tolerance];
++            if !budgets.into_iter().all(|budget| budget.is_finite() && bound < budget) {
++                return None;
++            }
++            seam_error = seam_error.max(bound);
++        }
++    }
++    let [lo, hi] = if carrier.axial[0][1] < carrier.axial[1][0] { carrier.axial } else { [carrier.axial[1], carrier.axial[0]] };
++    (I::point(seam_error).mul(I::point(2.0))?.hi < I::point(hi[0]).sub(I::point(lo[1]))?.lo).then_some(SeamedLoop { material_inside, seam_error })
++}
++
++const LEFT: usize = 0;
++const BOTTOM: usize = 1;
++const RIGHT: usize = 2;
++const TOP: usize = 3;
++
++#[derive(Clone, Copy)]
++struct ChartUse {
++    side: usize,
++    points: [[f64; 2]; 2],
++}
++
++fn chart_side(edge_use: &OrientedEdge, [a, b]: [f64; 2], domain: [[f64; 2]; 2]) -> Option<ChartUse> {
++    let Curve2::Spline { knots, points } = &edge_use.pcurve else { return None };
++    let &[p, q]: &[[f64; 2]; 2] = points.as_slice().try_into().ok()?;
++    if !(a.is_finite() && b.is_finite() && a < b && knots == &[a, a, b, b])
++        || ![p, q].iter().all(|p| (0..2).all(|i| domain[i][0] <= p[i] && p[i] <= domain[i][1]))
++    {
++        return None;
++    }
++    let [[u0, u1], [v0, v1]] = domain;
++    let side = if p[0] == q[0] && p[1] != q[1] {
++        match (p[0], (p[1] < q[1]) == edge_use.forward) {
++            (u, false) if u == u0 => LEFT,
++            (u, true) if u == u1 => RIGHT,
++            _ => return None,
++        }
++    } else if ([p[0], q[0]] == [u0, u1] || [q[0], p[0]] == [u0, u1]) && p[1] == q[1] {
++        match (p[1], (p[0] < q[0]) == edge_use.forward) {
++            (v, true) if v == v0 => BOTTOM,
++            (v, false) if v == v1 => TOP,
++            _ => return None,
++        }
++    } else {
++        return None;
++    };
++    Some(ChartUse { side, points: [p, q] })
++}
++
++fn shell_forward(faces: &[OrientedFace], id: u32) -> Option<bool> {
++    let mut hits = faces.iter().filter(|f| f.face == id);
++    let unique = hits.next()?.forward;
++    hits.next().is_none().then_some(unique)
++}
++
++fn material_shell(record: &Brep, face: u32) -> Option<(&[OrientedFace], bool)> {
++    let mut shells = record.shells.iter().enumerate().filter_map(|(id, shell)| {
++        let Shell::Faces { faces, .. } = shell else { return None };
++        faces.iter().any(|f| f.face == face).then_some((id as u32, faces.as_slice()))
++    });
++    let (id, faces) = shells.next()?;
++    if shells.next().is_some() {
++        return None;
++    }
++    let mut regions = record.regions.iter().enumerate().filter(|(_, r)| r.shells.contains(&id));
++    let material = |(i, r): (usize, &solidcore_record::brep::Region)| i != 0 && !r.void;
++    if material(regions.next()?) == material(regions.next()?) || regions.next().is_some() {
++        return None;
++    }
++    Some((faces, shell_forward(faces, face)?))
++}
++
++fn mate(record: &Brep, face: u32, offset: usize, u: &OrientedEdge, edge: &Edge) -> Option<(u32, bool)> {
++    let [first, second] = edge.uses.as_slice() else { return None };
++    let ours = |r: &solidcore_record::brep::EdgeUseRef| r.face == face && r.r#loop == 0 && r.position as usize == offset;
++    let (own, other) = match (ours(first), ours(second)) {
++        (true, false) => (first, second),
++        (false, true) => (second, first),
++        _ => return None,
++    };
++    let Loop::Edges { edges } = record.faces.get(other.face as usize)?.loops.get(other.r#loop as usize)? else { return None };
++    let referenced = edges.get(other.position as usize)?;
++    (own.upper != u.forward && other.upper != referenced.forward && referenced.edge == u.edge).then_some((other.face, referenced.forward))
++}
++
++fn rational_rim_ends(edge: &Edge) -> Option<[[I; 3]; 2]> {
++    let Curve::RationalSpline { knots, homogeneous } = edge.parameters() else { return None };
++    if quadratic_domain(knots)? != edge.interval
++        || homogeneous.len() != 9
++        || !homogeneous.iter().all(|p| p[3] > 0.0 && p.iter().copied().all(f64::is_finite))
++    {
++        return None;
++    }
++    let end = |[x, y, z, w]: [f64; 4]| {
++        let w = I::point(w);
++        Some([I::point(x).div_pos(w)?, I::point(y).div_pos(w)?, I::point(z).div_pos(w)?])
++    };
++    Some([end(*homogeneous.first()?)?, end(*homogeneous.last()?)?])
++}
++
++fn finite_point(p: [f64; 3]) -> Option<[I; 3]> {
++    p.into_iter().all(f64::is_finite).then_some(p.map(I::point))
++}
++
++fn affine(start: [f64; 3], end: [f64; 3], t: I) -> Option<[I; 3]> {
++    let s = finite_point(start)?;
++    let e = finite_point(end)?;
++    let at = |i: usize| s[i].add(t.mul(e[i].sub(s[i])?)?);
++    Some([at(0)?, at(1)?, at(2)?])
++}
++
++fn distance_upper(a: [I; 3], b: [I; 3]) -> Option<f64> {
++    let delta = |i: usize| Some(I::point(a[i].sub(b[i])?.abs_upper()));
++    Some(delta(0)?.add(delta(1)?)?.add(delta(2)?)?.hi)
++}

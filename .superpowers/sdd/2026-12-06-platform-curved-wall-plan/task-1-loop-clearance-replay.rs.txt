@@ -1,0 +1,29 @@
+    #[test]
+    fn section_clearance_replays_private_native_candidates() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LOOP_CLEARANCE_REPLAY").unwrap());
+        let mut faces = 0;
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let source: brep::Brep = serde_json::from_value(capture["tube_record"].clone()).unwrap();
+            let selected = &capture["selected_face"];
+            let source_id = selected["index"].as_u64().unwrap() as u32;
+            let saved: brep::Face = serde_json::from_value(selected["face"].clone()).unwrap();
+            assert_eq!(serde_json::to_string(&source.faces[source_id as usize]).unwrap(), serde_json::to_string(&saved).unwrap());
+            for part in capture["split_parts"].as_array().unwrap() {
+                let solid: brep::Brep = serde_json::from_value(part["record"].clone()).unwrap();
+                for section in part["generated_sections"].as_array().unwrap() {
+                    let id = section["index"].as_u64().unwrap() as u32;
+                    let saved: brep::Face = serde_json::from_value(section["face"].clone()).unwrap();
+                    assert_eq!(serde_json::to_string(&solid.faces[id as usize]).unwrap(), serde_json::to_string(&saved).unwrap());
+                    assert!(part["history"]["faces"][id as usize]["origins"].as_array().unwrap().is_empty());
+                    assert_eq!(part["history"]["faces"][id as usize]["change"], "Generated");
+                    let result = super::source_band::section::clearance(&source, source_id, &solid, id);
+                    eprintln!("{name} part={} F{source_id}->F{id}: clearance_mm={result:?}", part["index"]);
+                    assert!(result.is_some());
+                    faces += 1;
+                }
+            }
+        }
+        assert_eq!(faces, 6);
+    }
+

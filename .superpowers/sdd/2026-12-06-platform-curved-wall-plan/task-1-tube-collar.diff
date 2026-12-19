@@ -1,0 +1,547 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -852,6 +852,143 @@
+         assert_eq!(tube_outward(&cylinder), Err(TubeOrientationError::Unsupported("tube topology")));
+         cylinder.edges.pop();
+         assert_eq!(tube_outward(&cylinder), Err(TubeOrientationError::Structure));
++    }
++
++    #[test]
++    fn tube_collar_refuses_a_cap_plane_crossing_beyond_original_budget() {
++        use super::source_band::orientation::{TubeOrientationError, tube_admissible};
++
++        let tube = orientation_tube();
++        assert_eq!(super::source_band::orientation::tube_outward(&tube), Ok(()));
++        let cap_id = tube
++            .faces
++            .iter()
++            .enumerate()
++            .filter_map(|(i, f)| match f.parameters() {
++                Surface::Plane { origin, .. } => Some((i, origin[2])),
++                _ => None,
++            })
++            .max_by(|a, b| a.1.total_cmp(&b.1))
++            .unwrap()
++            .0;
++        let cap = &tube.faces[cap_id];
++        assert!(cap.nurbs.is_none());
++        let [brep::Loop::Edges { edges }, _] = cap.loops.as_slice() else { unreachable!() };
++        let [outer] = edges.as_slice() else { unreachable!() };
++        let rim = &tube.edges[outer.edge as usize];
++        let wall_link = rim.uses.iter().find(|u| u.face as usize != cap_id).unwrap();
++        let wall = &tube.faces[wall_link.face as usize];
++        let [brep::Loop::Edges { edges }] = wall.loops.as_slice() else { unreachable!() };
++        let [vertex, same] = rim.vertices;
++        assert_eq!(vertex, same);
++        let seam = edges
++            .iter()
++            .map(|u| &tube.edges[u.edge as usize])
++            .find(|e| e.vertices.contains(&vertex) && matches!(e.parameters(), brep::Curve::Line { .. }))
++            .unwrap();
++        let budget = tube.tolerance.min(rim.tolerance).min(seam.tolerance).min(tube.vertices[vertex as usize].tolerance);
++        assert!(budget.is_finite() && budget > 0.0);
++
++        let brep::Curve2::Spline { points, .. } = &edges[wall_link.position as usize].pcurve else { unreachable!() };
++        let [p, q] = points.as_slice() else { unreachable!() };
++        assert_eq!(p[1], q[1]);
++        let end = wall.domain[1].iter().position(|&v| v == p[1]).unwrap();
++        let Surface::RationalSpline { homogeneous, .. } = wall.parameters() else { unreachable!() };
++        // Use the exact clamped angular knot on the linked rim, not a
++        // sampled point on the curve. Its opposite end fixes the ruling.
++        let [a, b] = homogeneous[0].as_slice() else { unreachable!() };
++        let [at_rim, opposite] = if end == 0 { [a, b] } else { [b, a] };
++        let [x, y, rim_z, w] = *at_rim;
++        assert_eq!(w, 1.0);
++        assert_eq!([x, y, w], [opposite[0], opposite[1], opposite[3]]);
++        let far_z = opposite[2];
++        assert!(far_z < rim_z);
++
++        // Independent, test-only enclosure of the actual affine cap's height
++        // at this ruling. Use its stored axes, even if the cap has a tiny tilt.
++        let point = |x| [x, x];
++        let add = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [(a + c).next_down(), (b + d).next_up()];
++        let sub = |a, [c, d]: [f64; 2]| add(a, [-d, -c]);
++        let mul = |[a, b]: [f64; 2], [c, d]: [f64; 2]| {
++            let [p, q, r, s] = [a * c, a * d, b * c, b * d];
++            [p.min(q).min(r).min(s).next_down(), p.max(q).max(r).max(s).next_up()]
++        };
++        let det = |[a, b]: [[f64; 2]; 2], [c, d]: [[f64; 2]; 2]| sub(mul(a, d), mul(b, c));
++        let height = |face: &brep::Face| {
++            let Surface::Plane { origin, u_axis, v_axis } = face.parameters() else { unreachable!() };
++            let xy = |p: &[f64; 3]| [point(p[0]), point(p[1])];
++            let (u, v) = (xy(u_axis), xy(v_axis));
++            let offset = [sub(point(x), point(origin[0])), sub(point(y), point(origin[1]))];
++            let [lo, hi] = det(u, v);
++            assert!(lo > 0.0 || hi < 0.0, "cap must be transverse to the ruling");
++            let reciprocal = [(1.0_f64 / hi).next_down(), (1.0_f64 / lo).next_up()];
++            let [s, t] = [mul(det(offset, v), reciprocal), mul(det(u, offset), reciprocal)];
++            for (q, domain) in [s, t].into_iter().zip(face.domain) {
++                assert!(domain[0] < q[0] && q[1] < domain[1], "ruling must meet the cap chart");
++            }
++            ([s, t], add(add(point(origin[2]), mul(s, point(u_axis[2]))), mul(t, point(v_axis[2]))))
++        };
++        let (uv, baseline) = height(cap);
++        let baseline_gap = sub(baseline, point(rim_z));
++        assert!(baseline_gap[0].abs().max(baseline_gap[1].abs()) < budget / 16.0);
++
++        let mut moved = tube.clone();
++        let Surface::Plane { origin, .. } = &mut moved.faces[cap_id].surface else { unreachable!() };
++        origin[2] -= 2.0 * budget;
++        let (_, root) = height(&moved.faces[cap_id]);
++        assert!(far_z < root[0] && root[1] < rim_z, "the moved root must be in the active wall ruling");
++        assert!(sub(point(rim_z), root)[0] > budget, "the actual crossing must exceed the original budget");
++
++        let native_structure = |record: &brep::Brep| {
++            record.validate_built().unwrap();
++            solidcraft_smlib::Brep::from_record(record, true).unwrap().is_manifold_solid().unwrap()
++        };
++        assert!(native_structure(&tube));
++        assert!(native_structure(&moved), "changing only the cap plane must preserve native manifold topology");
++
++        assert_eq!(tube_admissible(&tube), Ok(()), "the unchanged native Tube is the positive control");
++        assert!(matches!(tube_admissible(&moved), Err(TubeOrientationError::Unsupported(_))), "over-budget cap-plane crossing was accepted");
++
++        let mut tilted = tube.clone();
++        let Surface::Plane { u_axis, v_axis, .. } = &mut tilted.faces[cap_id].surface else { unreachable!() };
++        let (k, [lo, hi]) = uv.into_iter().enumerate().find(|(_, [lo, hi])| *lo > 0.0 || *hi < 0.0).unwrap();
++        let coordinate = if lo > 0.0 { lo } else { hi };
++        [u_axis, v_axis][k][2] -= 2.0 * budget / coordinate;
++        let (_, root) = height(&tilted.faces[cap_id]);
++        assert!(far_z < root[0] && root[1] < rim_z && sub(point(rim_z), root)[0] > budget);
++        assert!(native_structure(&tilted));
++        assert!(matches!(tube_admissible(&tilted), Err(TubeOrientationError::Unsupported(_))), "over-budget cap tilt was accepted");
++
++        let mut composed = tube.clone();
++        let Surface::Plane { origin, .. } = &mut composed.faces[cap_id].surface else { unreachable!() };
++        origin[2] -= 0.75 * budget;
++        let (_, root) = height(&composed.faces[cap_id]);
++        let [lo, hi] = sub(point(rim_z), root);
++        assert!(far_z < root[0] && root[1] < rim_z && 0.5 * budget < lo && hi < budget);
++        assert_eq!(super::source_band::orientation::tube_outward(&composed), Ok(()), "the individual cap/rim and wall/rim checks still fit");
++        assert_eq!(tube_admissible(&composed), Err(TubeOrientationError::Unsupported("cap collar exceeds original tolerance")));
++
++        for down in [true, false] {
++            let mut near = tube.clone();
++            let Surface::Plane { origin, .. } = &mut near.faces[cap_id].surface else { unreachable!() };
++            origin[2] = if down { origin[2].next_down() } else { origin[2].next_up() };
++            assert_eq!(tube_admissible(&near), Ok(()), "one-ULP cap offset stays inside the original collar budget");
++        }
++    }
++
++    #[test]
++    fn tube_collar_refuses_the_wrong_directed_physical_rim() {
++        use super::source_band::orientation::{TubeOrientationError, tube_admissible};
++
++        let mut tube = orientation_tube();
++        assert_eq!(tube_admissible(&tube), Ok(()));
++        let cap = tube.faces.iter_mut().find(|f| matches!(f.parameters(), Surface::Plane { .. })).unwrap();
++        assert_eq!(cap.loops.len(), 2);
++        cap.loops.swap(0, 1);
++        let tube = tube.canonical().unwrap().brep;
++        tube.validate_built().unwrap();
++        assert!(solidcraft_smlib::Brep::from_record(&tube, true).unwrap().is_manifold_solid().unwrap());
++        assert_eq!(tube_admissible(&tube), Err(TubeOrientationError::Unsupported("annular cap links")));
+     }
+ 
+     fn trim_uses(record: &mut brep::Brep, face: u32) -> &mut Vec<brep::OrientedEdge> {
+--- a/crates/kernel/src/splitface/source_band/orientation.rs
++++ b/crates/kernel/src/splitface/source_band/orientation.rs
+@@ -1,8 +1,10 @@
+ //! Constructive exterior-side witness for a narrow family of native Tubes.
+ 
+-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Loop, Shell, Surface};
++use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Loop, OrientedFace, Shell, Surface};
+ 
+ use super::{I, check_turn, det, quadratic_domain, rim, trim, trim::SeamedLoop};
++
++mod collar;
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub(in crate::splitface) enum TubeOrientationError {
+@@ -13,9 +15,45 @@
+ 
+ /// Prove the material shell of this exact record faces outward. Only two complete
+ /// world-Z cylinder bands linked by two planar annuli are supported. This is not
+-/// a cut operation or an orientation proof for arbitrary native solids.
++/// a cut operation or an orientation proof for arbitrary native solids. Requires
++/// independent boundary admissibility; use `tube_admissible` when proving that too.
+ pub(in crate::splitface) fn tube_outward(record: &Brep) -> Result<(), TubeOrientationError> {
+-    use TubeOrientationError::{Inward, Structure, Unsupported};
++    use TubeOrientationError::Unsupported;
++    let (_, faces) = tube_structure(record)?;
++    let [outer, inner] = ordered_walls(record)?;
++    let links = tube_link(record, &outer, &inner).ok_or(Unsupported("annular cap links"))?;
++    witness_outward(faces, &outer, &inner, links.altitudes)
++}
++
++/// The scoped native-tolerant Tube contract: linked and isolated cap/rim
++/// collars, independently witnessed outward use, and native validity as an
++/// additional check. Does not claim exact embedding or select a split part.
++pub(in crate::splitface) fn tube_admissible(record: &Brep) -> Result<(), TubeOrientationError> {
++    use TubeOrientationError::{Inward, Unsupported};
++    let (native, faces) = tube_structure(record)?;
++    let [outer, inner] = ordered_walls(record)?;
++    let links = tube_link(record, &outer, &inner).ok_or(Unsupported("annular cap links"))?;
++    let end_collars = collar::verify(record, [&outer, &inner], &links)?;
++    witness_outward(faces, &outer, &inner, end_collars)?;
++    if !outer.routing.material_inside || inner.routing.material_inside {
++        return Err(Inward);
++    }
++    for (end, id) in links.caps.into_iter().enumerate() {
++        let cap = PlanarCap::of(record.faces.get(id as usize).ok_or(Unsupported("annular cap links"))?).ok_or(Unsupported("annular cap links"))?;
++        let use_forward = trim::shell_forward(faces, id).ok_or(Unsupported("annular cap links"))?;
++        if (cap.projection_positive == use_forward) != (end == 1) {
++            return Err(Inward);
++        }
++    }
++    let report = native.check(solidcraft_smlib::CheckLevel::All).map_err(|_| Unsupported("native Tube validity"))?;
++    if !report.is_valid() {
++        return Err(Unsupported("native Tube validity"));
++    }
++    Ok(())
++}
++
++fn tube_structure(record: &Brep) -> Result<(solidcraft_smlib::Brep, &[OrientedFace]), TubeOrientationError> {
++    use TubeOrientationError::{Structure, Unsupported};
+     record.validate_built().map_err(|_| Structure)?;
+     let [outside, material] = record.regions.as_slice() else { return Err(Unsupported("regions")) };
+     let [Shell::Faces { faces, wires }] = record.shells.as_slice() else { return Err(Unsupported("shell")) };
+@@ -25,12 +63,16 @@
+     if (record.faces.len(), record.edges.len(), record.vertices.len(), faces.len()) != (4, 6, 4, 4) {
+         return Err(Unsupported("tube topology"));
+     }
+-    // Native manifold incidence is structural only. Do not run All, classify a
+-    // point, or infer exterior from the record's region numbers.
++    // Native manifold incidence is structural only, not exterior evidence.
+     let native = solidcraft_smlib::Brep::from_record(record, true).map_err(|_| Structure)?;
+     if !native.is_manifold_solid().map_err(|_| Structure)? {
+         return Err(Structure);
+     }
++    Ok((native, faces))
++}
++
++fn ordered_walls(record: &Brep) -> Result<[Wall<'_>; 2], TubeOrientationError> {
++    use TubeOrientationError::Unsupported;
+     let mut cylinders = record.faces.iter().enumerate().filter_map(|(i, f)| match &f.surface {
+         Surface::Cylinder { radius, .. } => Some((i as u32, *radius)),
+         _ => None,
+@@ -40,11 +82,12 @@
+         return Err(Unsupported("two cylinder bands"));
+     }
+     let [outer, inner] = if ra > rb { [a, b] } else { [b, a] };
+-    let outer = Wall::of(record, outer).ok_or(Unsupported("outer band"))?;
+-    let inner = Wall::of(record, inner).ok_or(Unsupported("inner band"))?;
+-    let (cent, cap_bounds) = tube_link(record, &outer, &inner).ok_or(Unsupported("annular cap links"))?;
+-    exterior_tail(&outer, &inner, cent, cap_bounds).ok_or(Unsupported("transverse exterior tail"))?;
+-
++    Ok([Wall::of(record, outer).ok_or(Unsupported("outer band"))?, Wall::of(record, inner).ok_or(Unsupported("inner band"))?])
++}
++
++fn witness_outward(faces: &[OrientedFace], outer: &Wall<'_>, inner: &Wall<'_>, end_bounds: [I; 2]) -> Result<(), TubeOrientationError> {
++    use TubeOrientationError::{Inward, Unsupported};
++    exterior_tail(outer, inner, outer.centre, end_bounds).ok_or(Unsupported("transverse exterior tail"))?;
+     // U is the monotone angular axis and V is the monotone axial axis.
+     // At the proved negative-Y angular crossing, raw Su×Sv has a strictly
+     // negative Y component iff those two travel directions have the same sign.
+@@ -118,7 +161,22 @@
+     }
+ }
+ 
+-fn tube_link(record: &Brep, outer: &Wall<'_>, inner: &Wall<'_>) -> Option<([f64; 2], [I; 2])> {
++struct TubeLinks {
++    centre: [f64; 2],
++    altitudes: [I; 2],
++    caps: [u32; 2],
++    // Outer, inner for each of the low and high world-Z caps.
++    rings: [[CapRing; 2]; 2],
++}
++
++#[derive(Clone, Copy)]
++struct CapRing {
++    altitude: I,
++    lift_error: f64,
++    projected: [[I; 2]; 9],
++}
++
++fn tube_link(record: &Brep, outer: &Wall<'_>, inner: &Wall<'_>) -> Option<TubeLinks> {
+     let centre = outer.centre;
+     let centre_offset = I::point(I::point(centre[0]).sub(I::point(inner.centre[0]))?.abs_upper())
+         .add(I::point(I::point(centre[1]).sub(I::point(inner.centre[1]))?.abs_upper()))?;
+@@ -142,6 +200,7 @@
+     };
+     let mut caps = [outer.id; 2];
+     let mut altitudes = [I::point(0.0); 2];
++    let mut all_rings = [[None; 2]; 2];
+     let mut vertices = [0; 4];
+     for (end, altitude) in altitudes.iter_mut().enumerate() {
+         let outer_rim = record.edges.get(outer.rims[end] as usize)?;
+@@ -163,11 +222,13 @@
+             }
+             vertices[2 * end + i] = index;
+             // Full cap chart, full active pcurve/physical rim, and the linked vertex.
+-            let (z, cap_lift_error) = cap.ring(id, edge, centre, i == 0, record.tolerance)?;
++            let ring = cap.ring(id, edge, centre, i == 0, record.tolerance)?;
++            let z = ring.altitude;
++            all_rings[end][i] = Some(ring);
+             let vz = record.vertices.get(index as usize)?.point[2];
+             altitude.lo = altitude.lo.min(z.lo).min(vz);
+             altitude.hi = altitude.hi.max(z.hi).max(vz);
+-            let error = I::point(cap_lift_error).add(I::point(wall.rim_errors[end]))?;
++            let error = I::point(ring.lift_error).add(I::point(wall.rim_errors[end]))?;
+             radial[i] = I { lo: I::point(radius.lo).sub(error)?.lo, hi: I::point(radius.hi).add(error)?.hi };
+         }
+         if !(radial[1].lo > 0.0 && radial[1].hi < radial[0].lo) {
+@@ -178,7 +239,13 @@
+     // Four distinct rim vertices, each with just its wall seam and rim. At a
+     // vertex the two wall corners link through the seam, and the cap corner
+     // joins their remaining ends through the two uses of the closed rim.
+-    (caps[0] != caps[1] && vertices.into_iter().eq(0..record.vertices.len() as u32)).then_some((centre, altitudes))
++    let [[a, b], [c, d]] = all_rings;
++    (caps[0] != caps[1] && vertices.into_iter().eq(0..record.vertices.len() as u32)).then_some(TubeLinks {
++        centre,
++        altitudes,
++        caps,
++        rings: [[a?, b?], [c?, d?]],
++    })
+ }
+ 
+ struct PlanarCap<'a> {
+@@ -201,7 +268,7 @@
+         Some(Self { origin, u, v, loops: [a, b], projection_positive, altitude })
+     }
+ 
+-    fn ring(&self, id: u32, edge: &Edge, [cx, cy]: [f64; 2], outer: bool, budget: f64) -> Option<(I, f64)> {
++    fn ring(&self, id: u32, edge: &Edge, [cx, cy]: [f64; 2], outer: bool, budget: f64) -> Option<CapRing> {
+         let [[a], [b]] = self.loops else { return None };
+         // Schema 4: the first curve is the outer wire of a bounded face.
+         let use_ = if outer { a } else { b };
+@@ -248,7 +315,7 @@
+         for i in [0, 2, 4, 6] {
+             check_turn([projected[i], projected[i + 1], projected[i + 2]], projected_ccw)?;
+         }
+-        Some((z, lift_error))
++        Some(CapRing { altitude: z, lift_error, projected })
+     }
+ }
+ 
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/orientation/collar.rs
+@@ -0,0 +1,218 @@
++//! Complete cap/rim collars for the two ruled bands of a native Tube.
++//! Bounds the tolerance-aware join, not an exactly embedded replacement.
++
++use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Surface};
++
++use super::{I, PlanarCap, TubeLinks, TubeOrientationError, Wall, check_turn, det};
++use crate::splitface::source_band::dot;
++
++pub(super) fn verify(record: &Brep, walls: [&Wall<'_>; 2], links: &TubeLinks) -> Result<[I; 2], TubeOrientationError> {
++    use TubeOrientationError::Unsupported;
++    let mut radial = [I { lo: f64::INFINITY, hi: f64::NEG_INFINITY }; 2];
++    let mut altitude = links.altitudes;
++    for (end, cap_id) in links.caps.into_iter().enumerate() {
++        let face = record.faces.get(cap_id as usize).ok_or(Unsupported("annular cap links"))?;
++        let cap = PlanarCap::of(face).ok_or(Unsupported("annular cap links"))?;
++        trims_in_domain(face, &cap).ok_or(Unsupported("cap trim domain"))?;
++        let plane = Plane::of(&cap, end == 1).ok_or(Unsupported("transverse cap ruling"))?;
++        let mut max_collar: f64 = 0.0;
++        for (band, wall) in walls.into_iter().enumerate() {
++            let edge = record.edges.get(wall.rims[end] as usize).ok_or(Unsupported("annular cap links"))?;
++            let seam = record.edges.get(wall.seam_id as usize).ok_or(Unsupported("annular cap links"))?;
++            let vertex = record.vertices.get(edge.vertices[0] as usize).ok_or(Unsupported("annular cap links"))?;
++            let budget = record.tolerance.min(edge.tolerance).min(seam.tolerance).min(vertex.tolerance);
++            let delta = plane.wall_delta(wall, end).ok_or(Unsupported("transverse cap ruling"))?;
++            let seam_delta = plane.seam_delta(seam, edge.vertices[0]).ok_or(Unsupported("transverse seam ruling"))?;
++
++            let ring = links.rings[end][band];
++            let Surface::Cylinder { radius, .. } = &record.faces.get(wall.id as usize).ok_or(Unsupported("wall radius"))?.surface else {
++                return Err(Unsupported("wall radius"));
++            };
++            let radius = *radius;
++            let bound = radial_pair(wall, edge, links.centre, radius, ring.projected).ok_or(Unsupported("ordered cap and wall radii"))?;
++            let radial_gap = I::point(bound.wall).add(I::point(bound.cap)).ok_or(Unsupported("cap collar bound"))?;
++            let on_plane = plane.radial_span(radial_gap).ok_or(Unsupported("cap collar bound"))?;
++            // Seam error already covers the entire affine lift and the local
++            // rim/vertex links. The separate cap lift covers the cap endpoints,
++            // too. None of these recorded tolerances are replaced or enlarged.
++            let collar = [wall.rim_errors[end], ring.lift_error, wall.routing.seam_error, delta.max(seam_delta), on_plane]
++                .into_iter()
++                .try_fold(I::point(0.0), |sum, term| sum.add(I::point(term)))
++                .ok_or(Unsupported("cap collar bound"))?
++                .hi;
++            if !(collar < budget) {
++                return Err(Unsupported("cap collar exceeds original tolerance"));
++            }
++            max_collar = max_collar.max(collar);
++            let wall_and_seam = I::point(bound.wall).add(I::point(wall.routing.seam_error)).ok_or(Unsupported("radial collar isolation"))?.hi;
++            let physical_collar = I::point(bound.physical).add(I::point(collar)).ok_or(Unsupported("radial collar isolation"))?.hi;
++            let strip = expand(I::point(radius), wall_and_seam.max(physical_collar).max(bound.cap)).ok_or(Unsupported("radial collar isolation"))?;
++            radial[band].lo = radial[band].lo.min(strip.lo);
++            radial[band].hi = radial[band].hi.max(strip.hi);
++        }
++        // The bound being expanded already covers the complete cap chart, the
++        // two lifted loops, physical rims and both rim vertices.
++        altitude[end] = expand(altitude[end], max_collar).ok_or(Unsupported("axial collar isolation"))?;
++    }
++    if !(radial[1].lo > 0.0 && radial[1].hi < radial[0].lo) {
++        return Err(Unsupported("radial collar isolation"));
++    }
++    if altitude[0].hi >= altitude[1].lo {
++        return Err(Unsupported("axial collar isolation"));
++    }
++    Ok(altitude)
++}
++
++fn expand(range: I, radius: f64) -> Option<I> {
++    range.add(I { lo: -radius, hi: radius })
++}
++
++fn trims_in_domain(face: &Face, cap: &PlanarCap<'_>) -> Option<()> {
++    let [[outer], [inner]] = cap.loops else { return None };
++    for use_ in [outer, inner] {
++        let Curve2::RationalSpline { homogeneous, .. } = &use_.pcurve else { return None };
++        for &[u, v, w] in homogeneous {
++            for (x, [lo, hi]) in [u, v].into_iter().zip(face.domain) {
++                let q = I::point(x).div_pos(I::point(w))?;
++                if (q.lo < lo && !(x == 0.0 && lo == 0.0)) || (hi < q.hi && !(x == 0.0 && hi == 0.0)) {
++                    return None;
++                }
++            }
++        }
++    }
++    Some(())
++}
++
++struct Plane {
++    origin: [I; 3],
++    normal: [I; 3],
++    vertical: I,
++}
++
++impl Plane {
++    fn of(cap: &PlanarCap<'_>, upper: bool) -> Option<Self> {
++        let cross = |i: usize| {
++            let [a, b] = [(i + 1) % 3, (i + 2) % 3];
++            det([I::point(cap.u[a]), I::point(cap.u[b])], [I::point(cap.v[a]), I::point(cap.v[b])])
++        };
++        let mut normal = [cross(0)?, cross(1)?, cross(2)?];
++        if normal[2].sign()? != upper {
++            normal = normal.map(|x| I { lo: -x.hi, hi: -x.lo });
++        }
++        let z = normal[2];
++        let vertical = if upper { z } else { I { lo: -z.hi, hi: -z.lo } };
++        let norm = normal.into_iter().try_fold(I::point(0.0), |s, p| s.add(I::point(p.abs_upper())))?;
++        (vertical.div_pos(norm)?.lo > 0.0).then_some(Self { origin: cap.origin.map(I::point), normal, vertical })
++    }
++
++    fn value(&self, coords: [I; 3], weight: I) -> Option<I> {
++        let mut signed = I::point(0.0);
++        for ((x, o), n) in coords.into_iter().zip(self.origin).zip(self.normal) {
++            signed = signed.add(n.mul(x.sub(o.mul(weight)?)?)?)?;
++        }
++        Some(signed)
++    }
++
++    fn wall_delta(&self, wall: &Wall<'_>, end: usize) -> Option<f64> {
++        let e = if wall.axial_up { end } else { 1 - end };
++        let mut delta: f64 = 0.0;
++        // On each cell the numerator and the inward slope are quadratic
++        // Bernstein polynomials. Checking ALL nine controls covers each
++        // span, including both knot ends. The paired XY and weight controls
++        // are exact equalities checked by the wall carrier.
++        for row in wall.net {
++            let [x, y, z, w] = row[e].map(I::point);
++            let zz = I::point(row[1 - e][2]);
++            // Outward normal. Moving inward must strictly decrease plane
++            // value along each ruling, even if its root lies outside the face.
++            if self.normal[2].mul(z.sub(zz)?)?.lo <= 0.0 {
++                return None;
++            }
++            let a = self.value([x, y, z], w)?;
++            delta = delta.max(I::point(a.abs_upper()).div_pos(self.vertical.mul(w)?)?.hi);
++        }
++        Some(delta)
++    }
++
++    fn seam_delta(&self, edge: &Edge, vertex: u32) -> Option<f64> {
++        let Curve::Line { start, end } = *edge.parameters() else { return None };
++        if start[..2] != end[..2] {
++            return None;
++        }
++        let tip = edge.vertices.iter().position(|&id| id == vertex)?;
++        let start_z = I::point(start[2]);
++        let dz = I::point(end[2]).sub(start_z)?;
++        let height = |i: usize| start_z.add(dz.mul(I::point(edge.interval[i]))?);
++        let z = height(tip)?;
++        if self.normal[2].mul(z.sub(height(1 - tip)?)?)?.lo <= 0.0 {
++            return None;
++        }
++        let a = self.value([I::point(start[0]), I::point(start[1]), z], I::point(1.0))?;
++        Some(I::point(a.abs_upper()).div_pos(self.vertical)?.hi)
++    }
++
++    fn radial_span(&self, gap: I) -> Option<f64> {
++        // On the plane, the common polar ray segment has L1 length at
++        // most (2 + ||n_xy||_1/|n_z|) times its XY radial gap.
++        let slope = I::point(self.normal[0].abs_upper()).add(I::point(self.normal[1].abs_upper()))?.div_pos(self.vertical)?;
++        Some(I::point(2.0).add(slope)?.mul(gap)?.hi)
++    }
++}
++
++struct RadialErrors {
++    wall: f64,
++    cap: f64,
++    physical: f64,
++}
++
++fn radial_pair(wall: &Wall<'_>, edge: &Edge, centre: [f64; 2], radius: f64, cap: [[I; 2]; 9]) -> Option<RadialErrors> {
++    let Curve::RationalSpline { homogeneous, .. } = edge.parameters() else { return None };
++    let physical: &[[f64; 4]; 9] = homogeneous.as_slice().try_into().ok()?;
++    let mut wall_proj = [[I::point(0.0); 2]; 9];
++    let mut edge_proj = wall_proj;
++    let mut wall_weights = [0.0; 9];
++    for (i, row) in wall.net.iter().enumerate() {
++        let xy = |h: [f64; 4]| {
++            let p = |d: usize| I::point(h[d]).sub(I::point(centre[d]).mul(I::point(h[3]))?);
++            Some([p(0)?, p(1)?])
++        };
++        wall_proj[i] = xy(row[0])?;
++        edge_proj[i] = xy(physical[i])?;
++        wall_weights[i] = row[0][3];
++    }
++    let edge_weights = physical.each_ref().map(|p| p[3]);
++    // `PlanarCap::ring` checked that its active weights equal the attached
++    // physical edge weights. All three curves are exactly closed upstream.
++    Some(RadialErrors {
++        wall: radial_defect(wall_proj, wall_weights, radius)?,
++        cap: radial_defect(cap, edge_weights, radius)?,
++        physical: radial_defect(edge_proj, edge_weights, radius)?,
++    })
++}
++
++fn radial_defect(xy: [[I; 2]; 9], weights: [f64; 9], radius: f64) -> Option<f64> {
++    let radius = I::point(radius);
++    let r2 = radius.mul(radius)?;
++    let sign = det(xy[0], xy[1])?.sign()?;
++    let mut error: f64 = 0.0;
++    for i in [0, 2, 4, 6] {
++        let [a, b, c] = [xy[i], xy[i + 1], xy[i + 2]];
++        check_turn([a, b, c], sign)?;
++        let w = [weights[i], weights[i + 1], weights[i + 2]];
++        let floor = I::point(w[0].min(w[1]).min(w[2]));
++        if floor.lo <= 0.0 {
++            return None;
++        }
++        let denominator = radius.mul(floor)?.mul(floor)?;
++        let p = [a, b, c];
++        let d = |j: usize, k: usize| dot(p[j], p[k])?.sub(r2.mul(I::point(w[j]))?.mul(I::point(w[k]))?);
++        // Quartic coefficients of P·P − R²W². Division by R W²
++        // bounds |r−R| because r is nonnegative. Strict turn and
++        // half-plane checks give a single radius at each common angle.
++        let middle = d(0, 2)?.add(I::point(2.0).mul(d(1, 1)?)?)?.div_pos(I::point(3.0))?;
++        for q in [d(0, 0)?, d(0, 1)?, middle, d(1, 2)?, d(2, 2)?] {
++            error = error.max(I::point(q.abs_upper()).div_pos(denominator)?.hi);
++        }
++    }
++    (error < radius.lo).then_some(error)
++}

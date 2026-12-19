@@ -1,0 +1,522 @@
+--- a/crates/kernel/src/lib.rs
++++ b/crates/kernel/src/lib.rs
+@@ -219,7 +219,7 @@
+ pub use solidcraft_smlib::hold_a_kernel;
+ pub use solidcraft_smlib::stop::{Stop, stopped};
+ pub use solidcraft_smlib::trace as smlib_trace;
+-pub use splitface::{SplitTool, split_body, split_faces, split_faces_with_map};
++pub use splitface::{SplitTool, split_body, split_faces, split_faces_with_map, trim_prism_to_cylindrical_face};
+ pub use step::step_export;
+ pub use step_in::{
+     ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepNode, StepReading, step_cache_alive, step_import, step_import_shared,
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -30,7 +30,10 @@
+ use crate::history::{EdgeOrigin, FaceOrigin, History};
+ use crate::{KernelError, Result, guard, record};
+ 
++mod clip_prism;
+ mod source_band;
++
++pub use clip_prism::trim_prism_to_cylindrical_face;
+ 
+ /// What splits the faces.
+ #[derive(Clone, Debug)]
+--- /dev/null
++++ b/crates/kernel/src/splitface/clip_prism.rs
+@@ -0,0 +1,196 @@
++//! One native prism split against an actual selected, bounded Tube band.
++
++use solidcore_record::brep::{Brep, Curve, Face, Loop, Surface};
++
++use super::{
++    SplitTool, failed,
++    source_band::{orientation, prism_orientation, section},
++    split_body,
++};
++use crate::{
++    Body, Result,
++    history::{BodyHistory, Change, FaceOrigin},
++};
++
++const OP: &str = "trim prism to cylindrical face";
++
++/// Clip an original rectangular prism to the actual selected band of a supported
++/// world-Z Tube. `start` and `far` are the original prism's construction cap
++/// indices (not cap positions guessed from the requested stop). They must be
++/// opposing lateral caps of the validated native prism. The returned body is the
++/// unique native split part inheriting the whole start, with history over
++/// `[prism]` only. Unproved inputs, an unsplit body, ambiguous parts and a section
++/// outside the selected trim or touching either Tube collar are errors.
++pub fn trim_prism_to_cylindrical_face(prism: &Body, start: usize, far: usize, tube: &Body, source_face: usize) -> Result<Body> {
++    let source_id = u32::try_from(source_face).map_err(|_| failed(OP, "invalid selected face ID"))?;
++    let [Ok(a), Ok(b)] = [u32::try_from(start), u32::try_from(far)] else {
++        return Err(failed(OP, "invalid original cap IDs"));
++    };
++    prism_orientation::prism_start_outward(prism.record(), a, b).map_err(|e| failed(OP, format!("original prism: {e:?}")))?;
++    let positive = lateral_travel(prism.record(), start, far).ok_or_else(|| failed(OP, "unproved signed lateral travel"))?;
++    native_valid(prism, "original prism")?;
++    let collars = orientation::selected_collars(tube.record(), source_id).map_err(|e| failed(OP, format!("selected Tube: {e:?}")))?;
++    // `split_body` operates on this exact face of this body, not a carrier
++    // copied into a helper body or a different wall picked from the split.
++    let parts = split_body(prism, &SplitTool::Face { body: tube, face: source_face })?;
++    let (index, cap, section) = select_retained(prism, start, far, &parts).map_err(|e| failed(OP, format!("native split selection: {e:?}")))?;
++    let part = parts.get(index).ok_or_else(|| failed(OP, "selected part is missing"))?;
++    if !inherited_boundary(prism, start, far, part, cap, section) {
++        return Err(failed(OP, "retained start or lateral support differs from the original prism"));
++    }
++    let [Ok(cap), Ok(section_id)] = [u32::try_from(cap), u32::try_from(section)] else {
++        return Err(failed(OP, "invalid retained face IDs"));
++    };
++    // The unsigned hull must fit strictly between both complete collar
++    // envelopes even if the eventual raw-UV clearance would be positive.
++    collars
++        .require_gap(tube.record(), source_id, part.record(), section_id)
++        .map_err(|e| failed(OP, format!("section versus Tube collars: {e:?}")))?;
++    // Retained input is limited to the checked native split of the witnessed
++    // prism, with the exact inherited supports and actual generated trim.
++    prism_orientation::retained_start_outward(part.record(), cap, section_id, positive).map_err(|e| failed(OP, format!("retained shell: {e:?}")))?;
++    native_valid(part, "retained solid")?;
++    let clearance = section::clearance(tube.record(), source_id, part.record(), section_id)
++        .and_then(|proof| proof.lower_bound_for(tube.record(), source_id, part.record(), section_id));
++    if clearance.is_none() {
++        return Err(failed(OP, "no strict clearance on the actual selected trim"));
++    }
++    parts.into_iter().nth(index).ok_or_else(|| failed(OP, "selected part is missing"))
++}
++
++fn native_valid(body: &Body, description: &str) -> Result<()> {
++    let report = body.smlib()?.check(solidcraft_smlib::CheckLevel::All).map_err(|e| failed(OP, e))?;
++    if !report.is_valid() {
++        return Err(failed(OP, format!("{description}: {report}")));
++    }
++    Ok(())
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum SelectionError {
++    UncheckedHistory,
++    Unsplit,
++    MissingStart,
++    AmbiguousStart,
++    FarRetained,
++    StartNotKept,
++    SectionCount,
++}
++
++/// Only for the checked native split results over the original prism.
++/// The index is a part identity, not a side order or geometric guess.
++pub(super) fn select_retained(prism: &Body, start: usize, far: usize, parts: &[Body]) -> std::result::Result<(usize, usize, usize), SelectionError> {
++    use SelectionError::*;
++    let has_origin = |origins: &[FaceOrigin], id| origins.contains(&FaceOrigin::Face { operand: 0, face: id });
++    let generated = |f: &crate::history::FaceProv| f.change == Change::Generated && f.origins.is_empty();
++    let histories = parts
++        .iter()
++        .map(|p| {
++            let h = p.history().ok_or(UncheckedHistory)?;
++            h.check(p, &[prism]).map_err(|_| UncheckedHistory)?;
++            if !h.faces.iter().all(|f| {
++                generated(f)
++                    || (f.change != Change::Generated
++                        && !f.origins.is_empty()
++                        && f.origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand: 0, .. })))
++            }) {
++                return Err(UncheckedHistory);
++            }
++            Ok(h)
++        })
++        .collect::<std::result::Result<Vec<_>, _>>()?;
++    if let [part] = parts {
++        // `split_body` returns a history-tagged clone of the original on a
++        // miss, not a manufactured part with a generated section.
++        if std::ptr::eq(prism.record(), part.record()) && !histories[0].faces.iter().any(generated) {
++            return Err(Unsplit);
++        }
++    }
++    let mut owners = histories.iter().enumerate().filter(|(_, h)| h.faces.iter().any(|f| has_origin(&f.origins, start)));
++    let (index, h) = owners.next().ok_or(MissingStart)?;
++    if owners.next().is_some() {
++        return Err(AmbiguousStart);
++    }
++    if h.faces.iter().any(|f| has_origin(&f.origins, far)) {
++        return Err(FarRetained);
++    }
++    let mut caps = h.faces.iter().enumerate().filter(|(_, f)| has_origin(&f.origins, start));
++    let (cap, f) = caps.next().ok_or(StartNotKept)?;
++    if caps.next().is_some() || f.change != Change::Kept || f.origins.as_slice() != [FaceOrigin::Face { operand: 0, face: start }] {
++        return Err(StartNotKept);
++    }
++    let mut sections = h.faces.iter().enumerate().filter(|(_, f)| generated(f));
++    let (section, _) = sections.next().ok_or(SectionCount)?;
++    if sections.next().is_some() {
++        return Err(SectionCount);
++    }
++    Ok((index, cap, section))
++}
++
++fn support(face: &Face) -> Option<(usize, f64)> {
++    let Surface::Plane { origin, u_axis, v_axis } = face.parameters() else { return None };
++    let mut normal_axes = (0..3).filter(|&i| u_axis[i] == 0.0 && v_axis[i] == 0.0);
++    let axis = normal_axes.next()?;
++    normal_axes.next().is_none().then_some((axis, origin[axis]))
++}
++
++// Called only after the two actual cap IDs have passed the original prism
++// proof. The original ID determines start, not the relative plane coordinates.
++fn lateral_travel(record: &Brep, start: usize, far: usize) -> Option<bool> {
++    let (axis, a) = support(record.faces.get(start)?)?;
++    let (other, b) = support(record.faces.get(far)?)?;
++    (axis != 2 && other == axis && a != b).then_some(a < b)
++}
++
++fn inherited_boundary(prism: &Body, start: usize, far: usize, part: &Body, cap: usize, section: usize) -> bool {
++    if prism.face_count() != 6 || part.face_count() != 6 {
++        return false;
++    }
++    let Some(h) = part.history() else { return false };
++    let mut seen = [false; 6];
++    for (i, (f, provenance)) in part.record().faces.iter().zip(&h.faces).enumerate() {
++        if i == section {
++            continue;
++        }
++        let [FaceOrigin::Face { operand: 0, face }] = provenance.origins.as_slice() else { return false };
++        if *face == far || (i == cap) != (*face == start) {
++            return false;
++        }
++        let Some(source) = prism.record().faces.get(*face) else { return false };
++        if std::mem::replace(&mut seen[*face], true) {
++            return false;
++        }
++        let Some(plane) = support(source) else { return false };
++        if support(f) != Some(plane) {
++            return false;
++        }
++    }
++    same_outline(prism.record(), start, part.record(), cap).unwrap_or(false)
++}
++
++fn same_outline(prism: &Brep, start: usize, part: &Brep, cap: usize) -> Option<bool> {
++    fn lines(record: &Brep, face: usize) -> Option<[[[f64; 3]; 2]; 4]> {
++        let [Loop::Edges { edges }] = record.faces.get(face)?.loops.as_slice() else { return None };
++        let uses: &[_; 4] = edges.as_slice().try_into().ok()?;
++        let mut result = [[[0.0; 3]; 2]; 4];
++        for (ends, u) in result.iter_mut().zip(uses) {
++            let edge = record.edges.get(u.edge as usize)?;
++            let Curve::Line { start, end } = *edge.parameters() else { return None };
++            if edge.interval != [0.0, 1.0] {
++                return None;
++            }
++            *ends = [start, end];
++        }
++        Some(result)
++    }
++    // Physical segments, not pcurve byte equality: native re-export can
++    // alter the UV chart and edge numbering while preserving the full cap.
++    let a = lines(prism, start)?;
++    let b = lines(part, cap)?;
++    let mut matched = [false; 4];
++    for [x, y] in a {
++        let Some(i) = b.iter().enumerate().position(|(i, p)| !matched[i] && (*p == [x, y] || *p == [y, x])) else { return Some(false) };
++        matched[i] = true;
++    }
++    Some(true)
++}
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -10,6 +10,9 @@
+ pub(super) mod section;
+ mod trim;
+ pub(super) use trim::seamed_loop;
++
++#[cfg(test)]
++mod selector_tests;
+ 
+ /// Bounds for the two physical rims in axial parameter order, separate from the seam join bound.
+ ///
+--- a/crates/kernel/src/splitface/source_band/orientation.rs
++++ b/crates/kernel/src/splitface/source_band/orientation.rs
+@@ -29,6 +29,58 @@
+ /// collars, independently witnessed outward use, and native validity as an
+ /// additional check. Does not claim exact embedding or select a split part.
+ pub(in crate::splitface) fn tube_admissible(record: &Brep) -> Result<(), TubeOrientationError> {
++    proved_tube(record).map(|_| ())
++}
++
++struct ProvedTube {
++    end_collars: [I; 2],
++    bands: [u32; 2],
++}
++
++pub(in crate::splitface) struct SelectedCollars<'a> {
++    record: &'a Brep,
++    id: u32,
++    end_collars: [I; 2],
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub(in crate::splitface) enum SectionGapError {
++    WrongSource,
++    UnprovedSection,
++    CollarContact,
++}
++
++pub(in crate::splitface) fn selected_collars(record: &Brep, face: u32) -> Result<SelectedCollars<'_>, TubeOrientationError> {
++    let proved = proved_tube(record)?;
++    if !proved.bands.contains(&face) {
++        return Err(TubeOrientationError::Unsupported("selected face is not a proved Tube band"));
++    }
++    Ok(SelectedCollars { record, id: face, end_collars: proved.end_collars })
++}
++
++impl SelectedCollars<'_> {
++    /// Both source identity and selected band must match, and the *complete*
++    /// actual generated face, active lifted edges and join boxes must be
++    /// strictly between the already outward-expanded world-Z end envelopes.
++    pub(in crate::splitface) fn require_gap(&self, source: &Brep, face: u32, retained: &Brep, section: u32) -> Result<(), SectionGapError> {
++        if !std::ptr::eq(self.record, source) || self.id != face {
++            return Err(SectionGapError::WrongSource);
++        }
++        let [low, high] = self.end_collars;
++        let [_, _, z] = super::section::restricted_hull(retained, section).ok_or(SectionGapError::UnprovedSection)?;
++        if !(low.hi < z.lo && z.hi < high.lo) {
++            return Err(SectionGapError::CollarContact);
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++pub(super) fn test_collars(record: &Brep, id: u32, end_collars: [I; 2]) -> SelectedCollars<'_> {
++    SelectedCollars { record, id, end_collars }
++}
++
++fn proved_tube(record: &Brep) -> Result<ProvedTube, TubeOrientationError> {
+     use TubeOrientationError::{Inward, Unsupported};
+     let (native, faces) = tube_structure(record)?;
+     let [outer, inner] = ordered_walls(record)?;
+@@ -49,7 +101,7 @@
+     if !report.is_valid() {
+         return Err(Unsupported("native Tube validity"));
+     }
+-    Ok(())
++    Ok(ProvedTube { end_collars, bands: [outer.id, inner.id] })
+ }
+ 
+ fn tube_structure(record: &Brep) -> Result<(solidcraft_smlib::Brep, &[OrientedFace]), TubeOrientationError> {
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/selector_tests.rs
+@@ -0,0 +1,214 @@
++use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
++
++use super::{
++    I, Surface,
++    orientation::{SectionGapError, test_collars},
++    section,
++};
++use crate::{
++    Body, BoolOp,
++    history::{BodyHistory, Change, FaceOrigin, FaceProv, History},
++    splitface::{
++        SplitTool,
++        clip_prism::{SelectionError, select_retained},
++        split_body,
++    },
++    trim_prism_to_cylindrical_face,
++};
++
++struct Case {
++    prism: Body,
++    tube: Body,
++    source: usize,
++    caps: [usize; 2],
++    parts: Vec<Body>,
++}
++
++fn stock(lo: f64, hi: f64, [bottom, top]: [f64; 2]) -> (Body, [usize; 2]) {
++    let plane = Plane { origin: Vec3::new(0.0, hi, 0.0), x: Vec3::X, y: Vec3::Z };
++    let region =
++        Region2 { outer: Loop2::polygon(&[Vec2::new(1.0, bottom), Vec2::new(5.0, bottom), Vec2::new(5.0, top), Vec2::new(1.0, top)]), holes: vec![] };
++    let prism = crate::extrude_planar_regions(&plane, &[region], 0.0, hi - lo).unwrap();
++    let caps = [lo, hi].map(|y| {
++        let mut faces = prism.record().faces.iter().enumerate().filter(
++            |(_, f)| matches!(f.parameters(), Surface::Plane { origin, u_axis, v_axis } if origin[1] == y && u_axis[1] == 0.0 && v_axis[1] == 0.0),
++        );
++        let (id, _) = faces.next().unwrap();
++        assert!(faces.next().is_none());
++        id
++    });
++    (prism, caps)
++}
++
++fn case() -> Case {
++    let outer = crate::cylinder(Vec3::new(3.0, -2.0, 4.0), Vec3::Z, 13.0, 16.0).unwrap();
++    let profile = Region2 { outer: Loop2::circle(Vec2::new(3.0, -2.0), 9.0), holes: vec![] };
++    let bore = crate::extrude_planar_regions(&Plane::XY, &[profile], 4.0, 20.0).unwrap();
++    let tube = crate::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
++    let tube = crate::decode_native_body(&crate::encode_native_body(&tube).unwrap()).unwrap();
++    let source = tube
++        .record()
++        .faces
++        .iter()
++        .enumerate()
++        .filter_map(|(i, f)| match f.surface {
++            Surface::Cylinder { radius, .. } => Some((i, radius)),
++            _ => None,
++        })
++        .max_by(|a, b| a.1.total_cmp(&b.1))
++        .unwrap()
++        .0;
++    let (prism, caps) = stock(-17.0, -13.0, [7.0, 10.0]);
++    let parts = split_body(&prism, &SplitTool::Face { body: &tube, face: source }).unwrap();
++    assert_eq!(parts.len(), 2);
++    Case { prism, tube, source, caps, parts }
++}
++
++fn owns(h: &History, id: usize) -> Vec<usize> {
++    h.faces.iter().enumerate().filter_map(|(i, f)| f.origins.contains(&FaceOrigin::Face { operand: 0, face: id }).then_some(i)).collect()
++}
++
++fn generated(h: &History) -> Vec<usize> {
++    h.faces.iter().enumerate().filter_map(|(i, f)| (f.change == Change::Generated && f.origins.is_empty()).then_some(i)).collect()
++}
++
++fn owned(c: &Case) -> (&Body, usize, usize) {
++    let [start, far] = c.caps;
++    let (i, cap, section) = select_retained(&c.prism, start, far, &c.parts).unwrap();
++    (&c.parts[i], cap, section)
++}
++
++// Isolate selection policy with synthetic but count-checked lineage on the
++// otherwise unchanged native body. This is not a source of production history.
++fn relabel(c: &Case, part: &Body, at: usize, prov: FaceProv) -> Body {
++    let mut h = part.history().unwrap().clone();
++    h.faces[at] = prov;
++    h.check(part, &[&c.prism]).unwrap();
++    let part = part.clone().with_checked_history(Some(h), &crate::record::counts(&[&c.prism]));
++    part.history().unwrap().check(&part, &[&c.prism]).unwrap();
++    part
++}
++
++fn inherited(id: usize) -> FaceProv {
++    FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: id }], change: Change::Modified }
++}
++
++#[test]
++fn generated_native_parts_in_both_travel_directions() {
++    let c = case();
++    for [start, far] in [c.caps, [c.caps[1], c.caps[0]]] {
++        let part = trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source).unwrap();
++        let h = part.history().unwrap();
++        h.check(&part, &[&c.prism]).unwrap();
++        let [cap] = owns(h, start).try_into().unwrap();
++        assert_eq!(h.faces[cap].change, Change::Kept);
++        assert!(owns(h, far).is_empty());
++        let [section] = generated(h).try_into().unwrap();
++        assert!(matches!(part.record().faces[section].surface, Surface::Cylinder { .. }));
++    }
++}
++
++#[test]
++fn reports_an_unsplit_native_miss() {
++    let c = case();
++    let (stock, [start, far]) = stock(-30.0, -25.0, [7.0, 10.0]);
++    let parts = split_body(&stock, &SplitTool::Face { body: &c.tube, face: c.source }).unwrap();
++    assert_eq!(parts.len(), 1);
++    assert!(generated(parts[0].history().unwrap()).is_empty());
++    assert_eq!(select_retained(&stock, start, far, &parts), Err(SelectionError::Unsplit));
++}
++
++#[test]
++fn refuses_missing_start_owner() {
++    let c = case();
++    let [start, far] = c.caps;
++    let (part, cap, _) = owned(&c);
++    let side = (0..c.prism.face_count()).find(|f| *f != start && *f != far).unwrap();
++    let no_owner = relabel(&c, part, cap, inherited(side));
++    assert_eq!(select_retained(&c.prism, start, far, &[no_owner]), Err(SelectionError::MissingStart));
++}
++
++#[test]
++fn counts_start_owners_before_filtering_far() {
++    let c = case();
++    let [start, far] = c.caps;
++    let (part, cap, section) = owned(&c);
++    let side = (0..part.face_count()).find(|f| *f != cap && *f != section).unwrap();
++    let both = relabel(&c, part, side, inherited(far));
++    let parts = [both, part.clone()];
++    assert!(parts.iter().all(|p| owns(p.history().unwrap(), start).len() == 1));
++    assert_eq!(parts.iter().filter(|p| owns(p.history().unwrap(), far).is_empty()).count(), 1);
++    assert_eq!(select_retained(&c.prism, start, far, &parts), Err(SelectionError::AmbiguousStart));
++}
++
++#[test]
++fn refuses_far_on_the_only_start_owner() {
++    let c = case();
++    let [start, far] = c.caps;
++    let (part, cap, section) = owned(&c);
++    let side = (0..part.face_count()).find(|f| *f != cap && *f != section).unwrap();
++    let both = relabel(&c, part, side, inherited(far));
++    assert_eq!(owns(both.history().unwrap(), start), vec![cap]);
++    assert_eq!(owns(both.history().unwrap(), far), vec![side]);
++    assert_eq!(select_retained(&c.prism, start, far, &[both]), Err(SelectionError::FarRetained));
++}
++
++#[test]
++fn requires_exactly_one_generated_face() {
++    let c = case();
++    let [start, far] = c.caps;
++    let (part, cap, section) = owned(&c);
++    let side = (0..part.face_count()).find(|f| *f != cap && *f != section).unwrap();
++    let part = relabel(&c, part, side, FaceProv { origins: vec![], change: Change::Generated });
++    assert_eq!(generated(part.history().unwrap()).len(), 2);
++    assert_eq!(select_retained(&c.prism, start, far, &[part]), Err(SelectionError::SectionCount));
++}
++
++#[test]
++fn requires_a_strict_world_z_gap_at_both_ends() {
++    let c = case();
++    let (part, _, id) = owned(&c);
++    let z = section::restricted_hull(part.record(), id as u32).unwrap()[2];
++    // Use the actual section enclosure (including its edge and join allowances).
++    // Synthetic collar intervals make equality and one-ULP penetration exact.
++    let separated = [I { lo: z.lo - 2.0, hi: z.lo - 1.0 }, I { lo: z.hi + 1.0, hi: z.hi + 2.0 }];
++    let check =
++        |bounds| test_collars(c.tube.record(), c.source as u32, bounds).require_gap(c.tube.record(), c.source as u32, part.record(), id as u32);
++    assert_eq!(check(separated), Ok(()));
++    for bounds in [
++        [I { hi: z.lo, ..separated[0] }, separated[1]],
++        [I { hi: z.lo.next_up(), ..separated[0] }, separated[1]],
++        [separated[0], I { lo: z.hi, ..separated[1] }],
++        [separated[0], I { lo: z.hi.next_down(), ..separated[1] }],
++    ] {
++        assert_eq!(check(bounds), Err(SectionGapError::CollarContact));
++    }
++}
++
++#[test]
++fn native_entry_refuses_section_contact_and_overlap_with_source_collars() {
++    let c = case();
++    // The generated source Tube ends at Z=4 and Z=20. These prisms
++    // reach the lower collar, the upper collar, and extend beyond it.
++    for heights in [[4.0, 7.0], [17.0, 20.0], [17.0, 21.0]] {
++        let (prism, [start, far]) = stock(-17.0, -13.0, heights);
++        let result = trim_prism_to_cylindrical_face(&prism, start, far, &c.tube, c.source);
++        assert!(
++            matches!(&result, Err(crate::KernelError::Failed(detail)) if detail.ends_with("section versus Tube collars: CollarContact")),
++            "{heights:?}: {result:?}"
++        );
++    }
++}
++
++#[test]
++fn refuses_source_record_or_selected_face_substitution() {
++    let c = case();
++    let (part, _, id) = owned(&c);
++    let record = c.tube.record();
++    let copy = record.clone();
++    let other = record.faces.iter().enumerate().find(|(i, f)| *i != c.source && matches!(f.surface, Surface::Cylinder { .. })).unwrap().0;
++    let collar = super::orientation::selected_collars(record, c.source as u32).unwrap();
++    assert_eq!(collar.require_gap(record, c.source as u32, part.record(), id as u32), Ok(()));
++    assert_eq!(collar.require_gap(&copy, c.source as u32, part.record(), id as u32), Err(SectionGapError::WrongSource));
++    assert_eq!(collar.require_gap(record, other as u32, part.record(), id as u32), Err(SectionGapError::WrongSource));
++}

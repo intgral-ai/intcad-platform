@@ -1,0 +1,415 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -735,6 +735,58 @@
+         let record = body.record();
+         let face = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+         (record.clone(), face as u32)
++    }
++
++    fn orientation_tube() -> brep::Brep {
++        let outer = cylinder(Vec3::new(3.0, -2.0, 4.0), Vec3::Z, 13.0, 16.0).unwrap();
++        let bore_profile = Region2 { outer: Loop2::circle(Vec2::new(3.0, -2.0), 9.0), holes: vec![] };
++        let bore = crate::extrude_planar_regions(&Plane::XY, &[bore_profile], 4.0, 20.0).unwrap();
++        let tube = crate::boolean(&outer, &bore, crate::BoolOp::Cut).unwrap().unwrap();
++        let bytes = crate::encode_native_body(&tube).unwrap();
++        crate::decode_native_body(&bytes).unwrap().record().clone()
++    }
++
++    fn reverse_orientation(record: &brep::Brep) -> brep::Brep {
++        let mut reversed = record.clone();
++        let [brep::Shell::Faces { faces, .. }] = reversed.shells.as_mut_slice() else { unreachable!() };
++        for face in faces {
++            face.forward = !face.forward;
++        }
++        reversed.canonical().unwrap().brep
++    }
++
++    #[test]
++    fn tube_orientation_rejects_a_native_manifold_with_inverted_uses() {
++        use super::source_band::orientation::{TubeOrientationError, tube_outward};
++
++        let tube = orientation_tube();
++        assert_eq!((tube.faces.len(), tube.edges.len()), (4, 6));
++        let inverted = reverse_orientation(&tube);
++        for record in [&tube, &inverted] {
++            record.validate_built().unwrap();
++            assert!(solidcraft_smlib::Brep::from_record(record, true).unwrap().is_manifold_solid().unwrap());
++        }
++        assert_eq!(tube_outward(&tube), Ok(()));
++        assert_eq!(tube_outward(&inverted), Err(TubeOrientationError::Inward));
++    }
++
++    #[test]
++    fn tube_orientation_refuses_unproved_boundary_geometry() {
++        use super::source_band::orientation::{TubeOrientationError, tube_outward};
++
++        let mut tube = orientation_tube();
++        let cap = tube.faces.iter_mut().find(|f| matches!(f.surface, Surface::Plane { .. })).unwrap();
++        let brep::Loop::Edges { edges } = &mut cap.loops[0] else { unreachable!() };
++        let brep::Curve2::RationalSpline { homogeneous, .. } = &mut edges[0].pcurve else { unreachable!() };
++        homogeneous[1][0] += 0.0625;
++        tube.validate_built().unwrap();
++        assert!(solidcraft_smlib::Brep::from_record(&tube, true).unwrap().is_manifold_solid().unwrap());
++        assert_eq!(tube_outward(&tube), Err(TubeOrientationError::Unsupported("annular cap links")));
++
++        let (mut cylinder, _) = trim_source();
++        assert_eq!(tube_outward(&cylinder), Err(TubeOrientationError::Unsupported("tube topology")));
++        cylinder.edges.pop();
++        assert_eq!(tube_outward(&cylinder), Err(TubeOrientationError::Structure));
+     }
+ 
+     fn trim_uses(record: &mut brep::Brep, face: u32) -> &mut Vec<brep::OrientedEdge> {
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -4,6 +4,7 @@
+ 
+ pub(super) mod atlas;
+ pub(super) mod generated;
++pub(super) mod orientation;
+ mod rim;
+ pub(super) mod section;
+ mod trim;
+@@ -11,8 +12,8 @@
+ 
+ /// Bounds for the two physical rims in axial parameter order, separate from the seam join bound.
+ ///
+-/// Requires a structurally validated record with trusted native shell-use orientations.
+-/// Relative incidence checks cannot determine a raw record's global material orientation.
++/// Requires a structurally validated record. The distance bounds do not use
++/// the shell's global orientation.
+ pub(super) fn source_rim_bounds(record: &solidcore_record::brep::Brep, face: u32) -> Option<[f64; 2]> {
+     rim::bounds(record, face)
+ }
+--- a/crates/kernel/src/splitface/source_band/trim.rs
++++ b/crates/kernel/src/splitface/source_band/trim.rs
+@@ -5,7 +5,8 @@
+ use super::{Carrier, I, carrier, det, quadratic_domain, span_bounds};
+ 
+ pub(in crate::splitface) struct SeamedLoop {
+-    /// True when material is toward the cylinder axis; false for a bore.
++    /// True when the shell-use normal points away from the axis. This means
++    /// material is toward the axis only after proving global outwardness.
+     pub(in crate::splitface) material_inside: bool,
+     /// Conservative distance bound for the seam and its joins (mm), not the rims' interiors.
+     pub(in crate::splitface) seam_error: f64,
+@@ -22,8 +23,8 @@
+ /// Verify CCW routing in the natural chart, shell incidence, and both lifts of the same
+ /// affine physical seam. Small seam-to-rim joins are bounded, not closed in UV by fiat.
+ ///
+-/// Requires a structurally validated record with trusted native shell-use orientations.
+-/// Relative incidence checks cannot detect a globally flipped shell in a raw B-rep.
++/// Requires a structurally validated record. Relative incidence and trim geometry
++/// also apply to an inverted shell; `material_inside` then describes its claimed side.
+ pub(in crate::splitface) fn seamed_loop(record: &Brep, face_id: u32) -> Option<SeamedLoop> {
+     let face = record.faces.get(face_id as usize)?;
+     let carrier = carrier(face, record.tolerance)?;
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/orientation.rs
+@@ -0,0 +1,307 @@
++//! Constructive exterior-side witness for a narrow family of native Tubes.
++
++use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Loop, Shell, Surface};
++
++use super::{I, check_turn, det, quadratic_domain, rim, trim, trim::SeamedLoop};
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(in crate::splitface) enum TubeOrientationError {
++    Structure,
++    Unsupported(&'static str),
++    Inward,
++}
++
++/// Prove the material shell of this exact record faces outward. Only two complete
++/// world-Z cylinder bands linked by two planar annuli are supported. This is not
++/// a cut operation or an orientation proof for arbitrary native solids.
++pub(in crate::splitface) fn tube_outward(record: &Brep) -> Result<(), TubeOrientationError> {
++    use TubeOrientationError::{Inward, Structure, Unsupported};
++    record.validate_built().map_err(|_| Structure)?;
++    let [outside, material] = record.regions.as_slice() else { return Err(Unsupported("regions")) };
++    let [Shell::Faces { faces, wires }] = record.shells.as_slice() else { return Err(Unsupported("shell")) };
++    if outside.void || material.void || outside.shells != [0] || material.shells != [0] || !wires.is_empty() {
++        return Err(Unsupported("single material shell"));
++    }
++    if (record.faces.len(), record.edges.len(), record.vertices.len(), faces.len()) != (4, 6, 4, 4) {
++        return Err(Unsupported("tube topology"));
++    }
++    // Native manifold incidence is structural only. Do not run All, classify a
++    // point, or infer exterior from the record's region numbers.
++    let native = solidcraft_smlib::Brep::from_record(record, true).map_err(|_| Structure)?;
++    if !native.is_manifold_solid().map_err(|_| Structure)? {
++        return Err(Structure);
++    }
++    let mut cylinders = record.faces.iter().enumerate().filter_map(|(i, f)| match &f.surface {
++        Surface::Cylinder { radius, .. } => Some((i as u32, *radius)),
++        _ => None,
++    });
++    let [Some((a, ra)), Some((b, rb))] = [cylinders.next(), cylinders.next()] else { return Err(Unsupported("two cylinder bands")) };
++    if cylinders.next().is_some() {
++        return Err(Unsupported("two cylinder bands"));
++    }
++    let [outer, inner] = if ra > rb { [a, b] } else { [b, a] };
++    let outer = Wall::of(record, outer).ok_or(Unsupported("outer band"))?;
++    let inner = Wall::of(record, inner).ok_or(Unsupported("inner band"))?;
++    let (cent, cap_bounds) = tube_link(record, &outer, &inner).ok_or(Unsupported("annular cap links"))?;
++    exterior_tail(&outer, &inner, cent, cap_bounds).ok_or(Unsupported("transverse exterior tail"))?;
++
++    // U is the monotone angular axis and V is the monotone axial axis.
++    // At the proved negative-Y angular crossing, raw Su×Sv has a strictly
++    // negative Y component iff those two travel directions have the same sign.
++    let natural_outward = outer.routing.carrier.sweep_ccw == outer.axial_up;
++    if trim::shell_forward(faces, outer.id) != Some(natural_outward) {
++        return Err(Inward);
++    }
++    Ok(())
++}
++
++struct Wall<'a> {
++    id: u32,
++    centre: [f64; 2],
++    radius: I,
++    routing: SeamedLoop,
++    axial_up: bool,
++    net: &'a [Vec<[f64; 4]>],
++    // Low, high in world Z, not face parameter order.
++    rims: [u32; 2],
++    rim_errors: [f64; 2],
++    seam: [I; 2],
++    seam_id: u32,
++}
++
++impl<'a> Wall<'a> {
++    fn of(record: &'a Brep, id: u32) -> Option<Self> {
++        let face = record.faces.get(id as usize)?;
++        let Surface::Cylinder { frame, radius } = &face.surface else { return None };
++        let Surface::RationalSpline { homogeneous, .. } = face.parameters() else { return None };
++        let routing = trim::seamed_loop(record, id)?;
++        let err = I::point(routing.carrier.radial_error);
++        let radius = I::point(*radius);
++        let radius = I { lo: radius.sub(err)?.lo, hi: radius.add(err)?.hi };
++        let axial_up = routing.carrier.axial[0][1] < routing.carrier.axial[1][0];
++        if routing.carrier.axis != 2 {
++            return None;
++        }
++        let mut rims = routing.rims.each_ref().map(|r| r.edge);
++        let mut rim_errors = rim::bounds(record, id)?;
++        if !axial_up {
++            rims.reverse();
++            rim_errors.reverse();
++        }
++        let [Loop::Edges { edges }] = face.loops.as_slice() else { return None };
++        let seam_id = edges.iter().find(|u| !rims.contains(&u.edge))?.edge;
++        let edge = record.edges.get(seam_id as usize)?;
++        let Curve::Line { start, end } = edge.parameters() else { return None };
++        let axis = |i: usize| {
++            let a = I::point(start[i]);
++            let d = I::point(end[i]).sub(a)?;
++            let t = I { lo: edge.interval[0], hi: edge.interval[1] };
++            a.add(t.mul(d)?)
++        };
++        Some(Self {
++            id,
++            centre: [frame.origin[0], frame.origin[1]],
++            radius,
++            routing,
++            axial_up,
++            net: homogeneous,
++            rims,
++            rim_errors,
++            seam: [axis(0)?, axis(1)?],
++            seam_id,
++        })
++    }
++
++    fn axial_limits(&self) -> [[f64; 2]; 2] {
++        let ends = self.routing.carrier.axial;
++        if self.axial_up { ends } else { [ends[1], ends[0]] }
++    }
++}
++
++fn tube_link(record: &Brep, outer: &Wall<'_>, inner: &Wall<'_>) -> Option<([f64; 2], [I; 2])> {
++    let centre = outer.centre;
++    let centre_offset = I::point(I::point(centre[0]).sub(I::point(inner.centre[0]))?.abs_upper())
++        .add(I::point(I::point(centre[1]).sub(I::point(inner.centre[1]))?.abs_upper()))?;
++    // Covers the walls relative to a common centre for the annular comparison.
++    let inner_radius = I { lo: I::point(inner.radius.lo).sub(centre_offset)?.lo, hi: I::point(inner.radius.hi).add(centre_offset)?.hi };
++    if !(inner_radius.lo > 0.0 && inner_radius.hi < outer.radius.lo) {
++        return None;
++    }
++    let mut edge_ids = [outer.seam_id, inner.seam_id, outer.rims[0], outer.rims[1], inner.rims[0], inner.rims[1]];
++    edge_ids.sort_unstable();
++    if !edge_ids.into_iter().eq(0..record.edges.len() as u32) {
++        return None;
++    }
++    let cap_id = |edge: &Edge, wall| {
++        let [a, b] = edge.uses.as_slice() else { return None };
++        match (a.face == wall, b.face == wall) {
++            (true, false) => Some(b.face),
++            (false, true) => Some(a.face),
++            _ => None,
++        }
++    };
++    let mut caps = [outer.id; 2];
++    let mut altitudes = [I::point(0.0); 2];
++    let mut vertices = [0; 4];
++    for (end, altitude) in altitudes.iter_mut().enumerate() {
++        let outer_rim = record.edges.get(outer.rims[end] as usize)?;
++        let inner_rim = record.edges.get(inner.rims[end] as usize)?;
++        let cap = cap_id(outer_rim, outer.id)?;
++        if [outer.id, inner.id].contains(&cap) || cap_id(inner_rim, inner.id)? != cap {
++            return None;
++        }
++        caps[end] = cap;
++        let cap = PlanarCap::of(record.faces.get(cap as usize)?)?;
++        *altitude = cap.altitude;
++        let rings = [(outer, outer_rim, outer.radius), (inner, inner_rim, inner_radius)];
++        let mut radial = [I::point(0.0); 2];
++        for (i, (wall, edge, radius)) in rings.into_iter().enumerate() {
++            let id = wall.rims[end];
++            let index = edge.vertices[0];
++            if edge.vertices != [index; 2] {
++                return None;
++            }
++            vertices[2 * end + i] = index;
++            // Full cap chart, full active pcurve/physical rim, and the linked vertex.
++            let (z, cap_lift_error) = cap.ring(id, edge, centre, i == 0, record.tolerance)?;
++            let vz = record.vertices.get(index as usize)?.point[2];
++            altitude.lo = altitude.lo.min(z.lo).min(vz);
++            altitude.hi = altitude.hi.max(z.hi).max(vz);
++            let error = I::point(cap_lift_error).add(I::point(wall.rim_errors[end]))?;
++            radial[i] = I { lo: I::point(radius.lo).sub(error)?.lo, hi: I::point(radius.hi).add(error)?.hi };
++        }
++        if !(radial[1].lo > 0.0 && radial[1].hi < radial[0].lo) {
++            return None;
++        }
++    }
++    vertices.sort_unstable();
++    // Four distinct rim vertices, each with just its wall seam and rim. At a
++    // vertex the two wall corners link through the seam, and the cap corner
++    // joins their remaining ends through the two uses of the closed rim.
++    (caps[0] != caps[1] && vertices.into_iter().eq(0..record.vertices.len() as u32)).then_some((centre, altitudes))
++}
++
++struct PlanarCap<'a> {
++    origin: [f64; 3],
++    u: [f64; 3],
++    v: [f64; 3],
++    loops: [&'a [solidcore_record::brep::OrientedEdge]; 2],
++    projection_positive: bool,
++    altitude: I,
++}
++
++impl<'a> PlanarCap<'a> {
++    fn of(face: &'a Face) -> Option<Self> {
++        let Surface::Plane { origin, u_axis: u, v_axis: v } = *face.parameters() else { return None };
++        let [Loop::Edges { edges: a }, Loop::Edges { edges: b }] = face.loops.as_slice() else { return None };
++        let uv = face.domain.map(|[lo, hi]| I { lo, hi });
++        let altitude = I::point(origin[2]).add(I::point(u[2]).mul(uv[0])?)?.add(I::point(v[2]).mul(uv[1])?)?;
++        let xy = |a: [f64; 3]| [I::point(a[0]), I::point(a[1])];
++        let projection_positive = det(xy(u), xy(v))?.sign()?;
++        Some(Self { origin, u, v, loops: [a, b], projection_positive, altitude })
++    }
++
++    fn ring(&self, id: u32, edge: &Edge, [cx, cy]: [f64; 2], outer: bool, budget: f64) -> Option<(I, f64)> {
++        let [[a], [b]] = self.loops else { return None };
++        // Schema 4: the first curve is the outer wire of a bounded face.
++        let use_ = if outer { a } else { b };
++        if use_.edge != id {
++            return None;
++        }
++        let Curve2::RationalSpline { knots, homogeneous } = &use_.pcurve else { return None };
++        let Curve::RationalSpline { knots: physical_knots, homogeneous: physical } = edge.parameters() else { return None };
++        if quadratic_domain(knots)? != edge.interval || knots != physical_knots {
++            return None;
++        }
++        let points: &[[f64; 3]; 9] = homogeneous.as_slice().try_into().ok()?;
++        let physical: &[[f64; 4]; 9] = physical.as_slice().try_into().ok()?;
++        if points[0] != points[8] {
++            return None;
++        }
++        let mut projected = [[I::point(0.0); 2]; 9];
++        let mut z = I { lo: f64::INFINITY, hi: f64::NEG_INFINITY };
++        let mut lift_error: f64 = 0.0;
++        for (i, (&[u, v, w], p)) in points.iter().zip(physical).enumerate() {
++            if w <= 0.0 || w != p[3] {
++                return None;
++            }
++            let w = I::point(w);
++            let lift =
++                |d: usize| I::point(self.origin[d]).mul(w)?.add(I::point(self.u[d]).mul(I::point(u))?)?.add(I::point(self.v[d]).mul(I::point(v))?);
++            projected[i] = [lift(0)?.sub(I::point(cx).mul(w)?)?, lift(1)?.sub(I::point(cy).mul(w)?)?];
++            let h = lift(2)?.div_pos(w)?;
++            let g = I::point(p[2]).div_pos(w)?;
++            z.lo = z.lo.min(h.lo).min(g.lo);
++            z.hi = z.hi.max(h.hi).max(g.hi);
++            let mut error = I::point(0.0);
++            for (d, &coord) in p[..3].iter().enumerate() {
++                error = error.add(I::point(lift(d)?.sub(I::point(coord))?.div_pos(w)?.abs_upper()))?;
++            }
++            lift_error = lift_error.max(error.hi);
++        }
++        // Equal positive weights and matching knots turn each component of
++        // lift−edge into a weighted convex combination of coefficient errors.
++        if !(lift_error < budget && lift_error < edge.tolerance) {
++            return None;
++        }
++        let projected_ccw = (self.projection_positive == use_.forward) == outer;
++        for i in [0, 2, 4, 6] {
++            check_turn([projected[i], projected[i + 1], projected[i + 2]], projected_ccw)?;
++        }
++        Some((z, lift_error))
++    }
++}
++
++fn exterior_tail(outer: &Wall<'_>, inner: &Wall<'_>, [cx, cy]: [f64; 2], [low, high]: [I; 2]) -> Option<()> {
++    let [outer_low, outer_high] = outer.axial_limits();
++    let [inner_low, inner_high] = inner.axial_limits();
++    let lo = outer_low[1].max(inner_low[1]).max(low.hi);
++    let hi = outer_high[0].min(inner_high[0]).min(high.lo);
++    let z = lo.midpoint(hi);
++    if !(lo < z && z < hi) {
++        return None;
++    }
++    let inner_y = I::point(inner.centre[1]).sub(I::point(inner.radius.hi))?.lo.min(inner.seam[1].lo);
++    let gap = I::point(inner_y).sub(I::point(cy).sub(I::point(outer.radius.lo))?)?.lo;
++    if !(gap > 0.0 && inner_y < cy) {
++        return None;
++    }
++    // Try the centre first, then two shifts small enough to leave a strict gap.
++    // These are choices of an exact line, not evaluations of the surface.
++    let shift = gap * 0.125;
++    for x in [cx, cx + shift, cx - shift] {
++        if radial_crossing(outer, [x, cy], inner_y).is_some() {
++            return Some(());
++        }
++    }
++    None
++}
++
++fn radial_crossing(wall: &Wall<'_>, [x, y]: [f64; 2], inner_y: f64) -> Option<()> {
++    let dx = I::point(x).sub(I::point(wall.centre[0]))?.abs_upper();
++    let floor = I::point(wall.radius.lo).sub(I::point(dx))?.lo;
++    if !(floor > 0.0 && I::point(y).sub(I::point(floor))?.hi < inner_y) {
++        return None;
++    }
++    // Neither the physical seam nor the parametric seam can meet the line.
++    if !(x < wall.seam[0].lo || wall.seam[0].hi < x) {
++        return None;
++    }
++    let mut planar = [[I::point(0.0); 2]; 9];
++    for (p, row) in planar.iter_mut().zip(wall.net) {
++        let &[u, v, _, w] = row.first()?;
++        let w = I::point(w);
++        *p = [I::point(u).sub(I::point(x).mul(w)?)?, I::point(v).sub(I::point(y).mul(w)?)?];
++    }
++    for i in [0, 2, 4, 6] {
++        planar[i][0].sign()?; // no crossing at a knot, including the seam
++        check_turn([planar[i], planar[i + 1], planar[i + 2]], wall.routing.carrier.sweep_ccw)?;
++    }
++    // Exactly one negative-Y radial crossing per full turn about (x,y).
++    // Strict angular derivative gives transversality; the ruled, strictly
++    // axial generators cover z. Source seam-limit spans plus their native
++    // collinear UV connectors close the exact rectangle. The other crossing
++    // points toward positive Y; all caps, rims, vertices and the inner wall/
++    // seam are excluded on the entire unbounded tail by the slab/gap bounds.
++    Some(())
++}

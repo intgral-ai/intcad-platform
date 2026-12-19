@@ -1,0 +1,349 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -860,7 +860,96 @@
+             }
+             reverse_trim_orientation(&mut record, face);
+             assert!(super::source_band::seamed_loop(&record, face).expect("reversed chart").material_inside);
+-        }
++            assert!(super::source_band::source_rim_bounds(&record, face).is_some(), "rim in reversed chart axis {axis}");
++        }
++    }
++
++    fn bottom_rim_form(record: &mut brep::Brep, face: u32) -> (&mut Vec<f64>, &mut Vec<[f64; 4]>) {
++        let z = record.faces[face as usize].domain[1][0];
++        let id = trim_uses(record, face)
++            .iter()
++            .find(|u| matches!(&u.pcurve, brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[1] == z)))
++            .unwrap()
++            .edge;
++        let edge = &mut record.edges[id as usize];
++        let parameters = edge.nurbs.as_mut().unwrap_or(&mut edge.curve);
++        let brep::Curve::RationalSpline { knots, homogeneous } = parameters else { unreachable!() };
++        (knots, homogeneous)
++    }
++
++    #[test]
++    fn source_rims_bound_the_complete_lifts_across_an_uncertain_knot_and_nonzero_join() {
++        let (mut record, face) = trim_source();
++        let [[_, ang_hi], [_, ax_hi]] = record.faces[face as usize].domain;
++        let seam = trim_uses(&mut record, face)
++            .iter_mut()
++            .find_map(|u| match &mut u.pcurve {
++                brep::Curve2::Spline { points, .. } if points.iter().all(|p| p[0] == ang_hi) => Some(points),
++                _ => None,
++            })
++            .unwrap();
++        seam.iter_mut().find(|p| p[1] == ax_hi).unwrap()[1] = ax_hi.next_down();
++        let (knots, _) = bottom_rim_form(&mut record, face);
++        knots[3] = knots[3].next_up();
++        knots[4] = knots[3];
++        let bounds = super::source_band::source_rim_bounds(&record, face).expect("whole-interval rim agreement");
++        assert!(bounds.iter().all(|&b| b < record.tolerance));
++    }
++
++    #[test]
++    fn source_rims_refuse_a_displaced_interior_with_the_same_endpoints() {
++        let (mut record, face) = trim_source();
++        let (_, h) = bottom_rim_form(&mut record, face);
++        h[1][2] += 1.0;
++        assert!(super::source_band::seamed_loop(&record, face).is_some());
++        assert!(super::source_band::source_rim_bounds(&record, face).is_none());
++    }
++
++    #[test]
++    fn source_rims_refuse_the_right_locus_at_the_wrong_active_parameter() {
++        let (mut record, face) = trim_source();
++        let (k, _) = bottom_rim_form(&mut record, face);
++        k[3] += (k[5] - k[3]) / 4.0;
++        k[4] = k[3];
++        assert!(super::source_band::seamed_loop(&record, face).is_some());
++        assert!(super::source_band::source_rim_bounds(&record, face).is_none());
++    }
++
++    #[test]
++    fn source_rims_refuse_wrong_sign_retracing_and_extra_winding() {
++        let (original, face) = trim_source();
++        let mut reversed = original.clone();
++        bottom_rim_form(&mut reversed, face).1.reverse();
++        assert!(super::source_band::seamed_loop(&reversed, face).is_some());
++        assert!(super::source_band::source_rim_bounds(&reversed, face).is_none());
++        let mut retraced = original.clone();
++        let (_, h) = bottom_rim_form(&mut retraced, face);
++        for i in 1..4 {
++            h[8 - i] = h[i];
++        }
++        assert!(super::source_band::seamed_loop(&retraced, face).is_some());
++        assert!(super::source_band::source_rim_bounds(&retraced, face).is_none());
++        let mut twice = original;
++        let (k, h) = bottom_rim_form(&mut twice, face);
++        let (lo, hi) = (k[0], k[11]);
++        h.extend_from_within(1..);
++        *k = [lo; 3].into_iter().chain((1..8).flat_map(|i| [lo + (hi - lo) * f64::from(i) / 8.0; 2])).chain([hi; 3]).collect();
++        assert!(super::source_band::source_rim_bounds(&twice, face).is_none());
++    }
++
++    #[test]
++    fn source_rims_refuse_a_different_axis_with_the_same_seam_vertex() {
++        let (mut record, face) = trim_source();
++        let (_, h) = bottom_rim_form(&mut record, face);
++        let [_, y0, z0, w0] = h[0];
++        for p in &mut h[1..8] {
++            let scale = p[3] / w0;
++            let old_y = p[1];
++            p[1] = y0 * scale - (p[2] - z0 * scale);
++            p[2] = z0 * scale + (old_y - y0 * scale);
++        }
++        assert!(super::source_band::seamed_loop(&record, face).is_some());
++        assert!(super::source_band::source_rim_bounds(&record, face).is_none());
+     }
+ 
+     fn rel(a: f64, b: f64) -> f64 {
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -1,9 +1,18 @@
+-//! Source carrier and seam premises; not a whole trim certificate or supported cut route.
++//! Private source carrier and boundary proofs, not a supported cut route.
+ 
+ use solidcore_record::brep::{Face, Surface};
+ 
++mod rim;
+ mod trim;
+ pub(super) use trim::seamed_loop;
++
++/// Bounds for the two physical rims in axial parameter order, separate from the seam join bound.
++///
++/// Requires a structurally validated record with trusted native shell-use orientations.
++/// Relative incidence checks cannot determine a raw record's global material orientation.
++pub(super) fn source_rim_bounds(record: &solidcore_record::brep::Brep, face: u32) -> Option<[f64; 2]> {
++    rim::bounds(record, face)
++}
+ 
+ #[derive(Debug)]
+ pub(super) struct Carrier {
+@@ -93,17 +102,7 @@
+     let mut radial_error: f64 = 0.0;
+     for a in [0, 2, 4, 6] {
+         let [(p0, w0), (p1, w1), (p2, w2)] = [planar[a], planar[a + 1], planar[a + 2]];
+-        // The three Bernstein coefficients of det(P, P') have the signs of these
+-        // determinants. The rational denominator is positive and cancels from the sign.
+-        if [det(p0, p1)?.sign()?, det(p0, p2)?.sign()?, det(p1, p2)?.sign()?] != [sign; 3] {
+-            return None;
+-        }
+-        // The span stays strictly in P1's open half-plane by the convex hull property,
+-        // so its strictly directed angular increment has magnitude < π. Four such
+-        // continuous spans with exact projected closure have winding exactly ±1.
+-        if !(dot(p0, p1)?.lo > 0.0 && dot(p1, p1)?.lo > 0.0 && dot(p2, p1)?.lo > 0.0) {
+-            return None;
+-        }
++        check_turn([p0, p1, p2], sign)?;
+         let defect = |a, b, wa: I, wb: I| dot(a, b)?.sub(radius_sq.mul(wa)?.mul(wb)?);
+         // Coefficients of P·P − radius² W², in the degree-four Bernstein basis.
+         let middle = defect(p0, p2, w0, w2)?.add(I::point(2.0).mul(defect(p1, p1, w1, w1)?)?)?.div_pos(I::point(3.0))?;
+@@ -126,6 +125,18 @@
+ fn quadratic_domain(knots: &[f64]) -> Option<[f64; 2]> {
+     let &[a, a1, a2, b, b1, c, c1, d, d1, e, e1, e2] = knots else { return None };
+     (a.is_finite() && e.is_finite() && a < b && b < c && c < d && d < e && [a1, a2, b1, c1, d1, e1, e2] == [a, a, b, c, d, e, e]).then_some([a, e])
++}
++
++/// For positive weights, certify strict angular travel of less than π in the given direction.
++fn check_turn([p0, p1, p2]: [[I; 2]; 3], sign: bool) -> Option<()> {
++    // The three Bernstein coefficients of det(P, P') have the signs of these
++    // determinants. The rational denominator is positive and cancels from the sign.
++    if [det(p0, p1)?.sign()?, det(p0, p2)?.sign()?, det(p1, p2)?.sign()?] != [sign; 3] {
++        return None;
++    }
++    // The span lies in P1's open half-plane by the convex hull property. Four such
++    // continuous spans with common handedness and exact closure have winding exactly ±1.
++    (dot(p0, p1)?.lo > 0.0 && dot(p1, p1)?.lo > 0.0 && dot(p2, p1)?.lo > 0.0).then_some(())
+ }
+ 
+ fn dot([a, b]: [I; 2], [c, d]: [I; 2]) -> Option<I> {
+--- a/crates/kernel/src/splitface/source_band/trim.rs
++++ b/crates/kernel/src/splitface/source_band/trim.rs
+@@ -1,18 +1,29 @@
+-//! One-loop routing and the affine seam. Physical rim interiors still need a separate proof.
++//! One-loop routing and the affine seam. Physical rim interiors are checked separately.
+ 
+ use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, OrientedFace, Shell, Surface};
+ 
+-use super::{I, carrier, det, quadratic_domain, span_bounds};
++use super::{Carrier, I, carrier, det, quadratic_domain, span_bounds};
+ 
+ pub(in crate::splitface) struct SeamedLoop {
+     /// True when material is toward the cylinder axis; false for a bore.
+     pub(in crate::splitface) material_inside: bool,
+     /// Conservative distance bound for the seam and its joins (mm), not the rims' interiors.
+     pub(in crate::splitface) seam_error: f64,
++    pub(super) carrier: Carrier,
++    pub(super) rims: [RimUse; 2],
++}
++
++pub(super) struct RimUse {
++    pub(super) edge: u32,
++    /// Angular endpoints of the affine pcurve, in increasing edge parameter order.
++    pub(super) angular: [f64; 2],
+ }
+ 
+ /// Verify CCW routing in the natural chart, shell incidence, and both lifts of the same
+ /// affine physical seam. Small seam-to-rim joins are bounded, not closed in UV by fiat.
++///
++/// Requires a structurally validated record with trusted native shell-use orientations.
++/// Relative incidence checks cannot detect a globally flipped shell in a raw B-rep.
+ pub(in crate::splitface) fn seamed_loop(record: &Brep, face_id: u32) -> Option<SeamedLoop> {
+     let face = record.faces.get(face_id as usize)?;
+     let carrier = carrier(face, record.tolerance)?;
+@@ -122,7 +133,13 @@
+         }
+     }
+     let [lo, hi] = if carrier.axial[0][1] < carrier.axial[1][0] { carrier.axial } else { [carrier.axial[1], carrier.axial[0]] };
+-    (I::point(seam_error).mul(I::point(2.0))?.hi < I::point(hi[0]).sub(I::point(lo[1]))?.lo).then_some(SeamedLoop { material_inside, seam_error })
++    let rims = [BOTTOM, TOP].map(|side| RimUse { edge: at(side).edge, angular: routes[position(side)].points.map(|p| p[0]) });
++    (I::point(seam_error).mul(I::point(2.0))?.hi < I::point(hi[0]).sub(I::point(lo[1]))?.lo).then_some(SeamedLoop {
++        material_inside,
++        seam_error,
++        carrier,
++        rims,
++    })
+ }
+ 
+ const LEFT: usize = 0;
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/rim.rs
+@@ -0,0 +1,137 @@
++//! Complete agreement of the two routed rational rims with their affine pcurve lifts.
++
++use solidcore_record::brep::{Brep, Curve, Surface};
++
++use super::{I, check_turn, quadratic_domain, trim::seamed_loop};
++
++type H = [f64; 4];
++
++pub(super) fn bounds(record: &Brep, face_id: u32) -> Option<[f64; 2]> {
++    let seam = seamed_loop(record, face_id)?;
++    let face = record.faces.get(face_id as usize)?;
++    let Surface::Cylinder { frame, radius } = &face.surface else { return None };
++    let Surface::RationalSpline { u_knots, homogeneous, .. } = face.parameters() else { return None };
++    let u_breaks = breaks(u_knots)?;
++    let i = (seam.carrier.axis + 1) % 3;
++    let j = (seam.carrier.axis + 2) % 3;
++    let radial = |p: H| {
++        let local = |d: usize| I::point(p[d]).sub(I::point(frame.origin[d]).mul(I::point(p[3]))?);
++        Some([local(i)?, local(j)?])
++    };
++    let mut errors = [0.0; 2];
++    for (height, rim) in seam.rims.into_iter().enumerate() {
++        let edge = record.edges.get(rim.edge as usize)?;
++        let Curve::RationalSpline { knots, homogeneous: points } = edge.parameters() else { return None };
++        if quadratic_domain(knots)? != edge.interval {
++            return None;
++        }
++        let mut t_breaks = breaks(knots)?;
++        let mut physical: [H; 9] = points.as_slice().try_into().ok()?;
++        // Prove physical closure, rather than inferring it from a common topological vertex.
++        if physical[0] != physical[8] {
++            return None;
++        }
++        if rim.angular[0] > rim.angular[1] {
++            // Normalize both sequences to increasing chart angle, not edge parameter.
++            physical.reverse();
++            t_breaks.reverse();
++        }
++        let carrier: [H; 9] = std::array::from_fn(|row| homogeneous[row][height]);
++        let mut paired_error: f64 = 0.0;
++        let mut rate: f64 = 0.0;
++        for span in 0..4 {
++            let offset = span * 2;
++            let [a, b, c] = [physical[offset], physical[offset + 1], physical[offset + 2]];
++            check_turn([radial(a)?, radial(b)?, radial(c)?], seam.carrier.sweep_ccw)?;
++            let chart = [carrier[offset], carrier[offset + 1], carrier[offset + 2]];
++            paired_error = paired_error.max(coincident_span_error(chart, [a, b, c])?);
++            rate = rate.max(l1_rate(chart, I::point(u_breaks[span + 1]).sub(I::point(u_breaks[span]))?)?);
++        }
++        // The matched spans define an exact piecewise-affine warp from each active edge
++        // knot to its paired carrier knot. The actual pcurve angle minus warped angle is
++        // affine between successive edge knots; its maximum is bounded at the nodes.
++        let shift = angular_shift(edge.interval, rim.angular, t_breaks, u_breaks)?;
++        // The carrier is continuous across its four spans. A uniform Lipschitz bound
++        // applies across the union, including both cells at an uncertain preimage.
++        // This does not assume the actual lift and the warp evaluate the same cell.
++        let error = I::point(paired_error).add(I::point(rate).mul(I::point(shift))?)?.hi;
++        // Anchor the physical lift to the same seam branch: the pointwise comparison is
++        // tighter than the carrier's distance to the axis (no antipodal/axis ambiguity).
++        let radius_floor = I::point(*radius).sub(I::point(seam.carrier.radial_error))?.lo;
++        if !(error < edge.tolerance && error < record.tolerance && error < radius_floor) {
++            return None;
++        }
++        errors[height] = error;
++    }
++    Some(errors)
++}
++
++fn breaks(knots: &[f64]) -> Option<[f64; 5]> {
++    let &[a, _, _, b, _, c, _, d, _, e, _, _] = knots else { return None };
++    Some([a, b, c, d, e])
++}
++
++fn angular_shift([lo, hi]: [f64; 2], [start, end]: [f64; 2], edge: [f64; 5], chart: [f64; 5]) -> Option<f64> {
++    let t_min = I::point(lo);
++    let width = I::point(hi).sub(t_min)?;
++    let start = I::point(start);
++    let travel = I::point(end).sub(start)?;
++    let mut error: f64 = 0.0;
++    for (t, u) in edge.into_iter().zip(chart) {
++        let fraction = I::point(t).sub(t_min)?.div_pos(width)?;
++        let actual = start.add(fraction.mul(travel)?)?;
++        error = error.max(actual.sub(I::point(u))?.abs_upper());
++    }
++    Some(error)
++}
++
++fn min_weight(span: [H; 3]) -> I {
++    I::point(span[0][3].min(span[1][3]).min(span[2][3]))
++}
++
++/// Rational curve separation at the same normalized Bézier parameter. The cross-multiplied
++/// numerator is quartic: coefficients of B_i^2 B_j^2 are C(2,i) C(2,j) / C(4,i+j).
++fn coincident_span_error(chart: [H; 3], edge: [H; 3]) -> Option<f64> {
++    const QUAD: [f64; 3] = [1.0, 2.0, 1.0];
++    const QUARTIC: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
++    let denominator = min_weight(chart).mul(min_weight(edge))?;
++    let mut l1 = I::point(0.0);
++    for d in 0..3 {
++        let mut numerator = [I::point(0.0); 5];
++        for (i, p) in chart.iter().enumerate() {
++            for (j, q) in edge.iter().enumerate() {
++                let term = I::point(p[d]).mul(I::point(q[3]))?.sub(I::point(q[d]).mul(I::point(p[3]))?)?;
++                numerator[i + j] = numerator[i + j].add(term.mul(I::point(QUAD[i] * QUAD[j]))?)?;
++            }
++        }
++        let mut sup: f64 = 0.0;
++        for (sum, divisor) in numerator.into_iter().zip(QUARTIC) {
++            sup = sup.max(sum.div_pos(I::point(divisor))?.abs_upper());
++        }
++        l1 = l1.add(I::point(sup).div_pos(denominator)?)?;
++    }
++    Some(l1.hi)
++}
++
++/// L1 speed in the original carrier knot coordinate. For N/W, use |N'|/W +
++/// |N|·|W'|/W². The homogeneous derivative is linear, with coefficients
++/// 2·(p[i+1]−p[i]) / knot_width.
++fn l1_rate(span: [H; 3], width: I) -> Option<f64> {
++    let derivative = |d: usize| {
++        let mut sup: f64 = 0.0;
++        for [a, b] in [[span[0], span[1]], [span[1], span[2]]] {
++            let coeff = I::point(b[d]).sub(I::point(a[d]))?.mul(I::point(2.0))?.div_pos(width)?;
++            sup = sup.max(coeff.abs_upper());
++        }
++        Some(I::point(sup))
++    };
++    let w = min_weight(span);
++    let w_sq = w.mul(w)?;
++    let dw = derivative(3)?;
++    let mut speed = I::point(0.0);
++    for d in 0..3 {
++        let n = I::point(span[0][d].abs().max(span[1][d].abs()).max(span[2][d].abs()));
++        speed = speed.add(derivative(d)?.div_pos(w)?)?.add(n.mul(dw)?.div_pos(w_sq)?)?;
++    }
++    Some(speed.hi)
++}

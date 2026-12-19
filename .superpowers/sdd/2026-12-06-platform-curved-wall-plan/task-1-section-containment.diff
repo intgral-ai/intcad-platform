@@ -1,0 +1,324 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -952,12 +952,17 @@
+         assert!(super::source_band::source_rim_bounds(&record, face).is_none());
+     }
+ 
+-    fn generated_section_records() -> Vec<(brep::Brep, usize)> {
++    fn section_fixture() -> (Body, usize, Vec<Body>) {
+         let cylinder = cylinder(Vec3::ZERO, Vec3::Z, 12.0, 20.0).unwrap();
+         let side = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+         let stock = box_solid(Vec3::new(-2.0, -16.0, 7.0), Vec3::new(2.0, -9.0, 10.0)).unwrap();
+         let parts = split_body(&stock, &SplitTool::Face { body: &cylinder, face: side }).unwrap();
+         assert_eq!(parts.len(), 2);
++        (cylinder, side, parts)
++    }
++
++    fn generated_section_records() -> Vec<(brep::Brep, usize)> {
++        let (_, _, parts) = section_fixture();
+         parts
+             .into_iter()
+             .map(|part| {
+@@ -1001,6 +1006,112 @@
+         let shifted = knots[4] + (knots[7] - knots[4]) / 4.0;
+         knots[4..7].fill(shifted); // Same geometric pcurve locus, wrong timing against the edge.
+         assert!(super::source_band::generated::lift_bound(face, &changed, edge, record.tolerance).is_none());
++    }
++
++    #[test]
++    fn section_atlas_pairs_both_native_orders_with_shifted_axis() {
++        let (source, side, parts) = section_fixture();
++        let source = source.record();
++        let mut angular_axes = [false; 2];
++        for part in parts {
++            let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++            let generated = part.record();
++            let pair = super::source_band::atlas::pair(source, side as u32, generated, f as u32).expect("selected-source atlas");
++            assert_eq!(pair.world_axis, 2);
++            angular_axes[pair.generated.angular_axis] = true;
++            assert_ne!(pair.source.reference_heights[0], pair.generated.reference_heights[0], "native form shifts the axial origin");
++            assert_eq!(pair.source.angular_axis, 0);
++            assert_eq!(pair.source.natural_outward, pair.generated.natural_outward ^ (pair.generated.angular_axis == 1));
++            for chart in [pair.source, pair.generated] {
++                assert!(chart.angular_knots.windows(2).all(|w| w[0] < w[1]));
++                assert!(chart.axial_knots[0] < chart.axial_knots[1]);
++                assert!(chart.carrier_error < source.tolerance);
++                assert!(chart.height_error < source.tolerance);
++            }
++            assert!(
++                [pair.source_seam_error, pair.source_rim_errors[0], pair.source_rim_errors[1], pair.pair_error]
++                    .iter()
++                    .all(|&r| r < source.tolerance.min(generated.tolerance))
++            );
++        }
++        assert_eq!(angular_axes, [true, true]);
++    }
++
++    #[test]
++    fn section_atlas_refuses_wrong_radius_and_cyclic_phase() {
++        let (target, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++        let mut generated = part.record().clone();
++        let mut wrong_radius = generated.clone();
++        let Surface::Cylinder { radius, .. } = &mut wrong_radius.faces[f].surface else { unreachable!() };
++        *radius += 1.0;
++        assert!(super::source_band::atlas::pair(target.record(), side as u32, &wrong_radius, f as u32).is_none());
++        let Surface::RationalSpline { homogeneous, .. } = generated.faces[f].nurbs.as_mut().unwrap() else { unreachable!() };
++        // The same labelled circle, but the stored angular form starts a quarter-turn away.
++        let rotate = |points: &mut Vec<Vec<[f64; 4]>>| {
++            points.pop();
++            points.rotate_left(2);
++            points.push(points[0].clone());
++        };
++        if homogeneous.len() == 9 {
++            rotate(homogeneous);
++        } else {
++            for row in homogeneous {
++                row.pop();
++                row.rotate_left(2);
++                row.push(row[0]);
++            }
++        }
++        generated.validate_built().unwrap();
++        assert!(super::source_band::atlas::pair(target.record(), side as u32, &generated, f as u32).is_none());
++    }
++
++    #[test]
++    fn section_atlas_requires_actual_selected_rim_interiors() {
++        let (target, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++        let mut source = target.record().clone();
++        bottom_rim_form(&mut source, side as u32).1[1][2] += 1.0;
++        assert!(super::source_band::seamed_loop(&source, side as u32).is_some());
++        assert!(super::source_band::atlas::pair(&source, side as u32, part.record(), f as u32).is_none());
++    }
++
++    #[test]
++    fn section_atlas_pairs_different_raw_knot_positions() {
++        let (source, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++        let mut record = part.record().clone();
++        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = record.faces[f].nurbs.as_mut().unwrap() else { unreachable!() };
++        let knots = if homogeneous.len() == 9 { u_knots } else { v_knots };
++        let moved = knots[3] + (knots[5] - knots[3]) / 8.0;
++        knots[3..5].fill(moved); // Same Bézier cells, now with a different raw parameter interval.
++        let pair = super::source_band::atlas::pair(source.record(), side as u32, &record, f as u32).expect("exact cell-wise normalization");
++        assert_ne!(pair.source.angular_knots[1], moved);
++        assert_eq!(pair.generated.angular_knots[1], moved);
++        assert!(pair.pair_error < source.record().tolerance);
++    }
++
++    #[test]
++    fn section_atlas_checks_same_circle_and_seam_with_incompatible_cell_timing() {
++        let (source, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let f = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++        let mut record = part.record().clone();
++        let Surface::RationalSpline { homogeneous, .. } = record.faces[f].nurbs.as_mut().unwrap() else { unreachable!() };
++        let angular_u = homogeneous.len() == 9;
++        // Geometric progression within each of two quadratic spans is a fractional-linear
++        // change of parameter: same circular loci, endpoints and seam, but wrong cell timing.
++        for (angle, scale) in [(1, 2.0), (2, 4.0), (3, 2.0)] {
++            for axial in 0..2 {
++                let p = if angular_u { &mut homogeneous[angle][axial] } else { &mut homogeneous[axial][angle] };
++                *p = p.map(|x| x * scale);
++            }
++        }
++        record.validate_built().unwrap();
++        assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, f as u32).is_none());
+     }
+ 
+     fn rel(a: f64, b: f64) -> f64 {
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -2,6 +2,7 @@
+ 
+ use solidcore_record::brep::{Face, Surface};
+ 
++pub(super) mod atlas;
+ pub(super) mod generated;
+ mod rim;
+ mod trim;
+@@ -28,6 +29,12 @@
+ /// Prove a full-turn ruled carrier, restricted to a world-aligned cylinder axis and four
+ /// quadratic Bézier spans. No topological or material-side claims are made here.
+ pub(super) fn carrier(face: &Face, budget: f64) -> Option<Carrier> {
++    carrier_over(face, face.domain, budget)
++}
++
++// For a generated face the atlas proof works on the form's full knot box, not its
++// modeled trim domain. The source entry above still requires its original face domain.
++fn carrier_over(face: &Face, domain: [[f64; 2]; 2], budget: f64) -> Option<Carrier> {
+     let Surface::Cylinder { frame, radius } = &face.surface else { return None };
+     let Surface::RationalSpline { u_knots, v_knots, homogeneous } = face.nurbs.as_ref()? else { return None };
+     if !(*radius > 0.0 && radius.is_finite() && budget > 0.0 && budget.is_finite())
+@@ -52,9 +59,9 @@
+         return None;
+     }
+ 
+-    let angular_u = span_bounds(u_knots, v_knots, face.domain).is_some();
++    let angular_u = span_bounds(u_knots, v_knots, domain).is_some();
+     if !angular_u {
+-        span_bounds(v_knots, u_knots, [face.domain[1], face.domain[0]])?;
++        span_bounds(v_knots, u_knots, [domain[1], domain[0]])?;
+     }
+     let (rows, cols) = if angular_u { (9, 2) } else { (2, 9) };
+     if homogeneous.len() != rows || homogeneous.iter().any(|row| row.len() != cols) {
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/atlas.rs
+@@ -0,0 +1,141 @@
++//! A selected-source association, not a certificate about the generated trim.
++
++use solidcore_record::brep::{Brep, Face, Surface};
++
++use super::{Carrier, I, carrier_over, quadratic_domain, rim, source_rim_bounds, span_bounds, trim::seamed_loop};
++
++pub(in crate::splitface) struct AtlasPair {
++    pub(in crate::splitface) source: Chart,
++    pub(in crate::splitface) generated: Chart,
++    pub(in crate::splitface) world_axis: usize,
++    /// Upper bound in mm at a common normalized angle and nominal world height (where both
++    /// affine height maps have that height). Not a bound on either trim's clearance.
++    pub(in crate::splitface) pair_error: f64,
++    pub(in crate::splitface) source_seam_error: f64,
++    pub(in crate::splitface) source_rim_errors: [f64; 2],
++}
++
++pub(in crate::splitface) struct Chart {
++    pub(in crate::splitface) angular_axis: usize,
++    /// Raw knots corresponding, in order, to canonical angles 0, 1, 2, 3, 4.
++    /// Here angle is a continuous chart coordinate in span units, not measured radians.
++    pub(in crate::splitface) angular_knots: [f64; 5],
++    pub(in crate::splitface) axial_knots: [f64; 2],
++    /// Enclosures of the nominal world heights at each axial knot. Interpolate these
++    /// exact reference heights affinely; `height_error` covers the actual carrier height.
++    pub(in crate::splitface) reference_heights: [[f64; 2]; 2],
++    pub(in crate::splitface) height_error: f64,
++    /// Radial sense of the raw UV normal; not the shell's material side.
++    pub(in crate::splitface) natural_outward: bool,
++    pub(in crate::splitface) carrier_error: f64,
++}
++
++/// Requires trusted outward native shell orientation (structural validation is not
++/// orientation validation). The source must be the actual selected, fully proved band.
++/// The generated trim has not been proved simple or assigned a branch by this function.
++pub(in crate::splitface) fn pair(source: &Brep, source_id: u32, generated: &Brep, generated_id: u32) -> Option<AtlasPair> {
++    source.validate_built().ok()?;
++    generated.validate_built().ok()?;
++    let seam = seamed_loop(source, source_id)?;
++    let source_rim_errors = source_rim_bounds(source, source_id)?;
++    let source_face = source.faces.get(source_id as usize)?;
++    let generated_face = generated.faces.get(generated_id as usize)?;
++    let Surface::Cylinder { frame: a, radius: ra } = &source_face.surface else { return None };
++    let Surface::Cylinder { frame: b, radius: rb } = &generated_face.surface else { return None };
++    let world_axis = seam.carrier.axis;
++    // Compare the nominal cylinders exactly, ignoring only origin displacement along
++    // their proved common world axis. Labels alone cannot identify the stored chart.
++    if ra != rb || a.x_axis != b.x_axis || a.y_axis != b.y_axis || (0..3).any(|i| i != world_axis && a.origin[i] != b.origin[i]) {
++        return None;
++    }
++    let source_layout = Layout::of(source_face)?;
++    let generated_layout = Layout::of(generated_face)?;
++    let generated_carrier = carrier_over(generated_face, generated_layout.domain(), generated.tolerance)?;
++    if generated_carrier.axis != world_axis || generated_carrier.sweep_ccw != seam.carrier.sweep_ccw {
++        return None;
++    }
++    let (source_chart, source_points) = source_layout.chart(&seam.carrier)?;
++    let (generated_chart, generated_points) = generated_layout.chart(&generated_carrier)?;
++    // The common angular coordinate is piecewise affine in each raw chart, mapping
++    // paired knots exactly to the same integer. Its root is the proved source seam;
++    // compare the generated net as stored, never rotating to a nearest cyclic match.
++    // This is an exact repartition in the chosen coordinate, even when the raw knot
++    // positions differ. All four closed cells are checked with the same local fraction.
++    let mut planar_error: f64 = 0.0;
++    for start in [0, 2, 4, 6] {
++        let a = std::array::from_fn(|i| source_points[start + i]);
++        let b = std::array::from_fn(|i| generated_points[start + i]);
++        planar_error = planar_error.max(rim::coincident_span_error(a, b)?);
++    }
++    let pair_error = I::point(planar_error).add(I::point(source_chart.height_error))?.add(I::point(generated_chart.height_error))?.hi;
++    let radius_floor = I::point(*ra).sub(I::point(source_chart.carrier_error.max(generated_chart.carrier_error)))?.lo;
++    if !(pair_error < source.tolerance.min(generated.tolerance) && pair_error < radius_floor) {
++        return None;
++    }
++    Some(AtlasPair {
++        source: source_chart,
++        generated: generated_chart,
++        world_axis,
++        pair_error,
++        source_seam_error: seam.seam_error,
++        source_rim_errors,
++    })
++}
++
++struct Layout<'a> {
++    angular_axis: usize,
++    angular_knots: [f64; 5],
++    axial_knots: [f64; 2],
++    net: &'a [Vec<[f64; 4]>],
++}
++
++impl<'a> Layout<'a> {
++    fn of(face: &'a Face) -> Option<Self> {
++        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = face.parameters() else { return None };
++        let parse = |angular: &[f64], axial: &[f64], angular_axis| {
++            let &[a, _, _, b, _, c, _, d, _, e, _, _] = angular else { return None };
++            let &[s, _, t, _] = axial else { return None };
++            span_bounds(angular, axial, [quadratic_domain(angular)?, [s, t]])?;
++            Some(Self { angular_axis, angular_knots: [a, b, c, d, e], axial_knots: [s, t], net: homogeneous.as_slice() })
++        };
++        parse(u_knots, v_knots, 0).or_else(|| parse(v_knots, u_knots, 1))
++    }
++
++    fn domain(&self) -> [[f64; 2]; 2] {
++        let angular = [self.angular_knots[0], self.angular_knots[4]];
++        if self.angular_axis == 0 { [angular, self.axial_knots] } else { [self.axial_knots, angular] }
++    }
++
++    // `carrier` proves the net shape, ruled structure and positive weights for this layout.
++    fn chart(&self, carrier: &Carrier) -> Option<(Chart, [[f64; 4]; 9])> {
++        let h = |a: usize, b: usize| if self.angular_axis == 0 { self.net[a][b] } else { self.net[b][a] };
++        let reference = |end| {
++            let p = h(0, end);
++            I::point(p[carrier.axis]).div_pos(I::point(p[3]))
++        };
++        let reference = [reference(0)?, reference(1)?];
++        let mut height_error: f64 = 0.0;
++        for (r, [lo, hi]) in reference.into_iter().zip(carrier.axial) {
++            height_error = height_error.max(I { lo, hi }.sub(r)?.abs_upper());
++        }
++        // Weights are identical across each axial pair, so at a fixed angle the
++        // two end errors blend affinely along the generator, without enlargement.
++        let axial_increases = carrier.axial[0][1] < carrier.axial[1][0];
++        let natural_outward = (carrier.sweep_ccw == axial_increases) == (self.angular_axis == 0);
++        let chart = Chart {
++            angular_axis: self.angular_axis,
++            angular_knots: self.angular_knots,
++            axial_knots: self.axial_knots,
++            reference_heights: reference.map(|x| [x.lo, x.hi]),
++            height_error,
++            natural_outward,
++            carrier_error: carrier.radial_error,
++        };
++        let projected = std::array::from_fn(|i| {
++            let mut p = h(i, 0);
++            p[carrier.axis] = 0.0;
++            p
++        });
++        Some((chart, projected))
++    }
++}
+--- a/crates/kernel/src/splitface/source_band/rim.rs
++++ b/crates/kernel/src/splitface/source_band/rim.rs
+@@ -91,7 +91,7 @@
+ 
+ /// Rational curve separation at the same normalized Bézier parameter. The cross-multiplied
+ /// numerator is quartic: coefficients of B_i^2 B_j^2 are C(2,i) C(2,j) / C(4,i+j).
+-fn coincident_span_error(chart: [H; 3], edge: [H; 3]) -> Option<f64> {
++pub(super) fn coincident_span_error(chart: [H; 3], edge: [H; 3]) -> Option<f64> {
+     const QUAD: [f64; 3] = [1.0, 2.0, 1.0];
+     const QUARTIC: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+     let denominator = min_weight(chart).mul(min_weight(edge))?;

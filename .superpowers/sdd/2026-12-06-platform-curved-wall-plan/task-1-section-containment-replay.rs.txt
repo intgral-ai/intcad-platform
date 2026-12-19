@@ -1,0 +1,34 @@
+    #[test]
+    fn section_atlas_replay_private_association() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SECTION_ATLAS_REPLAY").unwrap());
+        let mut count = 0;
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let source: brep::Brep = serde_json::from_value(capture["tube_record"].clone()).unwrap();
+            let selected = &capture["selected_face"];
+            let source_id = selected["index"].as_u64().unwrap() as u32;
+            let recorded_source: brep::Face = serde_json::from_value(selected["face"].clone()).unwrap();
+            assert_eq!(serde_json::to_string(&source.faces[source_id as usize]).unwrap(), serde_json::to_string(&recorded_source).unwrap());
+            for (id, data) in selected["edge_parameters"].as_object().unwrap() {
+                let form: brep::Curve = serde_json::from_value(data.clone()).unwrap();
+                let edge = &source.edges[id.parse::<usize>().unwrap()];
+                assert_eq!(serde_json::to_string(edge.parameters()).unwrap(), serde_json::to_string(&form).unwrap());
+            }
+            for part in capture["split_parts"].as_array().unwrap() {
+                let generated: brep::Brep = serde_json::from_value(part["record"].clone()).unwrap();
+                for section in part["generated_sections"].as_array().unwrap() {
+                    let id = section["index"].as_u64().unwrap() as u32;
+                    let recorded_section: brep::Face = serde_json::from_value(section["face"].clone()).unwrap();
+                    assert_eq!(serde_json::to_string(&generated.faces[id as usize]).unwrap(), serde_json::to_string(&recorded_section).unwrap());
+                    let pair = super::source_band::atlas::pair(&source, source_id, &generated, id).expect("paired atlases, not trim containment");
+                    eprintln!(
+                        "{name} part={} F{source_id}->F{id}: generated_axis={} pair_mm={:?}",
+                        part["index"], pair.generated.angular_axis, pair.pair_error
+                    );
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 6);
+    }
+

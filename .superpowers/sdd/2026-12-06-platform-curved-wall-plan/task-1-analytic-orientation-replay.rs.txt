@@ -1,0 +1,16 @@
+    #[test]
+    fn tube_orientation_replays_exact_private_capture_records() {
+        use super::source_band::orientation::{TubeOrientationError, tube_outward};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("ORIENTATION_REPLAY").unwrap());
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let tube: brep::Brep = serde_json::from_value(capture["tube_record"].clone()).unwrap();
+            let inverted = reverse_orientation(&tube);
+            assert!(solidcraft_smlib::Brep::from_record(&inverted, true).unwrap().is_manifold_solid().unwrap());
+            assert_eq!(tube_outward(&tube), Ok(()), "{name}");
+            assert_eq!(tube_outward(&inverted), Err(TubeOrientationError::Inward), "{name}");
+            eprintln!("{name}: corrected shell accepted, canonical inversion rejected on sign");
+        }
+    }
+

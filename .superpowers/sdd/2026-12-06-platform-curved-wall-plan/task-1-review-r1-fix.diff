@@ -1,0 +1,98 @@
+--- a/crates/doc/src/eval.rs
++++ b/crates/doc/src/eval.rs
+@@ -5225,7 +5225,7 @@
+                 Some(p) => height_at(&tst, object_face(&tst, from_name, p.0, Some(n)), &ss.plane, centre, p.0),
+                 None => 0.0,
+             };
+-            let d = match extent.to {
++            let (d, to_offset) = match extent.to {
+                 Some(p) => {
+                     let off = match &extent.to_offset {
+                         Some(e) => val(vals, e, Kind::Length)?,
+@@ -5238,10 +5238,10 @@
+                     if (to - start).abs() < 1e-9 {
+                         return Err(DocError::Invalid("the To object is where the extrude starts".into()));
+                     }
+-                    to - start
++                    (to - start, off)
+                 }
+-                None if extent.through_all => through_all_distance(st, &ss.plane, &crate::plain(targets))?,
+-                None => val(vals, &extent.distance, Kind::Length)?,
++                None if extent.through_all => (through_all_distance(st, &ss.plane, &crate::plain(targets))?, 0.0),
++                None => (val(vals, &extent.distance, Kind::Length)?, 0.0),
+             };
+             if let Some(tp) = &extent.taper {
+                 let taper = val(vals, tp, Kind::Angle)?;
+@@ -5314,14 +5314,12 @@
+             let (a, b) = extent_sides(vals, extent, d, direction)?;
+             // A negative distance flips the side.
+             let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
++            // A resolved To gives a signed one-sided reach unless a second distance is set.
+             // The legacy curved trim uses the whole body, not the selected face's trim.
+-            // Do not use it for a straight Cut to a cylindrical face with inner loops.
+             if *operation == Operation::Cut
+                 && thin.is_none()
+-                && !extent.through_all
+-                && extent.direction != crate::Direction::Symmetric
+                 && extent.distance2.is_none()
+-                && extent.to_offset.is_none()
++                && to_offset == 0.0
+                 && let Some((bi, fi)) = to_face
+                 && let Some(target) = tst.bodies.get(bi)
+                 && let Some(face) = target.body.record().faces.get(fi)
+@@ -5332,7 +5330,7 @@
+                 && !tst.sheets.iter().any(|sheet| sheet.body == target.name)
+             {
+                 return Err(DocError::Invalid(
+-                    "cannot cut to a cylindrical face with inner trim loops; select an unperforated face or use a fixed cut distance".into(),
++                    "cuts to cylindrical faces with multiple trim loops are not supported; select a different face or use a fixed cut distance".into(),
+                 ));
+             }
+             // To a curved (or slanted) face: run right through the target body, then keep what
+--- a/crates/engine/src/extent_tests.rs
++++ b/crates/engine/src/extent_tests.rs
+@@ -301,16 +301,32 @@
+     // the pocket, not on the bounded face. The selected point is outside the hole.
+     assert_eq!(tube.body.classify_point(Vec3::new(0.0, -18.0, 10.0)).unwrap(), PointClass::Outside);
+ 
+-    let before = measure_mass(&tube.body).unwrap();
+-    assert_eq!(before.measured_by, "smlib");
+-    assert!(before.volume.is_finite() && before.volume > 0.0);
+-    let result = s.execute("solid.extrude", &json!({"sketch": "Window", "to": to, "operation": "cut"}));
+-    let after = measure_mass(&s.model.state().body("Tube").unwrap().body).unwrap();
+-    assert_eq!(after.measured_by, "smlib");
+-    assert!(
+-        result.is_err() && after.volume == before.volume,
+-        "a cut crossing the selected cylindrical face's hole must refuse without changing the target: {result:?}; volume {} -> {}",
+-        before.volume,
+-        after.volume
+-    );
++    let mut failures = Vec::new();
++    // Each variant must refuse for the same trim reason, not an unrelated
++    // validation error. Start with the same geometry and no prior Cut attempt.
++    for (variant, extra) in [
++        ("plain To", None),
++        ("symmetric flag", Some(("direction", json!("symmetric")))),
++        ("through-all flag", Some(("through_all", json!(true)))),
++        ("explicit zero offset", Some(("to_offset", json!(0)))),
++        ("zero-valued offset expression", Some(("to_offset", json!("2 mm - 2 mm")))),
++    ] {
++        let mut s = Session::new(s.doc.as_ref().clone());
++        let before = measure_mass(&s.model.state().body("Tube").unwrap().body).unwrap();
++        assert_eq!(before.measured_by, "smlib");
++        assert!(before.volume.is_finite() && before.volume > 0.0);
++        let mut args = json!({"sketch": "Window", "to": to, "operation": "cut"});
++        if let Some((key, value)) = extra {
++            args[key] = value;
++        }
++        let result = s.execute("solid.extrude", &args);
++        let after = measure_mass(&s.model.state().body("Tube").unwrap().body).unwrap();
++        assert_eq!(after.measured_by, "smlib");
++        if matches!(&result, Err(crate::EngineError::Other(reason)) if reason.contains("trim loops")) && after.volume == before.volume {
++            eprintln!("{variant}: trim-loop refusal and unchanged volume");
++        } else {
++            failures.push(format!("{variant}: {result:?}; volume {} -> {}", before.volume, after.volume));
++        }
++    }
++    assert!(failures.is_empty(), "expected trim-loop refusal without changing Tube:\n{}", failures.join("\n"));
+ }

@@ -1,0 +1,30 @@
+    #[test]
+    fn prism_orientation_replays_private_caps() {
+        use super::source_band::prism_orientation::{PrismOrientationError, prism_start_outward};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("ORIENTATION_REPLAY").unwrap());
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let capture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let prism: brep::Brep = serde_json::from_value(capture["prism_record"].clone()).unwrap();
+            let cap_indices = |r: &brep::Brep| {
+                let start_y = capture["start"][1].as_f64().unwrap();
+                let mut ids = [None; 2];
+                for (i, f) in r.faces.iter().enumerate() {
+                    if let Surface::Plane { origin, u_axis, v_axis } = f.parameters() {
+                        if u_axis[1] == 0.0 && v_axis[1] == 0.0 {
+                            assert!(ids[usize::from(origin[1] != start_y)].replace(i as u32).is_none());
+                        }
+                    }
+                }
+                ids.map(Option::unwrap)
+            };
+            let [start, far] = cap_indices(&prism);
+            assert_eq!(prism_start_outward(&prism, start, far), Ok(()), "{name}");
+            let inverted = reverse_orientation(&prism);
+            assert!(solidcraft_smlib::Brep::from_record(&inverted, true).unwrap().is_manifold_solid().unwrap());
+            let [s, f] = cap_indices(&inverted);
+            assert_eq!(prism_start_outward(&inverted, s, f), Err(PrismOrientationError::Inward), "{name}");
+            eprintln!("{name} original start F{start}, far F{far}: accepted; inversion rejected on sign");
+        }
+    }
+

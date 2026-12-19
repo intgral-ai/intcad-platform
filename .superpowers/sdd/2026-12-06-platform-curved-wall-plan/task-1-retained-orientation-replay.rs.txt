@@ -1,0 +1,45 @@
+    #[test]
+    fn retained_orientation_replays_exact_private_parts() {
+        use super::source_band::prism_orientation::{PrismOrientationError, retained_start_outward};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("ORIENTATION_REPLAY").unwrap());
+        let mut directions = Vec::new();
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let data: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            let prism: brep::Brep = serde_json::from_value(data["prism_record"].clone()).unwrap();
+            let start_y = data["start"][1].as_f64().unwrap();
+            let mut cap = [None; 2];
+            for (i, f) in prism.faces.iter().enumerate() {
+                if let Surface::Plane { origin, u_axis, v_axis } = f.parameters() {
+                    if u_axis[1] == 0.0 && v_axis[1] == 0.0 {
+                        assert!(cap[usize::from(origin[1] != start_y)].replace((i, origin[1])).is_none());
+                    }
+                }
+            }
+            let [(start_id, _), (far_id, far_y)] = cap.map(Option::unwrap);
+            let positive = far_y > start_y;
+            directions.push(positive);
+            let mut matched = 0;
+            for p in data["split_parts"].as_array().unwrap() {
+                let h = p["history"]["faces"].as_array().unwrap();
+                let matches =
+                    |f: &serde_json::Value, id| f["origins"].as_array().unwrap().iter().any(|o| o["Face"]["operand"] == 0 && o["Face"]["face"] == id);
+                let Some(start) = h.iter().position(|f| matches(f, start_id)) else { continue };
+                assert!(!h.iter().any(|f| matches(f, far_id)));
+                let mut generated = h.iter().enumerate().filter(|(_, f)| f["change"] == "Generated" && f["origins"].as_array().unwrap().is_empty());
+                let (section, _) = generated.next().unwrap();
+                assert!(generated.next().is_none());
+                let (start, section) = (start as u32, section as u32);
+                let record: brep::Brep = serde_json::from_value(p["record"].clone()).unwrap();
+                assert_eq!(retained_start_outward(&record, start, section, positive), Ok(()), "{name}");
+                let reversed = reverse_orientation(&record);
+                assert!(solidcraft_smlib::Brep::from_record(&reversed, true).unwrap().is_manifold_solid().unwrap());
+                assert_eq!(retained_start_outward(&reversed, start, section, positive), Err(PrismOrientationError::Inward), "{name}");
+                eprintln!("{name} retained cap F{start}, section F{section}, positive travel={positive}: accepted; inversion rejected on sign");
+                matched += 1;
+            }
+            assert_eq!(matched, 1);
+        }
+        assert_ne!(directions[0], directions[1]);
+    }
+

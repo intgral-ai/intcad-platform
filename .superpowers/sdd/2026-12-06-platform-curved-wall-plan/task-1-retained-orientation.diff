@@ -1,0 +1,416 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -1092,6 +1092,77 @@
+                 (part.record().clone(), i)
+             })
+             .collect()
++    }
++
++    fn retained_orientation_controls() -> Vec<(brep::Brep, u32, u32, bool)> {
++        let target = cylinder(Vec3::ZERO, Vec3::Z, 12.0, 20.0).unwrap();
++        let face = target.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
++        let stock = box_solid(Vec3::new(-2.0, -16.0, 7.0), Vec3::new(2.0, -9.0, 10.0)).unwrap();
++        let parts = split_body(&stock, &SplitTool::Face { body: &target, face }).unwrap();
++        assert_eq!(parts.len(), 2);
++        let original_caps =
++            [-16.0, -9.0].map(|y| {
++                stock.record().faces.iter().position(|f| {
++                matches!(f.parameters(), Surface::Plane { origin, u_axis, v_axis } if origin[1] == y && u_axis[1] == 0.0 && v_axis[1] == 0.0)
++            }).unwrap()
++            });
++        parts
++            .iter()
++            .map(|part| {
++                let h = part.history().unwrap();
++                let belongs = |cap| h.faces.iter().position(|f| f.origins.contains(&FaceOrigin::Face { operand: 0, face: cap }));
++                let (start, positive) = match original_caps.map(belongs) {
++                    [Some(start), None] => (start, true),
++                    [None, Some(start)] => (start, false),
++                    _ => unreachable!(),
++                };
++                let section = h.faces.iter().position(|f| f.origins.is_empty()).unwrap();
++                (part.record().clone(), start as u32, section as u32, positive)
++            })
++            .collect()
++    }
++
++    #[test]
++    fn retained_orientation_rejects_a_canonical_inversion_in_each_direction() {
++        use super::source_band::prism_orientation::{PrismOrientationError, retained_start_outward};
++
++        let controls = retained_orientation_controls();
++        assert_ne!(controls[0].3, controls[1].3);
++        for (record, start, section, positive) in controls {
++            assert_eq!(retained_start_outward(&record, start, section, positive), Ok(()));
++            let reversed = reverse_orientation(&record);
++            reversed.validate_built().unwrap();
++            assert!(solidcraft_smlib::Brep::from_record(&reversed, true).unwrap().is_manifold_solid().unwrap());
++            assert_eq!(retained_start_outward(&reversed, start, section, positive), Err(PrismOrientationError::Inward));
++        }
++    }
++
++    #[test]
++    fn retained_orientation_refuses_retiming_and_the_wrong_travel_direction() {
++        use super::source_band::prism_orientation::{PrismOrientationError, retained_start_outward};
++
++        for (mut record, start, section, positive) in retained_orientation_controls() {
++            assert_eq!(
++                retained_start_outward(&record, start, section, !positive),
++                Err(PrismOrientationError::Unsupported("section not strictly behind start"))
++            );
++            let [brep::Loop::Edges { edges }] = record.faces[section as usize].loops.as_mut_slice() else { unreachable!() };
++            let knots = edges
++                .iter_mut()
++                .find_map(|u| match &mut u.pcurve {
++                    brep::Curve2::Spline { points, knots } if points.len() == 13 => Some(knots),
++                    _ => None,
++                })
++                .unwrap();
++            let shifted = knots[4] + (knots[7] - knots[4]) / 4.0;
++            knots[4..7].fill(shifted);
++            record.validate_built().unwrap();
++            assert!(solidcraft_smlib::Brep::from_record(&record, true).unwrap().is_manifold_solid().unwrap());
++            assert_eq!(
++                retained_start_outward(&record, start, section, positive),
++                Err(PrismOrientationError::Unsupported("restricted generated section"))
++            );
++        }
+     }
+ 
+     #[test]
+--- a/crates/kernel/src/splitface/source_band/atlas.rs
++++ b/crates/kernel/src/splitface/source_band/atlas.rs
+@@ -89,6 +89,13 @@
+     net: &'a [Vec<[f64; 4]>],
+ }
+ 
++/// The generated chart on its own, without a source match or shell-side claim.
++pub(super) fn generated_chart(face: &Face, tolerance: f64) -> Option<(Chart, usize)> {
++    let layout = Layout::of(face)?;
++    let carrier = carrier_over(face, layout.domain(), tolerance)?;
++    Some((layout.chart(&carrier)?.0, carrier.axis))
++}
++
+ impl<'a> Layout<'a> {
+     fn of(face: &'a Face) -> Option<Self> {
+         let Surface::RationalSpline { u_knots, v_knots, homogeneous } = face.parameters() else { return None };
+--- a/crates/kernel/src/splitface/source_band/section.rs
++++ b/crates/kernel/src/splitface/source_band/section.rs
+@@ -38,13 +38,78 @@
+     let pair = atlas::pair(source, source_id, solid, face_id)?;
+     let source_face = source.faces.get(source_id as usize)?;
+     let face = solid.faces.get(face_id as usize)?;
++    let chart = &pair.generated;
++    let region = traced_region(solid, face_id, chart, pair.world_axis)?;
++    let margin = margins(&pair, source_face, region.angular, region.axial)?;
++    let maximum = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
++    let mut fixed = I::point(0.0);
++    for error in [
++        pair.source.carrier_error,
++        chart.carrier_error,
++        pair.pair_error,
++        pair.source_seam_error,
++        maximum(&pair.source_rim_errors),
++        region.corner_error,
++    ] {
++        fixed = fixed.add(I::point(error))?;
++    }
++    let available = I::point(margin).sub(fixed)?.lo;
++    let total = fixed.add(I::point(region.edge_error(face, available)?))?;
++    let clearance = I::point(margin).sub(total)?.lo;
++    (clearance > 0.0).then_some(SectionClearance { source, source_id, solid, face_id, lower_mm: clearance })
++}
++
++/// Enclose the actual generated face's bounded UV branch, all four active
++/// spatial edges and its vertices. No source atlas or absolute outward sign.
++/// Requires exterior geometry validity independently; this is not a shell check.
++pub(super) fn restricted_hull(solid: &Brep, face_id: u32) -> Option<[I; 3]> {
++    solid.validate_built().ok()?;
++    let face = solid.faces.get(face_id as usize)?;
++    let (chart, world) = atlas::generated_chart(face, solid.tolerance)?;
++    let region = traced_region(solid, face_id, &chart, world)?;
++    let [lo, hi] = [region.angular[0][0], region.angular[1][1]];
++    // Keep the bounded winding branch strictly off the full chart seam.
++    if !(chart.angular_knots[0] < lo && hi < chart.angular_knots[4]) {
++        return None;
++    }
++    let v = [region.axial[0][0], region.axial[1][1]];
++    let hull = Net::new(face, &chart)?.enclose(chart.angular_knots, [lo, hi], v)?;
++    let error = I::point(region.corner_error).add(I::point(region.edge_error(face, solid.tolerance)?))?.hi;
++    let slack = I { lo: -error, hi: error };
++    let [x, y, z] = hull;
++    Some([x.add(slack)?, y.add(slack)?, z.add(slack)?])
++}
++
++struct TracedRegion<'a> {
++    angular: [[f64; 2]; 2],
++    axial: [[f64; 2]; 2],
++    edges: &'a [OrientedEdge; 4],
++    sides: [Side<'a>; 4],
++    corner_error: f64,
++    edge_limits: [f64; 4],
++}
++
++impl TracedRegion<'_> {
++    fn edge_error(&self, face: &solidcore_record::brep::Face, available: f64) -> Option<f64> {
++        let mut bound: f64 = 0.0;
++        for i in 0..4 {
++            bound = bound.max(lift_bound(face, &self.edges[i], self.sides[i].edge, available.min(self.edge_limits[i]))?);
++        }
++        Some(bound)
++    }
++}
++
++fn traced_region<'a>(solid: &'a Brep, face_id: u32, chart: &atlas::Chart, world_axis: usize) -> Option<TracedRegion<'a>> {
++    let face = solid.faces.get(face_id as usize)?;
+     let shell = one_shell(solid)?;
+     let face_forward = shell_forward(shell, face_id)?;
+     let [Loop::Edges { edges }] = face.loops.as_slice() else { return None };
+     let edges: &[OrientedEdge; 4] = edges.as_slice().try_into().ok()?;
+     let Surface::Cylinder { frame, .. } = &face.surface else { return None };
+-    let chart = &pair.generated;
+     let axial_increases = chart.reference_heights[0][1] < chart.reference_heights[1][0];
++    // Angular direction is derived from the chart basis, never the shell use.
++    // The shell-use arguments below check only opposite relative traversal.
++    // `rectangle_order` independently requires positive *raw* UV winding.
+     let ccw = (chart.natural_outward == (chart.angular_axis == 0)) == axial_increases;
+     let mut sides = Vec::with_capacity(4);
+     let mut neighbors = [face_id; 4];
+@@ -59,7 +124,7 @@
+             return None;
+         }
+         neighbors[i] = other;
+-        sides.push(Side::new(u, edge, chart.angular_axis, pair.world_axis, frame.origin, axial_increases, ccw)?);
++        sides.push(Side::new(u, edge, chart.angular_axis, world_axis, frame.origin, axial_increases, ccw)?);
+     }
+     let [a, b, c, d]: [Side; 4] = sides.try_into().ok()?;
+     let sides = [a, b, c, d];
+@@ -82,7 +147,6 @@
+     // Keep the entire original corner boxes, including the tails that cancel
+     // in winding; the native query can still report a point near them as On.
+     let generated_net = Net::new(face, chart)?;
+-    let margin = margins(&pair, source_face, [ul, ur], [vb, vt])?;
+ 
+     let mut corners: [f64; 4] = [0.0; 4];
+     let mut edge_limits = [solid.tolerance; 4];
+@@ -110,21 +174,7 @@
+         edge_limits[i] = edge_limits[i].min(leftover);
+         edge_limits[j] = edge_limits[j].min(leftover);
+     }
+-    let maximum = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+-    let mut fixed = I::point(0.0);
+-    for error in
+-        [pair.source.carrier_error, chart.carrier_error, pair.pair_error, pair.source_seam_error, maximum(&pair.source_rim_errors), maximum(&corners)]
+-    {
+-        fixed = fixed.add(I::point(error))?;
+-    }
+-    let available = I::point(margin).sub(fixed)?.lo;
+-    let mut edge_error: f64 = 0.0;
+-    for i in 0..4 {
+-        edge_error = edge_error.max(lift_bound(face, &edges[i], sides[i].edge, available.min(edge_limits[i]))?);
+-    }
+-    let total = fixed.add(I::point(edge_error))?;
+-    let clearance = I::point(margin).sub(total)?.lo;
+-    (clearance > 0.0).then_some(SectionClearance { source, source_id, solid, face_id, lower_mm: clearance })
++    Some(TracedRegion { angular: [ul, ur], axial: [vb, vt], edges, sides, corner_error: corners.into_iter().fold(0.0, f64::max), edge_limits })
+ }
+ 
+ fn one_shell(record: &Brep) -> Option<&[OrientedFace]> {
+--- a/crates/kernel/src/splitface/source_band/prism_orientation.rs
++++ b/crates/kernel/src/splitface/source_band/prism_orientation.rs
+@@ -47,7 +47,8 @@
+     for (id, plate) in plates.iter().enumerate() {
+         let f = record.faces.get(id).ok_or(Structure)?;
+         let id = id as u32;
+-        let ring = face_ring(record, faces, id, plate, &plates, mid, start_plate.axis).ok_or(Unsupported("face ring or edge exclusion"))?;
++        let axis_of = |other: u32| Some(plates.get(other as usize)?.axis);
++        let ring = face_ring(record, faces, id, plate, axis_of, mid, start_plate.axis).ok_or(Unsupported("face ring or edge exclusion"))?;
+         let uv = plate.project(mid).ok_or(Unsupported("face interior"))?;
+         if !(0..2).all(|k| f.domain[k][0] < uv[k].lo && uv[k].hi < f.domain[k][1]) || !positive_interior(&ring.uv, uv).unwrap_or(false) {
+             return Err(Unsupported("face winding or corner joins"));
+@@ -87,6 +88,166 @@
+         return Err(Inward);
+     }
+     Ok(())
++}
++
++/// Prove only the outward sign of a known retained solid. The caller must
++/// establish independently valid tolerant native boundary geometry and supply
++/// the history-identified cap and section, and the signed original travel along
++/// the cap's world axis. This does not select a split result or validate a cut.
++pub(in crate::splitface) fn retained_start_outward(
++    record: &Brep,
++    start: u32,
++    section: u32,
++    travel_positive: bool,
++) -> Result<(), PrismOrientationError> {
++    use PrismOrientationError::{Inward, Structure, Unsupported};
++    record.validate_built().map_err(|_| Structure)?;
++    let [outside, material] = record.regions.as_slice() else { return Err(Unsupported("regions")) };
++    let [Shell::Faces { faces, wires }] = record.shells.as_slice() else { return Err(Unsupported("shell")) };
++    if outside.void
++        || material.void
++        || outside.shells != [0]
++        || material.shells != [0]
++        || !wires.is_empty()
++        || (record.faces.len(), record.edges.len(), record.vertices.len(), faces.len()) != (6, 12, 8, 6)
++    {
++        return Err(Unsupported("retained prism topology"));
++    }
++    let native = solidcraft_smlib::Brep::from_record(record, true).map_err(|_| Structure)?;
++    if !native.is_manifold_solid().map_err(|_| Structure)? {
++        return Err(Structure);
++    }
++    let section_face = record.faces.get(section as usize).ok_or(Unsupported("generated section"))?;
++    let plates: Vec<_> = record.faces.iter().map(Plate::of).collect();
++    let cap = plates.get(start as usize).and_then(Option::as_ref).ok_or(Unsupported("start cap"))?;
++    let travel = cap.axis;
++    let mut mid = [cap.level(); 3];
++    let mut high = [if travel_positive { section } else { start }; 3];
++    let mut axes = [travel; 6];
++    for (i, p) in plates.iter().enumerate() {
++        if i == section as usize {
++            if p.is_some() {
++                return Err(Unsupported("generated section"));
++            }
++        } else {
++            let p = p.as_ref().ok_or(Unsupported("four side planes and start cap"))?;
++            if i != start as usize && p.axis == travel {
++                return Err(Unsupported("four side planes and start cap"));
++            }
++            axes[i] = p.axis;
++        }
++    }
++    for k in (0..3).filter(|&k| k != travel) {
++        let mut pair = plates.iter().enumerate().filter_map(|(i, p)| p.as_ref().filter(|p| p.axis == k).map(|p| (i, p.level())));
++        let [Some((a, x)), Some((b, y)), None] = [pair.next(), pair.next(), pair.next()] else { return Err(Unsupported("four side planes")) };
++        mid[k] = x.midpoint(y);
++        if !(x.min(y) < mid[k] && mid[k] < x.max(y)) {
++            return Err(Unsupported("separated side planes"));
++        }
++        high[k] = if x > y { a } else { b } as u32;
++    }
++    retained_links(record, faces, axes, high).ok_or(Unsupported("retained shell links"))?;
++    let axis_of = |other: u32| axes.get(other as usize).copied();
++    let ring = face_ring(record, faces, start, cap, axis_of, mid, travel).ok_or(Unsupported("start ring or edge exclusion"))?;
++    let uv = cap.project(mid).ok_or(Unsupported("start interior"))?;
++    let domain = record.faces[start as usize].domain;
++    if !(0..2).all(|i| domain[i][0] < uv[i].lo && uv[i].hi < domain[i][1]) || positive_interior(&ring.uv, uv) != Some(true) {
++        return Err(Unsupported("start interior"));
++    }
++    let hull = super::section::restricted_hull(record, section).ok_or(Unsupported("restricted generated section"))?;
++    let behind = |r: I| {
++        if travel_positive { r.lo > cap.level() } else { r.hi < cap.level() }
++    };
++    if !behind(hull[travel]) {
++        return Err(Unsupported("section not strictly behind start"));
++    }
++    let excludes = |h: [I; 3]| behind(h[travel]) || (0..3).any(|i| i != travel && (mid[i] < h[i].lo || h[i].hi < mid[i]));
++    let [Loop::Edges { edges }] = section_face.loops.as_slice() else { return Err(Unsupported("generated section")) };
++    // The restricted hull already encloses all active spatial edges on this
++    // actual section. Check the other edges and every vertex independently.
++    for (i, edge) in record.edges.iter().enumerate() {
++        if !edges.iter().any(|u| u.edge as usize == i) && !active_line_hull(edge).is_some_and(excludes) {
++            return Err(Unsupported("competing active edge"));
++        }
++    }
++    if !record.vertices.iter().all(|v| excludes(v.point.map(I::point))) {
++        return Err(Unsupported("competing vertex"));
++    }
++    // All other face planes miss the line, the raw generated winding is
++    // behind the start, and the cap has positive raw UV winding. Only now
++    // compare the actual face-use with the transverse exit direction.
++    if trim::shell_forward(faces, start) != Some(cap.normal_positive() != travel_positive) {
++        return Err(Inward);
++    }
++    Ok(())
++}
++
++fn active_line_hull(edge: &Edge) -> Option<[I; 3]> {
++    let Curve::Line { start, end } = *edge.parameters() else { return None };
++    let [lo, hi] = edge.interval;
++    if !(0.0 <= lo && lo < hi && hi <= 1.0) {
++        return None;
++    }
++    let mut hull = [I::point(0.0); 3];
++    for (i, q) in hull.iter_mut().enumerate() {
++        let a = I::point(start[i]);
++        let d = I::point(end[i]).sub(a)?;
++        let lo = a.add(d.mul(I::point(lo))?)?;
++        let hi = a.add(d.mul(I::point(hi))?)?;
++        *q = I { lo: lo.lo.min(hi.lo), hi: lo.hi.max(hi.hi) };
++    }
++    Some(hull)
++}
++
++/// The section occupies one combinatorial end family, not a plane. Check
++/// complete reciprocal quads and each vertex's cyclic link by that family.
++fn retained_links(record: &Brep, shell: &[solidcore_record::brep::OrientedFace], axes: [usize; 6], high: [u32; 3]) -> Option<()> {
++    let mut corners = [None; 8];
++    let mut visits = [0; 8];
++    for (id, f) in record.faces.iter().enumerate() {
++        let [Loop::Edges { edges }] = f.loops.as_slice() else { return None };
++        let edges: &[_; 4] = edges.as_slice().try_into().ok()?;
++        let forward = trim::shell_forward(shell, id as u32)?;
++        let mut ends = [[0; 2]; 4];
++        let mut neighbors = [0; 4];
++        for (i, u) in edges.iter().enumerate() {
++            let edge = record.edges.get(u.edge as usize)?;
++            let (other, other_forward) = trim::mate(record, id as u32, i, u, edge)?;
++            if axes[id] == *axes.get(other as usize)?
++                || neighbors[..i].contains(&other)
++                || (u.forward == forward) == (other_forward == trim::shell_forward(shell, other)?)
++            {
++                return None;
++            }
++            neighbors[i] = other;
++            let [a, b] = edge.vertices;
++            ends[i] = if u.forward { [a, b] } else { [b, a] };
++        }
++        for i in 0..4 {
++            let j = (i + 3) % 4;
++            let v = ends[i][0];
++            if ends[j][1] != v || ends[..i].iter().any(|e| e[0] == v) {
++                return None;
++            }
++            let mut by_axis = [None; 3];
++            for f in [id as u32, neighbors[i], neighbors[j]] {
++                let k = axes[f as usize];
++                if by_axis[k].replace(f == high[k]).is_some() {
++                    return None;
++                }
++            }
++            let [Some(x), Some(y), Some(z)] = by_axis else { return None };
++            let corner = usize::from(x) + 2 * usize::from(y) + 4 * usize::from(z);
++            let has = corners.get_mut(v as usize)?;
++            if has.is_some_and(|old| old != corner) {
++                return None;
++            }
++            *has = Some(corner);
++            *visits.get_mut(v as usize)? += 1;
++        }
++    }
++    corners.sort_unstable();
++    (visits == [3; 8] && corners.into_iter().eq((0..8).map(Some))).then_some(())
+ }
+ 
+ struct Plate {
+@@ -168,7 +329,7 @@
+     shell: &[solidcore_record::brep::OrientedFace],
+     id: u32,
+     plate: &Plate,
+-    plates: &[Plate],
++    axis_of: impl Fn(u32) -> Option<usize>,
+     mid: [f64; 3],
+     travel: usize,
+ ) -> Option<Ring> {
+@@ -182,8 +343,7 @@
+     for (i, u) in uses.iter().enumerate() {
+         let edge = record.edges.get(u.edge as usize)?;
+         let (other, other_forward) = trim::mate(record, id, i, u, edge)?;
+-        let other_plate = plates.get(other as usize)?;
+-        if other_plate.axis == plate.axis
++        if axis_of(other)? == plate.axis
+             || neighbors[..i].contains(&other)
+             || (u.forward == forward) == (other_forward == trim::shell_forward(shell, other)?)
+         {

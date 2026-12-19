@@ -1,0 +1,127 @@
+--- a/crates/kernel/src/splitface/clip_prism.rs
++++ b/crates/kernel/src/splitface/clip_prism.rs
+@@ -33,6 +33,8 @@
+     // `split_body` operates on this exact face of this body, not a carrier
+     // copied into a helper body or a different wall picked from the split.
+     let parts = split_body(prism, &SplitTool::Face { body: tube, face: source_face })?;
++    #[cfg(test)]
++    let parts = super::source_band::selector_tests::inject_planar_mate(prism, start, far, parts);
+     let (index, cap, section) = select_retained(prism, start, far, &parts).map_err(|e| failed(OP, format!("native split selection: {e:?}")))?;
+     let part = parts.get(index).ok_or_else(|| failed(OP, "selected part is missing"))?;
+     if !inherited_boundary(prism, start, far, part, cap, section) {
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -12,7 +12,7 @@
+ pub(super) use trim::seamed_loop;
+ 
+ #[cfg(test)]
+-mod selector_tests;
++pub(super) mod selector_tests;
+ 
+ /// Bounds for the two physical rims in axial parameter order, separate from the seam join bound.
+ ///
+--- a/crates/kernel/src/splitface/source_band/selector_tests.rs
++++ b/crates/kernel/src/splitface/source_band/selector_tests.rs
+@@ -1,4 +1,102 @@
+ use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
++
++std::thread_local! {
++    static EDIT_PLANAR_MATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++pub(in crate::splitface) fn inject_planar_mate(prism: &Body, start: usize, far: usize, mut parts: Vec<Body>) -> Vec<Body> {
++    use solidcore_record::brep::{Curve, Curve2, Loop};
++
++    if !EDIT_PLANAR_MATE.with(|edit| edit.replace(false)) {
++        return parts;
++    }
++    let (part_index, cap, section_id) = select_retained(prism, start, far, &parts).unwrap();
++    let original = &parts[part_index];
++    let record = original.record();
++    let history = original.history().unwrap();
++    history.check(original, &[prism]).unwrap();
++    assert!(matches!(record.faces[section_id].surface, Surface::Cylinder { .. }));
++    let (edge_id, mate, start_xyz, end_xyz) = record.edges.iter().enumerate().find_map(|(id, edge)| {
++        let [a, b] = edge.uses.as_slice() else { return None };
++        let mate = if a.face as usize == section_id { b } else if b.face as usize == section_id { a } else { return None };
++        let face = &record.faces[mate.face as usize];
++        let Curve::Line { start, end } = *edge.parameters() else { return None };
++        let [lo, hi] = edge.interval;
++        let Loop::Edges { edges } = &face.loops[mate.r#loop as usize] else { return None };
++        let Curve2::Spline { knots, points } = &edges[mate.position as usize].pcurve else { return None };
++        ((mate.face as usize != cap)
++            && matches!(face.parameters(), Surface::Plane { .. })
++            && start[0..2] == end[0..2] && start[2] != end[2]
++            && [lo, hi] == [0.0, 1.0] && knots == &[lo, lo, hi, hi] && points.len() == 2)
++            .then_some((id, *mate, start, end))
++    }).expect("actual planar mate of a vertical generated line, with affine UV trim");
++    let edge = &record.edges[edge_id];
++    let budget = record.tolerance.min(edge.tolerance);
++    let face_id = mate.face as usize;
++    let domain = record.faces[face_id].domain;
++    let Surface::Plane { origin, u_axis, v_axis } = *record.faces[face_id].parameters() else { unreachable!() };
++    let mut edited = record.clone();
++    let Loop::Edges { edges } = &mut edited.faces[face_id].loops[mate.r#loop as usize] else { unreachable!() };
++    let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
++    let old = points[0];
++    let [lo, hi] = domain[0];
++    let new = if old[0] <= lo.midpoint(hi) { old[0].midpoint(hi) } else { old[0].midpoint(lo) };
++    assert_ne!(new, old[0]);
++    assert!((lo..=hi).contains(&new));
++    // Both curves are affine and clamped on [0, 1]. Direct interval arithmetic
++    // at t=1/2: a single Cartesian residual lower bound suffices to disprove
++    // the whole active interval bound. No selector predicates compute this.
++    let residual = |p: [f64; 2], q: [f64; 2]| {
++        let mid = |a, b| I::point(a).add(I::point(b)).unwrap().mul(I::point(0.5)).unwrap();
++        let [u, v] = [mid(p[0], q[0]), mid(p[1], q[1])];
++        std::array::from_fn::<_, 3, _>(|i| {
++            I::point(origin[i]).add(u.mul(I::point(u_axis[i])).unwrap()).unwrap()
++                .add(v.mul(I::point(v_axis[i])).unwrap()).unwrap()
++                .sub(mid(start_xyz[i], end_xyz[i])).unwrap()
++        })
++    };
++    let clean_upper: f64 = residual(old, points[1]).iter().map(|r| r.abs_upper()).sum();
++    assert!(clean_upper < budget, "original midpoint residual {clean_upper:e} vs {budget:e}");
++    points[0][0] = new;
++    let bad_lower = residual(points[0], points[1]).iter().map(|r| r.lo.max(-r.hi)).fold(0.0, f64::max);
++    assert!(bad_lower > budget, "edited midpoint residual {bad_lower:e} vs {budget:e}");
++    let mut restored = edited.clone();
++    let Loop::Edges { edges } = &mut restored.faces[face_id].loops[mate.r#loop as usize] else { unreachable!() };
++    let Curve2::Spline { points, .. } = &mut edges[mate.position as usize].pcurve else { unreachable!() };
++    points[0][0] = old[0];
++    assert_eq!(&restored, record, "only one planar UV coefficient may differ");
++    let bad = Body::from_record(edited.clone()).expect("edited record remains structurally valid in original order");
++    assert_eq!(bad.record(), &edited);
++    let bad = bad.with_checked_history(Some(history.clone()), &crate::record::counts(&[prism]));
++    assert_eq!(bad.history(), Some(history));
++    bad.history().unwrap().check(&bad, &[prism]).unwrap();
++    use solidcraft_smlib::CheckLevel::All;
++    let clean_check = original.smlib().unwrap().check(All).unwrap();
++    let bad_check = bad.smlib().unwrap().check(All).unwrap();
++    assert!(clean_check.is_valid());
++    assert_eq!(bad_check, clean_check);
++    eprintln!(
++        "verified part={part_index} start={start} far={far} retained_cap={cap} section={section_id} edge={edge_id} mate={mate:?}; \
++         active={:?} endpoints={start_xyz:?}..{end_xyz:?}; planar CV[0].u {:.17e} -> {new:.17e}; \
++         t=0.5 clean <= {clean_upper:e} mm, edited >= {bad_lower:e} mm, budget {budget:e} mm \
++         (record={:e} edge={:e}); structure and history unchanged, native All unchanged: {} failures",
++        edge.interval, old[0], record.tolerance, edge.tolerance, bad_check.failures,
++    );
++    parts[part_index] = bad;
++    parts
++}
++
++#[test]
++fn native_selector_refuses_over_budget_planar_mate_trim() {
++    let c = case();
++    let [start, far] = c.caps;
++    trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source).expect("unchanged public selector control");
++    eprintln!("public clean control accepted; selected Tube face={}", c.source);
++    EDIT_PLANAR_MATE.with(|edit| edit.set(true));
++    let result = trim_prism_to_cylindrical_face(&c.prism, start, far, &c.tube, c.source);
++    assert!(!EDIT_PLANAR_MATE.with(|edit| edit.get()), "must reach injection after actual native split");
++    assert!(result.is_err(), "existing acceptance let mismatched planar trim through");
++}
+ 
+ use super::{
+     I, Surface,

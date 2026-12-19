@@ -1,0 +1,27 @@
+    #[test]
+    fn source_rims_replay_private_coefficients() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SOURCE_RIM_REPLAY").unwrap());
+        for name in ["case-start-y-19.json", "case-start-y-30.json"] {
+            let data = std::fs::read(dir.join(name)).unwrap();
+            let snapshot: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let record: brep::Brep = serde_json::from_value(snapshot["tube_record"].clone()).unwrap();
+            record.validate_built().unwrap();
+            let capture = &snapshot["selected_face"];
+            let id = capture["index"].as_u64().unwrap() as u32;
+            let face = &record.faces[id as usize];
+            let selected: brep::Face = serde_json::from_value(capture["face"].clone()).unwrap();
+            let recorded_form: Surface = serde_json::from_value(capture["parameters"].clone()).unwrap();
+            assert_eq!(serde_json::to_string(face).unwrap(), serde_json::to_string(&selected).unwrap());
+            assert_eq!(serde_json::to_string(face.parameters()).unwrap(), serde_json::to_string(&recorded_form).unwrap());
+            let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { unreachable!() };
+            for edge in edges {
+                let recorded_edge: brep::Curve = serde_json::from_value(capture["edge_parameters"][edge.edge.to_string()].clone()).unwrap();
+                let parameters = record.edges[edge.edge as usize].parameters();
+                assert_eq!(serde_json::to_string(parameters).unwrap(), serde_json::to_string(&recorded_edge).unwrap());
+            }
+            let seam = super::source_band::seamed_loop(&record, id).unwrap();
+            let rims = super::source_band::source_rim_bounds(&record, id).expect("whole active rim bounds");
+            eprintln!("{name} F{id}: seam_join_mm={:?}, rim_l1_mm={rims:?}", seam.seam_error);
+        }
+    }
+

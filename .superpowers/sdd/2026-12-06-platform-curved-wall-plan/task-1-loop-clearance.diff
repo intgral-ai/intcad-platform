@@ -1,0 +1,488 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -953,9 +953,13 @@
+     }
+ 
+     fn section_fixture() -> (Body, usize, Vec<Body>) {
++        section_fixture_at(7.0, 10.0)
++    }
++
++    fn section_fixture_at(lo: f64, hi: f64) -> (Body, usize, Vec<Body>) {
+         let cylinder = cylinder(Vec3::ZERO, Vec3::Z, 12.0, 20.0).unwrap();
+         let side = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+-        let stock = box_solid(Vec3::new(-2.0, -16.0, 7.0), Vec3::new(2.0, -9.0, 10.0)).unwrap();
++        let stock = box_solid(Vec3::new(-2.0, -16.0, lo), Vec3::new(2.0, -9.0, hi)).unwrap();
+         let parts = split_body(&stock, &SplitTool::Face { body: &cylinder, face: side }).unwrap();
+         assert_eq!(parts.len(), 2);
+         (cylinder, side, parts)
+@@ -1112,6 +1116,82 @@
+         }
+         record.validate_built().unwrap();
+         assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, f as u32).is_none());
++    }
++
++    #[test]
++    fn section_clearance_proves_the_native_rectangle_on_both_solid_sides() {
++        let (source, side, parts) = section_fixture();
++        for part in parts {
++            let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++            assert!(
++                super::source_band::section::clearance(source.record(), side as u32, part.record(), id as u32).expect("contained native section")
++                    > 0.0
++            );
++        }
++    }
++
++    #[test]
++    fn section_clearance_refuses_an_outside_section_and_uncertain_rim_contact() {
++        for [lo, hi] in [[22.0, 25.0], [17.0, 20.0]] {
++            let (source, side, parts) = section_fixture_at(lo, hi);
++            for part in parts {
++                let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
++                assert!(super::source_band::atlas::pair(source.record(), side as u32, part.record(), id).is_some());
++                assert!(super::source_band::section::clearance(source.record(), side as u32, part.record(), id).is_none());
++            }
++        }
++    }
++
++    #[test]
++    fn section_clearance_refuses_the_opposite_loop_orientation_on_the_same_atlas() {
++        let (source, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
++        let mut record = part.record().clone();
++        reverse_trim_orientation(&mut record, id);
++        assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, id).is_some());
++        assert!(super::source_band::section::clearance(source.record(), side as u32, &record, id).is_none());
++    }
++
++    #[test]
++    fn section_clearance_over_an_entire_interval_refuses_seam_uncertainty_and_long_complement() {
++        use super::source_band::{atlas, section};
++        let (source, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
++        let (source, generated) = (source.record(), part.record());
++        let face = &source.faces[side];
++        let pair = atlas::pair(source, side as u32, generated, id as u32).unwrap();
++        let [a, b, _, d, e] = pair.generated.angular_knots;
++        let near = a + (b - a) / 8.0;
++        let middle = a + (b - a) / 4.0;
++        let [v0, v1] = generated.faces[id].domain[1 - pair.generated.angular_axis];
++        let heights = [[v0; 2], [v1; 2]];
++        let check = |lo, hi| section::margins(&pair, face, [[lo; 2], [hi; 2]], heights);
++        assert!(check(near, middle).is_some());
++        assert!(check(a, middle).is_none());
++        assert!(check(a.next_up(), middle).is_none());
++        assert!(check(near, e - (e - d) / 8.0).is_none());
++    }
++
++    #[test]
++    fn section_clearance_must_prove_even_one_retimed_edge() {
++        let (source, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
++        let mut record = part.record().clone();
++        let [brep::Loop::Edges { edges }] = record.faces[id as usize].loops.as_mut_slice() else { unreachable!() };
++        let knots = edges
++            .iter_mut()
++            .find_map(|u| match &mut u.pcurve {
++                brep::Curve2::Spline { knots, points } if points.len() == 13 => Some(knots),
++                _ => None,
++            })
++            .unwrap();
++        let moved = knots[4] + (knots[7] - knots[4]) / 4.0;
++        knots[4..7].fill(moved);
++        assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, id).is_some());
++        assert!(super::source_band::section::clearance(source.record(), side as u32, &record, id).is_none());
+     }
+ 
+     fn rel(a: f64, b: f64) -> f64 {
+--- a/crates/kernel/src/splitface/source_band.rs
++++ b/crates/kernel/src/splitface/source_band.rs
+@@ -5,6 +5,7 @@
+ pub(super) mod atlas;
+ pub(super) mod generated;
+ mod rim;
++pub(super) mod section;
+ mod trim;
+ pub(super) use trim::seamed_loop;
+ 
+--- a/crates/kernel/src/splitface/source_band/trim.rs
++++ b/crates/kernel/src/splitface/source_band/trim.rs
+@@ -180,7 +180,7 @@
+     Some(ChartUse { side, points: [p, q] })
+ }
+ 
+-fn shell_forward(faces: &[OrientedFace], id: u32) -> Option<bool> {
++pub(super) fn shell_forward(faces: &[OrientedFace], id: u32) -> Option<bool> {
+     let mut hits = faces.iter().filter(|f| f.face == id);
+     let unique = hits.next()?.forward;
+     hits.next().is_none().then_some(unique)
+@@ -203,7 +203,7 @@
+     Some((faces, shell_forward(faces, face)?))
+ }
+ 
+-fn mate(record: &Brep, face: u32, offset: usize, u: &OrientedEdge, edge: &Edge) -> Option<(u32, bool)> {
++pub(super) fn mate(record: &Brep, face: u32, offset: usize, u: &OrientedEdge, edge: &Edge) -> Option<(u32, bool)> {
+     let [first, second] = edge.uses.as_slice() else { return None };
+     let ours = |r: &solidcore_record::brep::EdgeUseRef| r.face == face && r.r#loop == 0 && r.position as usize == offset;
+     let (own, other) = match (ours(first), ours(second)) {
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/section.rs
+@@ -0,0 +1,279 @@
++//! A narrow bounded four-sided section; not cap selection or split history.
++
++use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, OrientedFace, Shell, Surface};
++
++use super::{
++    I, atlas, check_turn,
++    generated::lift_bound,
++    trim::{mate, shell_forward},
++};
++
++mod patch;
++use patch::{Net, lerp, unit};
++
++/// Positive lower clearance in mm for the rectangle and its native corner joins.
++/// Requires trusted native shell orientation and identification by checked split
++/// history. The record topology connects edges at shared vertex identities; the
++/// differing pcurve limits are not identified as equal UV coordinates. The
++/// simple-region argument isolates each native tolerance join in its own corner
++/// neighborhood, and clearance covers the neighborhoods, too.
++pub(in crate::splitface) fn clearance(source: &Brep, source_id: u32, solid: &Brep, face_id: u32) -> Option<f64> {
++    let pair = atlas::pair(source, source_id, solid, face_id)?;
++    let source_face = source.faces.get(source_id as usize)?;
++    let face = solid.faces.get(face_id as usize)?;
++    let shell = one_shell(solid)?;
++    let face_forward = shell_forward(shell, face_id)?;
++    let [Loop::Edges { edges }] = face.loops.as_slice() else { return None };
++    let edges: &[OrientedEdge; 4] = edges.as_slice().try_into().ok()?;
++    let Surface::Cylinder { frame, .. } = &face.surface else { return None };
++    let chart = &pair.generated;
++    let axial_increases = chart.reference_heights[0][1] < chart.reference_heights[1][0];
++    let ccw = (chart.natural_outward == (chart.angular_axis == 0)) == axial_increases;
++    let mut sides = Vec::with_capacity(4);
++    let mut neighbors = [face_id; 4];
++    for (i, u) in edges.iter().enumerate() {
++        let edge = solid.edges.get(u.edge as usize)?;
++        let (other, other_forward) = mate(solid, face_id, i, u, edge)?;
++        if other == face_id
++            || neighbors[..i].contains(&other)
++            || edges[..i].iter().any(|v| v.edge == u.edge)
++            || (u.forward == face_forward) == (other_forward == shell_forward(shell, other)?)
++        {
++            return None;
++        }
++        neighbors[i] = other;
++        sides.push(Side::new(u, edge, chart.angular_axis, pair.world_axis, frame.origin, axial_increases, ccw)?);
++    }
++    let [a, b, c, d]: [Side; 4] = sides.try_into().ok()?;
++    let sides = [a, b, c, d];
++    let order = rectangle_order(&sides, chart.angular_axis)?;
++
++    let [left, bottom, right, top] = order.map(|i| sides[i]);
++    let ul = join(join(left.u, point(bottom.u[0])), point(top.u[0]));
++    let ur = join(join(right.u, point(bottom.u[1])), point(top.u[1]));
++    let vb = join(join(bottom.v, point(left.v[0])), point(right.v[0]));
++    let vt = join(join(top.v, point(left.v[1])), point(right.v[1]));
++    // These disjoint corner boxes make each monotone arc enter and leave its
++    // adjacent boxes once; the two generators do the same. Outside the boxes the
++    // four cores are disjoint graphs. Contracting boxes for the branch argument
++    // yields the ordinary oriented rectangle, rather than its periodic complement.
++    // The *entire* boxes are retained below for geometry and clearance.
++    if !(ul[1] < ur[0] && vb[1] < vt[0]) {
++        return None;
++    }
++    let generated_net = Net::new(face, chart)?;
++    let margin = margins(&pair, source_face, [ul, ur], [vb, vt])?;
++
++    let mut corners: [f64; 4] = [0.0; 4];
++    let mut edge_limits = [solid.tolerance; 4];
++    let mut vertices = [u32::MAX; 4];
++    for i in 0..4 {
++        let j = (i + 1) % 4;
++        let id = sides[i].ends[1];
++        if id != sides[j].ends[0] || vertices[..i].contains(&id) {
++            return None;
++        }
++        vertices[i] = id;
++        let vertex = solid.vertices.get(id as usize)?;
++        let angle_box = if i == order[0] || j == order[0] { ul } else { ur };
++        let height_box = if i == order[1] || j == order[1] { vb } else { vt };
++        let p = generated_net.enclose(chart.angular_knots, angle_box, height_box)?;
++        let mut distance = I::point(0.0);
++        for (q, x) in p.into_iter().zip(vertex.point) {
++            distance = distance.add(I::point(q.sub(I::point(x))?.abs_upper()))?;
++        }
++        corners[i] = distance.hi;
++        let join_budget = vertex.tolerance.min(solid.tolerance).min(sides[i].edge.tolerance).min(sides[j].edge.tolerance);
++        // Whole box-to-vertex plus the corresponding lift-to-edge bound also
++        // encloses the actual 3D endpoint disagreement at that vertex.
++        let leftover = I::point(join_budget).sub(distance)?.lo;
++        edge_limits[i] = edge_limits[i].min(leftover);
++        edge_limits[j] = edge_limits[j].min(leftover);
++    }
++    let maximum = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
++    let mut fixed = I::point(0.0);
++    for error in
++        [pair.source.carrier_error, chart.carrier_error, pair.pair_error, pair.source_seam_error, maximum(&pair.source_rim_errors), maximum(&corners)]
++    {
++        fixed = fixed.add(I::point(error))?;
++    }
++    let available = I::point(margin).sub(fixed)?.lo;
++    let mut edge_error: f64 = 0.0;
++    for i in 0..4 {
++        edge_error = edge_error.max(lift_bound(face, &edges[i], sides[i].edge, available.min(edge_limits[i]))?);
++    }
++    let total = fixed.add(I::point(edge_error))?;
++    let clearance = I::point(margin).sub(total)?.lo;
++    (clearance > 0.0).then_some(clearance)
++}
++
++fn one_shell(record: &Brep) -> Option<&[OrientedFace]> {
++    let [outside, material] = record.regions.as_slice() else { return None };
++    let [Shell::Faces { faces, wires }] = record.shells.as_slice() else { return None };
++    if outside.void || material.void || outside.shells != [0] || material.shells != [0] || !wires.is_empty() || faces.len() != record.faces.len() {
++        return None;
++    }
++    let mut adjacent = vec![Vec::new(); faces.len()];
++    for edge in &record.edges {
++        let [a, b] = edge.uses.as_slice() else { return None };
++        adjacent.get_mut(a.face as usize)?.push(b.face as usize);
++        adjacent.get_mut(b.face as usize)?.push(a.face as usize);
++    }
++    let mut visited = vec![false; faces.len()];
++    let mut stack = vec![0];
++    while let Some(i) = stack.pop() {
++        let seen = visited.get_mut(i)?;
++        if !*seen {
++            *seen = true;
++            stack.extend_from_slice(&adjacent[i]);
++        }
++    }
++    visited.into_iter().all(|b| b).then_some(faces)
++}
++
++#[derive(Clone, Copy)]
++struct Side<'a> {
++    edge: &'a Edge,
++    u: [f64; 2],
++    v: [f64; 2],
++    ends: [u32; 2],
++    generator: bool,
++    walks_up: bool,
++}
++
++impl<'a> Side<'a> {
++    fn new(use_: &OrientedEdge, edge: &'a Edge, angular: usize, world: usize, origin: [f64; 3], axial_up: bool, ccw: bool) -> Option<Self> {
++        let Curve2::Spline { points, .. } = &use_.pcurve else { return None };
++        let axial = 1 - angular;
++        let (generator, increasing) = match edge.parameters() {
++            Curve::Line { start, end } if points.len() == 2 => {
++                let up = points[0][axial] < points[1][axial];
++                if points[0][angular] != points[1][angular]
++                    || points[0][axial] == points[1][axial]
++                    || start[world] == end[world]
++                    || (start[world] < end[world]) != (up == axial_up)
++                    || (0..3).any(|d| d != world && start[d] != end[d])
++                {
++                    return None;
++                }
++                (true, up)
++            }
++            Curve::RationalSpline { homogeneous, .. } if points.len() == 13 => {
++                let increasing = points[0][angular] < points[12][angular];
++                if !points.windows(2).all(|p| if increasing { p[0][angular] < p[1][angular] } else { p[0][angular] > p[1][angular] }) {
++                    return None;
++                }
++                let &[a, b, c] = homogeneous.as_slice() else { return None };
++                if ![a, b, c].iter().all(|p| p[3] > 0.0) {
++                    return None;
++                }
++                let radial = |p: [f64; 4]| {
++                    let component = |d: usize| I::point(p[d]).sub(I::point(origin[d]).mul(I::point(p[3]))?);
++                    Some([component((world + 1) % 3)?, component((world + 2) % 3)?])
++                };
++                check_turn([radial(a)?, radial(b)?, radial(c)?], ccw == increasing)?;
++                (false, increasing)
++            }
++            _ => return None,
++        };
++        let range = |i| points.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], p| [lo.min(p[i]), hi.max(p[i])]);
++        let ends = if use_.forward { edge.vertices } else { [edge.vertices[1], edge.vertices[0]] };
++        Some(Self { edge, u: range(angular), v: range(axial), ends, generator, walks_up: increasing == use_.forward })
++    }
++}
++
++fn rectangle_order(sides: &[Side<'_>; 4], angular_axis: usize) -> Option<[usize; 4]> {
++    let generators: Vec<_> = (0..4).filter(|&i| sides[i].generator).collect();
++    let arcs: Vec<_> = (0..4).filter(|&i| !sides[i].generator).collect();
++    let (&[l, r], &[b, t]) = (generators.as_slice(), arcs.as_slice()) else { return None };
++    let [l, r] = if sides[l].u[0] < sides[r].u[0] { [l, r] } else { [r, l] };
++    let [b, t] = if sides[b].v[1] < sides[t].v[0] { [b, t] } else { [t, b] };
++    let order = [l, b, r, t];
++    for (i, (&index, canonical)) in order.iter().zip([false, true, true, false]).enumerate() {
++        let next = if angular_axis == 0 { (index + 1) % 4 } else { (index + 3) % 4 };
++        if next != order[(i + 1) % 4] || sides[index].walks_up != (canonical ^ (angular_axis != 0)) {
++            return None;
++        }
++    }
++    Some(order)
++}
++
++fn point(x: f64) -> [f64; 2] {
++    [x; 2]
++}
++
++fn join([a, b]: [f64; 2], [c, d]: [f64; 2]) -> [f64; 2] {
++    [a.min(c), b.max(d)]
++}
++
++/// Lower bounds before the composed error is deducted. Opposite side corridors
++/// must remain disjoint at that same error, hence their half-separation terms.
++pub(in crate::splitface) fn margins(
++    pair: &atlas::AtlasPair,
++    source_face: &solidcore_record::brep::Face,
++    [left, right]: [[f64; 2]; 2],
++    [bottom, top]: [[f64; 2]; 2],
++) -> Option<f64> {
++    let g = &pair.generated;
++    let s = &pair.source;
++    let source = Net::new(source_face, s)?;
++    let Surface::Cylinder { frame, .. } = &source_face.surface else { return None };
++    let u = [left[0], right[1]];
++    let v = [bottom[0], top[1]];
++    // Prove the entire v hull lies within the generated affine height map's range.
++    if !(g.axial_knots[0] <= v[0] && v[1] <= g.axial_knots[1] && g.angular_knots[0] < u[0] && u[1] < g.angular_knots[4]) {
++        return None;
++    }
++    let [a, b] = g.reference_heights.map(|[lo, hi]| I { lo, hi });
++    let height = |[lo, hi]: [f64; 2]| {
++        let x = lerp(a, b, unit(lo, g.axial_knots)?)?;
++        let y = lerp(a, b, unit(hi, g.axial_knots)?)?;
++        Some(I { lo: x.lo.min(y.lo), hi: x.hi.max(y.hi) })
++    };
++    let heights = height(v)?;
++    let [low, high] =
++        if s.reference_heights[0][1] < s.reference_heights[1][0] { s.reference_heights } else { [s.reference_heights[1], s.reference_heights[0]] };
++    let lower = I::point(heights.lo).sub(I::point(low[1]))?.lo;
++    let upper = I::point(high[0]).sub(I::point(heights.hi))?.lo;
++    // Positive axial margin implies a nominal inverse inside the proved source height map.
++    let v_seam = point(s.axial_knots[0]);
++    let seam = source.enclose(s.angular_knots, point(s.angular_knots[0]), v_seam)?;
++    let world = pair.world_axis;
++    let xy = [(world + 1) % 3, (world + 2) % 3];
++    let mut distance = f64::INFINITY;
++    let mut hemisphere = [f64::INFINITY; 4];
++    for k in g.angular_knots.windows(2) {
++        let clip = [k[0].max(u[0]), k[1].min(u[1])];
++        if clip[0] > clip[1] {
++            continue;
++        }
++        // Evaluate the paired SOURCE cells at the same canonical span fractions.
++        // The closed intersection covers both cells at a knot.
++        let range = source.enclose(g.angular_knots, clip, v_seam)?;
++        let mut gap: f64 = 0.0;
++        for (i, j) in xy.into_iter().enumerate() {
++            let p = range[j];
++            let q = seam[j];
++            gap = gap.max(separation(p, q)?);
++            let r = p.sub(I::point(frame.origin[j]))?;
++            hemisphere[2 * i] = hemisphere[2 * i].min(r.lo);
++            hemisphere[2 * i + 1] = hemisphere[2 * i + 1].min(-r.hi);
++        }
++        distance = distance.min(gap);
++    }
++    // A single open half-plane through the cylinder axis contains the ENTIRE
++    // projected interval. This excludes a long-arc complement, not just a
++    // mismatch between endpoints. The transverse seam distance ignores height.
++    let half = hemisphere.into_iter().fold(f64::NEG_INFINITY, f64::max);
++    let left = source.enclose(g.angular_knots, left, v_seam)?;
++    let right = source.enclose(g.angular_knots, right, v_seam)?;
++    let side_gap = separation(left[xy[0]], right[xy[0]])?.max(separation(left[xy[1]], right[xy[1]])?);
++    let height_gap = separation(height(bottom)?, height(top)?)?;
++    let opposed = I::point(side_gap.min(height_gap)).mul(I::point(0.5))?.lo;
++    let result = lower.min(upper).min(distance).min(half).min(opposed);
++    (result.is_finite() && result > 0.0).then_some(result)
++}
++
++fn separation(a: I, b: I) -> Option<f64> {
++    Some(I::point(a.lo).sub(I::point(b.hi))?.lo.max(I::point(b.lo).sub(I::point(a.hi))?.lo))
++}
+--- /dev/null
++++ b/crates/kernel/src/splitface/source_band/section/patch.rs
+@@ -0,0 +1,73 @@
++//! Small tensor-box enclosure for paired carrier charts.
++
++use solidcore_record::brep::{Face, Surface};
++
++use super::super::{I, atlas::Chart};
++
++pub(super) struct Net<'a> {
++    chart: &'a Chart,
++    points: &'a [Vec<[f64; 4]>],
++}
++
++impl<'a> Net<'a> {
++    pub(super) fn new(face: &'a Face, chart: &'a Chart) -> Option<Self> {
++        let Surface::RationalSpline { homogeneous, .. } = face.parameters() else { return None };
++        Some(Self { chart, points: homogeneous })
++    }
++
++    fn h(&self, u: usize, v: usize) -> [f64; 4] {
++        if self.chart.angular_axis == 0 { self.points[u][v] } else { self.points[v][u] }
++    }
++
++    /// `knots` may be the paired chart's knots: the same local span fractions
++    /// evaluate this net. Closed clipping at a knot encloses both candidates.
++    pub(super) fn enclose(&self, knots: [f64; 5], u: [f64; 2], v: [f64; 2]) -> Option<[I; 3]> {
++        let axial = self.chart.axial_knots;
++        if !(knots[0] <= u[0] && u[0] <= u[1] && u[1] <= knots[4] && axial[0] <= v[0] && v[0] <= v[1] && v[1] <= axial[1]) {
++            return None;
++        }
++        let v = [unit(v[0], axial)?, unit(v[1], axial)?];
++        let mut result = [I { lo: f64::INFINITY, hi: f64::NEG_INFINITY }; 3];
++        for cell in 0..4 {
++            let range = [knots[cell], knots[cell + 1]];
++            let [lo, hi] = [u[0].max(range[0]), u[1].min(range[1])];
++            if lo > hi {
++                continue;
++            }
++            let (a, b) = (unit(lo, range)?, unit(hi, range)?);
++            for (s, t) in [(a, a), (a, b), (b, b)] {
++                for v in v {
++                    let eval = |d: usize, row| {
++                        let [h0, h1, h2] = [0, 1, 2].map(|k| I::point(self.h(2 * cell + k, row)[d]));
++                        lerp(lerp(h0, h1, s)?, lerp(h1, h2, s)?, t)
++                    };
++                    // Restricted quadratic × linear homogeneous Bernstein coefficients.
++                    // Their positive weights make the dehomogenized convex hull valid.
++                    let coeff = |d| lerp(eval(d, 0)?, eval(d, 1)?, v);
++                    let w = coeff(3)?;
++                    for (j, hull) in result.iter_mut().enumerate() {
++                        let x = coeff(j)?.div_pos(w)?;
++                        hull.lo = hull.lo.min(x.lo);
++                        hull.hi = hull.hi.max(x.hi);
++                    }
++                }
++            }
++        }
++        result.iter().all(|p| p.lo.is_finite() && p.hi.is_finite()).then_some(result)
++    }
++}
++
++pub(super) fn unit(x: f64, [lo, hi]: [f64; 2]) -> Option<I> {
++    if x == lo {
++        Some(I::point(0.0))
++    } else if x == hi {
++        Some(I::point(1.0))
++    } else {
++        let lo = I::point(lo);
++        I::point(x).sub(lo)?.div_pos(I::point(hi).sub(lo)?)
++    }
++}
++
++pub(super) fn lerp(a: I, b: I, t: I) -> Option<I> {
++    a.add(b.sub(a)?.mul(t)?)
++}

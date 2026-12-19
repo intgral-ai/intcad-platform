@@ -1,0 +1,225 @@
+--- a/crates/kernel/src/splitface.rs
++++ b/crates/kernel/src/splitface.rs
+@@ -1122,11 +1122,14 @@
+     fn section_clearance_proves_the_native_rectangle_on_both_solid_sides() {
+         let (source, side, parts) = section_fixture();
+         for part in parts {
+-            let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+-            assert!(
+-                super::source_band::section::clearance(source.record(), side as u32, part.record(), id as u32).expect("contained native section")
+-                    > 0.0
+-            );
++            let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
++            let (source, side, solid) = (source.record(), side as u32, part.record());
++            let proof = super::source_band::section::clearance(source, side, solid, id).expect("contained native section");
++            assert!(proof.lower_bound_for(source, side, solid, id).unwrap() > 0.0);
++            assert!(proof.lower_bound_for(source, side, solid, id ^ 1).is_none());
++            assert!(proof.lower_bound_for(source, side ^ 1, solid, id).is_none());
++            assert!(proof.lower_bound_for(&source.clone(), side, solid, id).is_none());
++            assert!(proof.lower_bound_for(source, side, &solid.clone(), id).is_none());
+         }
+     }
+ 
+@@ -1160,14 +1163,13 @@
+         let part = parts.pop().unwrap();
+         let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap();
+         let (source, generated) = (source.record(), part.record());
+-        let face = &source.faces[side];
+         let pair = atlas::pair(source, side as u32, generated, id as u32).unwrap();
+         let [a, b, _, d, e] = pair.generated.angular_knots;
+         let near = a + (b - a) / 8.0;
+         let middle = a + (b - a) / 4.0;
+         let [v0, v1] = generated.faces[id].domain[1 - pair.generated.angular_axis];
+         let heights = [[v0; 2], [v1; 2]];
+-        let check = |lo, hi| section::margins(&pair, face, [[lo; 2], [hi; 2]], heights);
++        let check = |lo, hi| section::test_margins(source, side as u32, generated, id as u32, [[lo; 2], [hi; 2]], heights);
+         assert!(check(near, middle).is_some());
+         assert!(check(a, middle).is_none());
+         assert!(check(a.next_up(), middle).is_none());
+@@ -1192,6 +1194,53 @@
+         knots[4..7].fill(moved);
+         assert!(super::source_band::atlas::pair(source.record(), side as u32, &record, id).is_some());
+         assert!(super::source_band::section::clearance(source.record(), side as u32, &record, id).is_none());
++    }
++
++    #[test]
++    fn section_clearance_rejects_an_interior_crossing_with_the_same_join_endpoints() {
++        use super::source_band::{atlas, section};
++        let (source, side, mut parts) = section_fixture();
++        let part = parts.pop().unwrap();
++        let id = part.history().unwrap().faces.iter().position(|f| f.origins.is_empty()).unwrap() as u32;
++        let mut record = part.record().clone();
++        let (source, side) = (source.record(), side as u32);
++        let angular = atlas::pair(source, side, &record, id).unwrap().generated.angular_axis;
++        let axial = 1 - angular;
++        let uses = trim_uses(&mut record, id);
++        let generator = uses
++            .iter()
++            .filter_map(|u| match &u.pcurve {
++                brep::Curve2::Spline { points, .. } if points.len() == 2 => Some([points[0][angular], points[0][axial].min(points[1][axial])]),
++                _ => None,
++            })
++            .min_by(|a, b| a[0].total_cmp(&b[0]))
++            .unwrap();
++        let corner = uses
++            .iter()
++            .enumerate()
++            .filter_map(|(i, u)| match &u.pcurve {
++                brep::Curve2::Spline { points, .. } if points.len() == 13 => Some((i, points[0][axial])),
++                _ => None,
++            })
++            .min_by(|a, b| a.1.total_cmp(&b.1))
++            .unwrap()
++            .0;
++        let brep::Curve2::Spline { points, .. } = &mut uses[corner].pcurve else { unreachable!() };
++        let first = points[0][angular] < points[12][angular];
++        let index = |i| if first { i } else { 12 - i };
++        points[index(0)][angular] = generator[0] - 1e-7;
++        for i in 0..4 {
++            points[index(i)][axial] = generator[1];
++        }
++        assert!(points[index(3)][angular] > generator[0]);
++        assert!(section::clearance(source, side, &record, id).is_some(), "collinear tail and return connector cancel");
++
++        let brep::Curve2::Spline { points, .. } = &mut trim_uses(&mut record, id)[corner].pcurve else { unreachable!() };
++        // Only one interior axial coefficient changes. At the unique crossing of
++        // the generator angle the Bernstein basis for this coefficient is positive.
++        // The curve crosses the generator interior, not its joined endpoint.
++        points[index(1)][axial] += 1e-8;
++        assert!(section::clearance(source, side, &record, id).is_none(), "noncollinear interior crossing");
+     }
+ 
+     fn rel(a: f64, b: f64) -> f64 {
+--- a/crates/kernel/src/splitface/source_band/section.rs
++++ b/crates/kernel/src/splitface/source_band/section.rs
+@@ -11,13 +11,30 @@
+ mod patch;
+ use patch::{Net, lerp, unit};
+ 
++/// A clearance certificate tied to the two immutable records and the exact faces.
++pub(in crate::splitface) struct SectionClearance<'a> {
++    source: &'a Brep,
++    source_id: u32,
++    solid: &'a Brep,
++    face_id: u32,
++    lower_mm: f64,
++}
++
++impl SectionClearance<'_> {
++    pub(in crate::splitface) fn lower_bound_for(&self, source: &Brep, source_id: u32, solid: &Brep, face_id: u32) -> Option<f64> {
++        (std::ptr::eq(self.source, source) && self.source_id == source_id && std::ptr::eq(self.solid, solid) && self.face_id == face_id)
++            .then_some(self.lower_mm)
++    }
++}
++
+ /// Positive lower clearance in mm for the rectangle and its native corner joins.
+ /// Requires trusted native shell orientation and identification by checked split
+ /// history. The record topology connects edges at shared vertex identities; the
+-/// differing pcurve limits are not identified as equal UV coordinates. The
+-/// simple-region argument isolates each native tolerance join in its own corner
+-/// neighborhood, and clearance covers the neighborhoods, too.
+-pub(in crate::splitface) fn clearance(source: &Brep, source_id: u32, solid: &Brep, face_id: u32) -> Option<f64> {
++/// differing pcurve limits are not identified as equal UV coordinates. Each UV
++/// join must have a proved simple continuation, possibly after an exact retrace
++/// cancels in the native winding walk. Clearance covers the unchanged joins.
++/// `None` supplies no witness; an unsupported join is not a fallback.
++pub(in crate::splitface) fn clearance<'a>(source: &'a Brep, source_id: u32, solid: &'a Brep, face_id: u32) -> Option<SectionClearance<'a>> {
+     let pair = atlas::pair(source, source_id, solid, face_id)?;
+     let source_face = source.faces.get(source_id as usize)?;
+     let face = solid.faces.get(face_id as usize)?;
+@@ -53,14 +70,17 @@
+     let ur = join(join(right.u, point(bottom.u[1])), point(top.u[1]));
+     let vb = join(join(bottom.v, point(left.v[0])), point(right.v[0]));
+     let vt = join(join(top.v, point(left.v[1])), point(right.v[1]));
+-    // These disjoint corner boxes make each monotone arc enter and leave its
+-    // adjacent boxes once; the two generators do the same. Outside the boxes the
+-    // four cores are disjoint graphs. Contracting boxes for the branch argument
+-    // yields the ordinary oriented rectangle, rather than its periodic complement.
+-    // The *entire* boxes are retained below for geometry and clearance.
++    // The boxes separate nonadjacent parts. Monotonicity gives a single visit
++    // by each side, but does not rule out adjacent-side crossings inside a box.
+     if !(ul[1] < ur[0] && vb[1] < vt[0]) {
+         return None;
+     }
++    for (arc, upper) in [(order[1], false), (order[3], true)] {
++        prove_join(&edges[arc].pcurve, left, chart.angular_axis, false, upper)?;
++        prove_join(&edges[arc].pcurve, right, chart.angular_axis, true, upper)?;
++    }
++    // Keep the entire original corner boxes, including the tails that cancel
++    // in winding; the native query can still report a point near them as On.
+     let generated_net = Net::new(face, chart)?;
+     let margin = margins(&pair, source_face, [ul, ur], [vb, vt])?;
+ 
+@@ -104,7 +124,7 @@
+     }
+     let total = fixed.add(I::point(edge_error))?;
+     let clearance = I::point(margin).sub(total)?.lo;
+-    (clearance > 0.0).then_some(clearance)
++    (clearance > 0.0).then_some(SectionClearance { source, source_id, solid, face_id, lower_mm: clearance })
+ }
+ 
+ fn one_shell(record: &Brep) -> Option<&[OrientedFace]> {
+@@ -198,6 +218,37 @@
+     Some(order)
+ }
+ 
++/// The verified cubic is strictly monotone in angle, and its active interval
++/// consists of four clamped Bézier spans (checked by `lift_bound`). The winding
++/// walk at the pinned native revision joins consecutive UV endpoints by a
++/// straight segment. Prove the local path with that segment, not a snapped join.
++fn prove_join(arc: &Curve2, generator: Side<'_>, angular: usize, right: bool, upper: bool) -> Option<()> {
++    let Curve2::Spline { points, .. } = arc else { return None };
++    let p: &[[f64; 2]; 13] = points.as_slice().try_into().ok()?;
++    let from_start = (p[0][angular] < p[12][angular]) != right;
++    let from_end = |i: usize| p[if from_start { i } else { 12 - i }];
++    let u = generator.u[0];
++    let v = generator.v[usize::from(upper)];
++    let inward = |x| if right { x < u } else { x > u };
++    let end = from_end(0);
++    if inward(end[angular]) {
++        // The connector's angles are between the generator and the arc end.
++        // Strict angular monotonicity keeps the rest of the arc off it.
++        return Some(());
++    }
++    if end[angular] == u {
++        // A vertical connector outside the generator, or an exact common
++        // endpoint. Do not infer a join when the arc hits the generator interior.
++        return (if upper { end[1 - angular] >= v } else { end[1 - angular] <= v }).then_some(());
++    }
++    // An overhang crosses the generator angle exactly once. Require that crossing
++    // strictly inside the terminal span and on the generator END's height.
++    // Then the terminal tail and the straight connector traverse exactly the
++    // same horizontal interval in opposite directions, by the loop order proof.
++    // They cancel in winding; a noncollinear interior crossing cannot do so.
++    (inward(from_end(3)[angular]) && (0..4).all(|i| from_end(i)[1 - angular] == v)).then_some(())
++}
++
+ fn point(x: f64) -> [f64; 2] {
+     [x; 2]
+ }
+@@ -208,7 +259,7 @@
+ 
+ /// Lower bounds before the composed error is deducted. Opposite side corridors
+ /// must remain disjoint at that same error, hence their half-separation terms.
+-pub(in crate::splitface) fn margins(
++fn margins(
+     pair: &atlas::AtlasPair,
+     source_face: &solidcore_record::brep::Face,
+     [left, right]: [[f64; 2]; 2],
+@@ -277,3 +328,16 @@
+ fn separation(a: I, b: I) -> Option<f64> {
+     Some(I::point(a.lo).sub(I::point(b.hi))?.lo.max(I::point(b.lo).sub(I::point(a.hi))?.lo))
+ }
++
++#[cfg(test)]
++pub(in crate::splitface) fn test_margins(
++    source: &Brep,
++    source_id: u32,
++    solid: &Brep,
++    face_id: u32,
++    angular: [[f64; 2]; 2],
++    axial: [[f64; 2]; 2],
++) -> Option<f64> {
++    let pair = atlas::pair(source, source_id, solid, face_id)?;
++    margins(&pair, source.faces.get(source_id as usize)?, angular, axial)
++}
