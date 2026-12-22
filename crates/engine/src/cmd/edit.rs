@@ -1101,7 +1101,7 @@ fn command_profiles(set: &Value, cmd: &str) -> Result<Value> {
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
+const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "unlinked"];
 
 /// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes
 /// (#1134): each name in the merged definition resolves to the feature's id, refused when it

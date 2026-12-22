@@ -129,6 +129,32 @@ mod tests {
         assert_eq!(s.execute("component.properties", &json!({})).unwrap(), mass);
     }
 
+    /// A stock grade of the grade library can be inspected before a design uses it, after the
+    /// built-in materials and the design's own: its density, designation and sources, and its
+    /// validated card when it has one (a grade read from supplier datasheets has sources but no
+    /// card). Read-only.
+    #[test]
+    fn inspecting_a_library_grade_shows_its_sources_with_or_without_a_card() {
+        let mut s = fixture();
+        let doc = s.doc.clone();
+        let before = (s.revision, s.evaluations, s.undo.len(), s.redo.len(), s.camera, s.selection.clone());
+        let grade = s.execute("material.inspect", &json!({"material":" 6061-t6 "})).unwrap();
+        assert_eq!((grade["name"].as_str(), grade["kind"].as_str(), grade["user"].as_bool()), (Some("6061-T6"), Some("library_grade"), Some(false)));
+        assert_eq!(grade["density_g_cm3"], 2.7);
+        let sources = grade["sources"].as_array().unwrap();
+        assert!(!sources.is_empty() && sources.iter().all(|s| s["reference"].as_str().is_some_and(|r| r.starts_with("https://"))), "{grade}");
+        assert_eq!(grade["physical_card"]["sources"][0]["id"], sources[0]["id"], "{grade}");
+        assert_eq!(grade["density_comparison"]["matches_within_relative_tolerance"], true, "the card's density is the grade's: {grade}");
+        let datasheet = s.execute("material.inspect", &json!({"material":"S235JR"})).unwrap();
+        assert!(datasheet["physical_card"].is_null(), "{datasheet}");
+        assert_eq!(datasheet["density_g_cm3"], 7.85);
+        assert!(datasheet["sources"].as_array().is_some_and(|s| s.len() == 2 && s.iter().all(|s| s["figure"].is_string())), "{datasheet}");
+        let sintered = s.execute("material.inspect", &json!({"material":"pa12"})).unwrap();
+        assert_eq!(sintered["processes"], json!(["SLS", "selective laser sintering", "激光烧结"]));
+        assert!(Arc::ptr_eq(&doc, &s.doc));
+        assert_eq!(before, (s.revision, s.evaluations, s.undo.len(), s.redo.len(), s.camera, s.selection.clone()));
+    }
+
     #[test]
     fn directional_command_reports_modulus_and_preserves_state_on_refusal() {
         let mut s = Session::default();

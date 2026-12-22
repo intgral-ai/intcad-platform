@@ -1310,6 +1310,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     }
     if let FeatureKind::Import { step, .. } = &f.kind {
         let mut g = f.clone();
+        // What its bodies keep from a design once linked is read beside the model, never by it.
+        g.unlinked.clear();
         if let FeatureKind::Import { step: text, .. } = &mut g.kind {
             let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
             *text = Arc::from(format!("{digest:016x}:{}", step.len()));
