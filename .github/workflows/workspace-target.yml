@@ -195,7 +195,10 @@ jobs:
           fi
           work_dir="$root/workspace-full"
           mkdir -p "$work_dir"
-          echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
+          {
+            echo "WORK_DIR=$work_dir"
+            echo "ROOT_DIR=$root"
+          } >> "$GITHUB_ENV"
           gh run download "$GITHUB_RUN_ID" -n "workspace-archive-$TARGET" -D "$work_dir"
           python_bin=python3
           command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
@@ -205,8 +208,22 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
+          # The runner starts bash with -e. A failing test makes nextest exit with 100, and the
+          # step must go on to keep the report: without it the judge sees no result at all.
+          set +e
           set -uo pipefail
-          cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --extract-to "$WORK_DIR/unpacked" \
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # The hosted runner spells its temporary folder with a short (8.3) name,
+            # C:\Users\RUNNER~1\..., and the engine's path checks refuse short names by design.
+            mkdir -p "$ROOT_DIR/tmp"
+            TMP=$(cygpath -w "$ROOT_DIR/tmp")
+            TEMP=$TMP
+            export TMP TEMP
+          fi
+          # Unpacked below the root, the tests' target directory is where the build job had it
+          # ($ROOT_DIR/target), so a path a build script gave a test at compile time (OUT_DIR)
+          # still names a file here.
+          cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --extract-to "$ROOT_DIR" --extract-overwrite \
             --workspace-remap "$GITHUB_WORKSPACE" \
             --profile ci --no-fail-fast --partition "count:$SHARD/$SHARDS" 2>&1 | tee "$WORK_DIR/shard.log"
           status=${PIPESTATUS[0]}

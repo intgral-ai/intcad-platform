@@ -79,6 +79,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # The runner starts bash with -e. Every target is judged, whatever the one before it gave.
+          set +e
           set -uo pipefail
           test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "::error::checked out $(git rev-parse HEAD), expected $HEAD_SHA"; exit 1; }
           work="$RUNNER_TEMP/workspace-full-bind"
