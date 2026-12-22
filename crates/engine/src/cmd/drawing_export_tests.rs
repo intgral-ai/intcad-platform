@@ -2859,7 +2859,7 @@ fn views_sharing_a_centre_export_the_same_bytes_too() {
 }
 
 /// Intcad (INT-1556, D1): the sheet-metal bracket of `tests/action_matrix/designs` gets a drawing
-/// with one base view by commands alone, and the sheet exports as a PDF.
+/// with one base view by commands alone, and the sheet exports as a PDF and as a DXF.
 ///
 /// Exporting twice gives the same bytes. Running the commands again in a new session gives the
 /// same bytes too once the provenance stamp is left out: a session draws its ids at random, the
@@ -2890,7 +2890,16 @@ fn the_sheet_metal_bracket_exports_its_base_view_as_a_pdf() {
     let plain = exported(&mut s, unstamped.clone());
     assert!(plain == exported(&mut drawn(), unstamped), "the same commands give the same unstamped PDF");
     assert!(plain != stamped, "the stamp is drawn");
+
+    // The same sheet as a DXF: the same bytes twice, and from a second session without the stamp.
+    let (reply, dxf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    assert_eq!(reply["views"][0]["status"], json!("drawn"), "{reply}");
+    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    assert!(dxf == exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"})), "exporting twice gives the same DXF");
+    let unstamped = json!({"sheet": "Sheet 1", "format": "dxf", "stamp": false});
+    assert!(exported(&mut s, unstamped.clone()) == exported(&mut drawn(), unstamped), "the same commands give the same unstamped DXF");
     if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        std::fs::write(std::path::Path::new(&folder).join("sheet-metal-bracket-base-view.dxf"), &dxf).unwrap();
         std::fs::write(std::path::Path::new(&folder).join("sheet-metal-bracket-base-view.pdf"), &stamped).unwrap();
     }
 }
