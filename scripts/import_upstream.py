@@ -56,6 +56,7 @@ tests/step-conformance tests/step-regressions tests/synthetic-step tests/taper t
 tests/kernel-cases/import
 tests/kernel-cases/booleans/3612-circular-pattern-of-spoke-tangent-to-hub
 tests/QUARANTINED_TESTS
+scripts/usd-validate.py
 """.split()
 
 REPLACED = [f"crates/{c}" for c in CRATES] + SOLIDCORE + OTHER

@@ -111,7 +111,10 @@ mod tests {
         assert!(flatpak_twins(&ours, std::ffi::OsStr::new("org.example.Other"), home).is_empty());
     }
 
+    // Intcad: the desktop entry is upstream's Linux packaging, under its brand, and is not
+    // imported. A host that packages an app tests its own entry.
     #[test]
+    #[ignore = "reads upstream's Linux packaging files (assets/platforms/linux), which this repository does not carry"]
     fn the_desktop_entry_is_named_after_the_app_id() {
         // The window's Wayland app_id / X11 class is APP_ID; the desktop names it and its file
         // name, so docks find the entry and its icon.

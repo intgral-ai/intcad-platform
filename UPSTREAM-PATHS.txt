@@ -10524,3 +10524,4 @@ f4f5aef48b64ce650b87c8a493b54b87f09b822b6ed594287d351af4efd3d3dc  tests/kernel-c
 82c132da89956d98645f16541f8041acc3f2c51350290c95a5ba44e597a67718  tests/kernel-cases/booleans/3612-circular-pattern-of-spoke-tangent-to-hub/expected.json
 b1eedbbe3b088a8d89462a2b9c1501d7055da09c91f45b27960908ed7a76fd82  tests/kernel-cases/booleans/3612-circular-pattern-of-spoke-tangent-to-hub/recipe.json
 30539ecac34f86006e28f7f2e9e60347da5980f442dd4dcb45d055d2dd9cc27f  tests/QUARANTINED_TESTS
+9f670d39b47368933caebeeadc560b115da1bcc979a57ed423607d201503a90e  scripts/usd-validate.py
