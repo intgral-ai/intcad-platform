@@ -20,7 +20,9 @@ mod tests {
     #[test]
     fn the_licences_are_built_in() {
         assert!(super::LICENSE_MIT.contains("MIT License") && super::LICENSE_APACHE.contains("Apache License"));
-        assert!(super::THIRD_PARTY.contains("wgpu") && super::THIRD_PARTY.contains("egui"));
+        // Intcad: the engine's own dependencies. Upstream's list names its app's too (wgpu, egui),
+        // which this repository does not build.
+        assert!(super::THIRD_PARTY.contains("\nserde_json ") && super::THIRD_PARTY.contains("\nttf-parser "));
         assert!(super::all().contains("NOTICE"));
     }
 }

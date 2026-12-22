@@ -1,5 +1,8 @@
 //! Generator-profile callbacks and returned data; the shared runtime tests its sandbox.
 
+// Intcad: most of what is here serves the tests behind the `scripts` feature.
+#![cfg_attr(not(feature = "scripts"), allow(unused_imports, dead_code))]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -20,6 +23,8 @@ fn fields(v: serde_json::Value) -> Params {
     v.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn resolve_returns_data_and_can_use_table_and_code_template() {
     let s = script(
@@ -42,6 +47,8 @@ fn resolve_returns_data_and_can_use_table_and_code_template() {
     assert_eq!(e, ScriptError::Refused { kind: RefusalKind::NotModelled, message: "no row for size 9".into() });
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn a_script_without_resolve_gives_none_and_a_throw_is_a_script_error() {
     assert_eq!(script("fn other(x) { x }").unwrap().resolve(&Params::new()).unwrap(), None);
@@ -51,6 +58,8 @@ fn a_script_without_resolve_gives_none_and_a_throw_is_a_script_error() {
     assert!(matches!(s.resolve(&Params::new()), Err(ScriptError::Script(_))));
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn describe_returns_text_or_nothing() {
     let s = script(r#"fn describe(p) { "rail " + p.length }"#).unwrap();
@@ -80,6 +89,8 @@ fn csv_keys_keep_their_original_decimal_spelling() {
     assert_eq!(t.row("abc").unwrap()[1].1, &json!("needs_review"));
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn matched_template_is_per_call_and_does_not_leak_to_the_next_call() {
     let templates = ["A{size: int 7..15}", "B{size: int 7..15}"].iter().map(|source| Template::parse(source, &Declared::new()).unwrap()).collect();
@@ -93,6 +104,8 @@ fn matched_template_is_per_call_and_does_not_leak_to_the_next_call() {
     assert!(s.resolve_in(&f, 2).is_err());
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn generator_fields_keep_options_and_raw_data() {
     let s = script("fn resolve(f) { #{ options: f.options, raw: f.raw } }").unwrap();

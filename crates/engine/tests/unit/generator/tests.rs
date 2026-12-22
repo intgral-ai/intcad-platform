@@ -3,6 +3,9 @@
 //! configuration table, a free `length` with a declared range, and a row of pegs whose count
 //! follows the length.
 
+// Intcad: most of what is here serves the tests behind the `scripts` feature.
+#![cfg_attr(not(feature = "scripts"), allow(unused_imports))]
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -136,6 +139,19 @@ fn refusals_say_why() {
     }
 }
 
+/// Intcad: without the script runtime, a package that has a script is refused when it is loaded,
+/// and the refusal says why. A package without a script loads and resolves as before.
+#[cfg(not(feature = "scripts"))]
+#[test]
+fn a_package_with_a_script_is_refused_without_the_script_runtime() {
+    let dir = nut_package(None);
+    std::fs::write(dir.path().join("generator.rhai"), "fn resolve(f) { () }\n").unwrap();
+    let refused = Package::load(dir.path()).err().expect("a package with a script loads");
+    assert!(refused.to_string().contains("this build does not run generator scripts"), "{refused}");
+}
+
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn a_package_with_a_script_resolves_through_rhai_and_tables() {
     let dir = nut_package(Some(MANIFEST.replace("row_from = [\"size\"]\n", "").as_str()));
@@ -163,6 +179,8 @@ fn a_package_with_a_script_resolves_through_rhai_and_tables() {
     assert_eq!(g.parse("TN-M8-60").unwrap_err().kind, RefusalKind::Invalid);
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn hostile_packages_are_refused_in_words() {
     let bad_manifests = [
@@ -226,6 +244,8 @@ fn installed_generators_are_listed_by_folder_and_a_broken_one_is_skipped() {
     assert_eq!(skipped.len(), 1, "{skipped:?}");
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn options_outside_the_code_reach_the_script_and_a_tables_columns_are_the_provenance() {
     let dir = nut_package(None);
@@ -312,6 +332,8 @@ fields = { series = "B" }
     assert_eq!(g.code_for(&fields, Some("X{n: int 5..12}")).unwrap().1, "X12");
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn script_code_template_uses_the_template_that_matched() {
     let manifest = r#"
@@ -366,6 +388,8 @@ fn dangling_separators_use_the_default_package_no_match_message() {
     }
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn a_raw_fallback_preserves_the_scripts_own_refusal_message() {
     let manifest = format!("{MANIFEST}\n[[template]]\npattern = \"{{raw: rest}}\"\n");

@@ -125,7 +125,9 @@ fn flip_is_refused_on_a_face() {
 /// same bodies and save and reopen unchanged.
 #[test]
 fn older_designs_open_rebuild_and_save_unchanged() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/solidcraft-cli/tests/corpus");
+    // Intcad: upstream keeps these designs under `apps/solidcraft-cli`; here the same files are
+    // in `tests/corpus`.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
     let mut files: Vec<_> =
         std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "solidcraft")).collect();
     files.sort();

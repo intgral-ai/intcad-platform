@@ -26,8 +26,9 @@ fn only_test_code_can_stop_a_plugin_time_limit_clock() {
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
-    for dir in ["crates", "apps"] {
-        rust_files(&root.join(dir), &mut files);
+    // Intcad: this repository has no `apps` folder, so only the folders it has are scanned.
+    for dir in ["crates", "apps"].map(|dir| root.join(dir)).iter().filter(|dir| dir.is_dir()) {
+        rust_files(dir, &mut files);
     }
     let mut found = 0;
     let mut outside_tests = Vec::new();

@@ -198,6 +198,8 @@ fn a_limit_marked_enforce_on_edit_holds_on_an_ordinary_parameter_change() {
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn parse_refuses_a_resolution_outside_the_source_limits() {
     let dir = nut_package(None);
@@ -234,6 +236,8 @@ fn insertion_metadata_refusal_rolls_back_the_whole_part() {
     assert_eq!(body_count(&mut s), 0);
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn field_insertion_uses_the_same_canonical_choices_as_code_insertion() {
     let dir = nut_package(None);
@@ -251,6 +255,8 @@ fn field_insertion_uses_the_same_canonical_choices_as_code_insertion() {
     assert_eq!(r["configuration"], "M6");
 }
 
+// Intcad: needs the script runtime, which this repository does not carry (the `scripts` feature).
+#[cfg(feature = "scripts")]
 #[test]
 fn invalid_examples_fail_when_the_resolver_cannot_decide() {
     let dir = nut_package(None);
