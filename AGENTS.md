@@ -39,19 +39,35 @@ release or a grant of rights to redistribute assets.
 
 ## Platform scope
 
-- Keep the generic CAD engine, document, IO and geometry crates only. Private
-  DFM rules/facts, part tickets/goals, Agent/MCP setup, accounts, entitlement, product
-  UI, apps, packaging and service configuration must not enter this repository.
+- Keep the generic CAD engine and the libraries it needs: geometry, sketch, the kernel with its
+  interface layer, document, IO, the engine, the feature crates (`feature-*`), the data crates
+  that have no UI toolkit (viewport, views, text catalogues, panel placement), and the kernel
+  vendored under `solidcore/`.
+- These must not enter this repository: UI toolkit code, apps, packaging, the plugin and script
+  runtimes, render texture and HDR payloads, brand material, private DFM rules/facts, part
+  tickets/goals, Agent/MCP setup, accounts, entitlement and service configuration.
 - A package or command that only exists to serve one of those private systems does not
   belong here. Do not reintroduce it through a dependency, registry entry, schema,
   error string, test fixture or cached resource.
 - Do not add a second serialization, a mock engine, a path override to a private
   checkout, a weakened test, or a renamed file format.
 
+## Upstream
+
+- The engine-side crates, `solidcore/` and the data they read come from
+  [tangency-labs/solidcraft](https://github.com/tangency-labs/solidcraft) at the commit named in
+  `scripts/import_upstream.py`. `UPSTREAM-PATHS.txt` lists every imported file with its
+  SHA-256, and `scripts/import_upstream.py <checkout> --check` reports what differs here.
+- Upstream's code is the base: change an imported file only where this repository must differ,
+  and keep the change small so that the next import stays readable. Files this repository must
+  not hold are named in the script's `EXCLUDED` list with the reason.
+- `craft-plugin-wasm` and `craft-script` are workspace members that no member depends on.
+  Build and test with `--workspace --exclude craft-plugin-wasm --exclude craft-script`.
+
 ## Code
 
-- Layer order: `geom -> sketch/kernel/render -> doc -> io -> engine`. A lower layer
-  must not depend on a higher one.
+- Layer order: `geom`, `kernel`, `sketch` and `render` are below `doc`, `doc` is below `io`, and
+  `io` is below `engine`. A lower layer must not depend on a higher one.
 - Non-test code contains no `unsafe`, `unwrap`, `expect`, `panic!`, `todo!` or
   `unimplemented!`. Errors carry what the caller needs to act on.
 - Model decisions use exact geometry; approximate display data is never authoritative.
@@ -62,8 +78,12 @@ release or a grant of rights to redistribute assets.
 
 - A design-format change is one new pending file, not an edit of shared format state.
 - Every non-code asset is listed in `ATTRIBUTION.md` with author, source and licence.
-- Platform candidates preserve pre-existing design compatibility and the generic
-  save/reopen regression.
+- Platform candidates keep designs of format 50 and earlier, and of every format saved since
+  the upstream sync, opening, and keep the generic save/reopen regression. Designs in
+  Intcad's own formats 51 and 52 are refused with the reason (`UNMIGRATED_FORMATS`).
+- `ATTRIBUTION.md` and `THIRD-PARTY-LICENSES.txt` are checked by
+  `scripts/check_attribution.py` and `scripts/third_party_licences.py --check`; dependency
+  licences by `cargo deny check licenses sources bans`.
 - Tests go in the area's existing test file. Never report an unrun check.
 
 ## Provenance
