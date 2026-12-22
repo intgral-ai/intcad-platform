@@ -117,8 +117,8 @@ class PolicyTests(unittest.TestCase):
     def test_public_policy_keeps_two_required_supplements_and_two_limits(self):
         policy = json.loads(Path(__file__).with_name("release-eligibility-policy.json").read_text())
         self.assertEqual(policy["source"], {
-            "revision": "e8c576e144d40e69d2875eac7c4b4da5d28adede",
-            "tree": "2efa85c766d2f8210b43e6c76f1912c423da881c",
+            "revision": "02b4f5166895589d9044d491fc6679d352a60ac9",
+            "tree": "c941eb69e2d29f4df23c9f6e63a5996aa7289f4b",
             "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1",
         })
         self.assertEqual({target: p["native-all"]["cases"] for target, p in policy["targets"].items()}, {
