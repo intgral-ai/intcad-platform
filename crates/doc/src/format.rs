@@ -635,6 +635,24 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
     }
 }
 
+/// The design formats this build refuses: Intcad's own 51 and 52, saved before it took up
+/// upstream's formats. They hold other changes than the 51 and 52 this build knows, so upgrading
+/// one from its number would skip steps it needs and could change its geometry without a word.
+pub const UNMIGRATED_FORMATS: std::ops::RangeInclusive<u32> = 51..=52;
+
+/// Refuse a design of one of the [`UNMIGRATED_FORMATS`], saying why and what to do.
+fn refuse_unmigrated(version: u32) -> Result<()> {
+    if UNMIGRATED_FORMATS.contains(&version) {
+        return Err(DocError::Invalid(format!(
+            "this design is in format {version}, saved by an Intcad release before 0.1.5. This version cannot open formats {} and {}: \
+             open it in the release that saved it, or build it again from its commands",
+            UNMIGRATED_FORMATS.start(),
+            UNMIGRATED_FORMATS.end()
+        )));
+    }
+    Ok(())
+}
+
 /// Read a design file's JSON, upgrading older formats.
 ///
 /// Current-version files that need no JSON-level upgrade steps are validated and deserialized
@@ -645,6 +663,7 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 /// (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
+    refuse_unmigrated(header.version)?;
     if header.too_large {
         return Err(match DESIGN.newer(header.version, header.applied.as_deref()) {
             Some(newer) => crate::newer_file::unreadable(&newer, "a list in it is past what a design may hold (document too large)"),
@@ -3472,6 +3491,28 @@ mod tests {
         assert_eq!(read(&migrated.to_json()).unwrap(), migrated);
         let fresh = doc.resolve_plane(&values, &crate::PlaneRef::Origin { name: "XZ".into() }, 0).unwrap();
         assert_eq!(fresh.normal(), cad_values::Vec3::Y);
+    }
+
+    /// Intcad saved formats 51 and 52 with other changes than this build's 51 and 52, so a design
+    /// in either is refused with the reason; the formats on both sides of them still open.
+    #[test]
+    fn intcads_own_formats_51_and_52_are_refused_and_their_neighbours_open() {
+        let mut v: Value = serde_json::from_str(&Document::new("A").to_json()).unwrap();
+        for format in UNMIGRATED_FORMATS {
+            v["format"] = Value::from(format_string(format));
+            let refusal = read(&v.to_string()).unwrap_err().to_string();
+            assert!(refusal.contains(&format!("is in format {format}")), "{refusal}");
+            assert!(refusal.contains("cannot open formats 51 and 52"), "{refusal}");
+            assert!(!refusal.contains("SolidCraft"), "{refusal}");
+            // A list of applied changes beside the number changes nothing: the number is refused.
+            v["format_pending"] = serde_json::json!(["fillet-turn"]);
+            assert!(read(&v.to_string()).unwrap_err().to_string().contains(&format!("is in format {format}")));
+            v.as_object_mut().unwrap().remove("format_pending");
+        }
+        for format in [UNMIGRATED_FORMATS.start() - 1, UNMIGRATED_FORMATS.end() + 1] {
+            v["format"] = Value::from(format_string(format));
+            assert_eq!(read(&v.to_string()).unwrap().format, format_string(FORMAT), "format {format}");
+        }
     }
 
     #[test]

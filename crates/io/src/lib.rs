@@ -3329,6 +3329,19 @@ mod test_unmeshable {
 
 #[cfg(test)]
 mod tests {
+    /// Designs Intcad saved in its own format 51 (by intcad-platform caf5894) are refused with the
+    /// reason: the two-sided extrude would otherwise open with its second side moved.
+    #[test]
+    fn designs_saved_in_intcads_format_51_are_refused() {
+        for bytes in [
+            include_bytes!("../../../tests/fixtures/intcad-format-51/sheet-metal-bracket.solidcraft").as_slice(),
+            include_bytes!("../../../tests/fixtures/intcad-format-51/two-sided-extrude.solidcraft").as_slice(),
+        ] {
+            let refusal = super::read_design(bytes).unwrap_err().to_string();
+            assert!(refusal.contains("is in format 51") && refusal.contains("cannot open formats 51 and 52"), "{refusal}");
+        }
+    }
+
     use super::*;
     use cad_geom::det::DetMath;
     use cad_values::Vec3;

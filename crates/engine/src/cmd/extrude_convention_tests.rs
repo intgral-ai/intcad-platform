@@ -409,10 +409,12 @@ fn an_older_through_all_with_a_negative_distance_keeps_its_side() {
         let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
         assert!((deep(&reopened) - today).abs() < 0.05, "{direction} reopened: {} deep, want {today}", deep(&reopened));
         let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-        saved["format"] = json!("solidcraft/51");
+        // Upstream uses format 51 here. Intcad refuses 51 and 52 (its own formats), so the older
+        // design is the last one before them: the step under test is a format 76 change.
+        saved["format"] = json!("solidcraft/50");
         saved.as_object_mut().unwrap().remove("format_pending");
         let old = Session::new(Document::from_json(&saved.to_string()).unwrap());
-        assert!((deep(&old) - older).abs() < 0.05, "{direction} format 51: {} deep, want {older}", deep(&old));
+        assert!((deep(&old) - older).abs() < 0.05, "{direction} format 50: {} deep, want {older}", deep(&old));
         let again = Session::new(Document::from_json(&old.doc.to_json()).unwrap());
         assert!((deep(&again) - older).abs() < 0.05, "{direction} saved again: {} deep, want {older}", deep(&again));
     }
