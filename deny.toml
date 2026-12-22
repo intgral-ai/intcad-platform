@@ -1,4 +1,4 @@
-# Licences remain covered by `cargo xtask licences --check`.
+# Licences are checked here (see [licenses]); upstream's `cargo xtask licences` is not imported.
 [advisories]
 # The nightly command downgrades only this diagnostic with --warn unmaintained.
 unmaintained = "all"
@@ -13,5 +13,31 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# solidcore, pinned by rev in Cargo.toml (the kernel behind crates/smlib).
-allow-git = ["https://github.com/tangency-labs/solidcore", "https://github.com/intgral-ai/solidcore"]
+# The kernel is vendored under solidcore/: no git source is allowed.
+allow-git = []
+
+# The plugin and script runtimes are workspace members that no other member depends on (see
+# Cargo.toml): what they alone bring in is not part of any build this repository ships.
+[graph]
+exclude = ["craft-plugin-wasm", "craft-script"]
+
+# Every dependency must offer one of these licences. A dependency under a dual licence passes
+# when one side is listed: `self_cell` (Apache-2.0 OR GPL-2.0-only) is taken under Apache-2.0.
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    # Mozilla's root certificates as data (webpki-root-certs).
+    "CDLA-Permissive-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.8
