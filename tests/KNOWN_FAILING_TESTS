@@ -1,15 +1,29 @@
 # Known failing tests for the full-workspace gate.
 #
-# Every entry must still run and fail on every target. The gate fails if a
-# listed test passes, is ignored, filtered or absent, or if any unlisted test
-# fails. The entries and their reasons are upstream SolidCraft's, from its
-# tests/KNOWN_FAILING_TESTS at fce2fded25a4b3be77c5ecab483a929d5c53c3b6, without
-# the one for a package this repository does not import.
+# Every entry must still run and fail: on every target, or on the targets it names. The gate
+# fails if a listed test passes where it is listed, is ignored, filtered or absent, or if any
+# other test fails.
 #
 # Format: <package>::<test path> <reason>
+#     or: <package>::<test path> [<target>,<target>] <reason>
+# The second form is a test that fails on the targets it names and must pass on the others.
+# Targets are written in this order: x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc,
+# aarch64-apple-darwin.
+
+# Upstream SolidCraft's entries and reasons, from its tests/KNOWN_FAILING_TESTS at
+# fce2fded25a4b3be77c5ecab483a929d5c53c3b6, without the one for a package this repository does
+# not import.
 
 solidcraft-engine::tests::fillet_fit_taper_closes_to_a_point fillet status 1001 on the taper fit (radius 16 closing to 0), as on C++
 solidcraft-kernel-solidcore::blend::corner_tests::a_round_ending_in_an_earlier_round_matches_both_together fillet status 1001 on the round that ends in the earlier one, as on C++
 solidcraft-kernel-solidcore::blend_corner::tests::issue2422_vertical_after_separate_bottom_rounds the vertical edge after the separate bottom rounds is refused as smooth ("its faces meet tangentially, so there is nothing to round"): the rounds leave it tangent at solidcore 8ddce9016
 solidcraft-kernel-solidcore::corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box at set backs 11 to 15 the G2 corner patch bulges past the box, by 3.4e-6 (set back 13) to 1.28e-3 (set back 12), as on C++
 solidcraft-kernel-solidcore::corner_g2::tests::the_box_corner_g2_patch_is_a_closed_solid_curvature_continuous_to_its_neighbours the fitted G2 corner patch bulges 6.9e-6 past the box (top at z 20.0000069), as on C++
+
+# Intcad: the render library without its payloads. This repository carries the catalogue and the
+# manifests, not the texture and HDR pack or the SELENE payloads (owner's decision, 21 December
+# 2026), and upstream's tests count what the payloads hold. The changes that fit the library to
+# this (INT-1556, package B5) remove these lines: the gate fails once one of them passes.
+solidcraft-engine::cmd::render::library::tests::authored_library_search_is_bounded_and_concepts_are_not_runtime_presets render.library.list counts 0 selene_appearances where the SELENE payload has 48; awaits INT-1556 B5
+solidcraft-engine::integration::unit::schema::render_library::tests::apply_and_prepare_commands_reply_with_their_schemas fewer surfaces can be applied than upstream's payload gives (48 where the test wants at least 90); awaits INT-1556 B5
+solidcraft-engine::integration::unit::schema::render_library::tests::render_library_commands_reply_with_their_schemas selene_appearances lists nothing without the SELENE payload; awaits INT-1556 B5

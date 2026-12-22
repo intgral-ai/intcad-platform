@@ -68,6 +68,24 @@ class LedgerTests(unittest.TestCase):
             {"solidcraft-engine::tests::a_test": "it fails as on C++", "solidcraft-engine::integration::b": "needs #12"},
         )
 
+    def test_an_entry_can_name_the_targets_it_fails_on(self) -> None:
+        linux, windows, mac = gate.TARGETS
+        text = f"e::tests::all on every target\ne::tests::two [{windows},{mac}] not on Linux\ne::tests::one [{windows}] no symbols\n"
+        every = {"e::tests::all": "on every target", "e::tests::two": "not on Linux", "e::tests::one": "no symbols"}
+        self.assertEqual(gate.parse_ledger(text), every)
+        self.assertEqual(gate.parse_ledger(text, windows), every)
+        self.assertEqual(gate.parse_ledger(text, mac), {"e::tests::all": "on every target", "e::tests::two": "not on Linux"})
+        self.assertEqual(gate.parse_ledger(text, linux), {"e::tests::all": "on every target"})
+
+    def test_target_lists_that_are_not_exact_are_refused(self) -> None:
+        linux, windows, mac = gate.TARGETS
+        for targets in ("", "x86_64-apple-darwin", f"{windows},{windows}", f"{mac},{windows}", f"{linux},{windows},{mac}", f"{windows}, {mac}"):
+            with self.assertRaises(gate.Refused, msg=targets):
+                gate.parse_ledger(f"e::tests::a [{targets}] reason\n")
+        # A test is listed once, whatever targets its lines name.
+        with self.assertRaises(gate.Refused):
+            gate.parse_ledger(f"e::tests::a [{windows}] one\ne::tests::a [{mac}] two\n")
+
     def test_inexact_lines_are_refused(self) -> None:
         for text in (
             "solidcraft-engine::tests::a\n",  # no reason
@@ -154,6 +172,13 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(self.problems(shards), [f"engine::integ::works: failed and is not in the ledger ({PANIC})"])
         self.assertEqual(self.problems(GOOD, ledger={}), [f"engine::tests::fails: failed and is not in the ledger ({PANIC})"])
 
+    def test_a_test_listed_for_other_targets_must_pass_here(self) -> None:
+        elsewhere = frozenset({"engine::tests::fails"})
+        problems = gate.judge(EXPECTED, GOOD, {}, elsewhere)["problems"]
+        self.assertEqual(problems, [f"engine::tests::fails: failed, and the ledger lists it for other targets only ({PANIC})"])
+        passes = [{"engine::tests::passes": "passed", "engine::tests::fails": "passed"}, GOOD[1]]
+        self.assertEqual(gate.judge(EXPECTED, passes, {}, elsewhere)["problems"], [])
+
     def test_a_listed_test_that_passes_is_absent_or_crashes_fails(self) -> None:
         passes = [{"engine::tests::passes": "passed", "engine::tests::fails": "passed"}, GOOD[1]]
         self.assertEqual(self.problems(passes), ["engine::tests::fails: in the ledger and passes: remove its line"])
@@ -207,6 +232,15 @@ class CommandTests(unittest.TestCase):
         self.assertIn("2 JUnit reports for 3 shards", done.stderr)
         done, _ = self.judge_target("riscv64-unknown-none")
         self.assertEqual(done.returncode, 2)
+
+    def test_an_entry_for_one_target_is_judged_on_that_target_only(self) -> None:
+        linux, windows, _ = gate.TARGETS
+        (self.root / "ledger").write_text(f"engine::tests::fails [{windows}] it fails there\n", encoding="utf-8")
+        done, output = self.judge_target(windows)
+        self.assertEqual((done.returncode, json.loads(output.read_text())["knownFailures"]), (0, ["engine::tests::fails"]), done.stderr)
+        done, _ = self.judge_target(linux)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("engine::tests::fails: failed, and the ledger lists it for other targets only", done.stderr)
 
     def test_a_failing_target_exits_1_and_names_the_problem(self) -> None:
         (self.root / "junit/shard-2/junit.xml").write_text(junit({"engine::integ::works": "test abort"}), encoding="utf-8")

@@ -13,6 +13,10 @@ A target passes only when every expected test ran exactly once, every test in th
 as a test fails (a panic: exit code 101), and no other test failed. A listed test that passes,
 is missing or dies by a signal or a timeout fails the target, as does an unlisted failure.
 
+A ledger line is ``<test> <reason>`` for a test that fails on every target, or
+``<test> [<target>,<target>] <reason>`` for one that fails on the targets it names and must pass
+on the others.
+
 A test is named ``<binary id>::<test name>``, as nextest's JUnit report names it:
 ``solidcraft-engine::tests::a_test`` for a library's unit test and
 ``solidcraft-engine::integration::a_test`` for a test in ``tests/integration.rs``.
@@ -39,7 +43,7 @@ RUN_COMMAND = "cargo nextest run --archive-file {archive} --workspace-remap {wor
 LEDGER_PATH = "tests/KNOWN_FAILING_TESTS"
 # What a failing test's JUnit `failure` element says when the test panicked.
 PANIC_FAILURE = "test failure with exit code 101"
-LEDGER_LINE = re.compile(r"^([a-z0-9][a-z0-9-]*(?:::[A-Za-z_][A-Za-z0-9_]*)+) (\S.*)$")
+LEDGER_LINE = re.compile(r"^([a-z0-9][a-z0-9-]*(?:::[A-Za-z_][A-Za-z0-9_]*)+) (?:\[([^\] ]*)\] )?(\S.*)$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
@@ -66,20 +70,36 @@ def read_json(path: Path) -> dict:
     return value
 
 
-def parse_ledger(text: str) -> dict[str, str]:
-    """The ledger's tests and reasons. Any line that is not exact is refused."""
-    if text.startswith("﻿") or "\r" in text:
+def parse_ledger(text: str, target: str | None = None) -> dict[str, str]:
+    """The ledger's tests and reasons: all of them, or those that hold on `target`.
+
+    An entry holds on every target unless it names its targets, in brackets before the reason
+    and in the order of TARGETS. Any line that is not exact is refused.
+    """
+    if text.startswith("\ufeff") or "\r" in text:
         raise Refused("ledger must be UTF-8 without a BOM and with LF line endings")
+    seen: set[str] = set()
     entries: dict[str, str] = {}
     for number, line in enumerate(text.split("\n"), 1):
         if not line.strip() or line.startswith("#"):
             continue
         match = LEDGER_LINE.match(line)
         if match is None or line != line.rstrip():
-            raise Refused(f"ledger line {number}: expected `<binary id>::<test name> <reason>`")
-        test, reason = match.groups()
-        if test in entries:
+            raise Refused(f"ledger line {number}: expected `<binary id>::<test name> [<targets>] <reason>`")
+        test, only, reason = match.groups()
+        if test in seen:
             raise Refused(f"ledger line {number}: {test} is listed twice")
+        seen.add(test)
+        if only is None and reason.startswith("["):
+            raise Refused(f"ledger line {number}: a target list has no spaces, and a reason does not start with `[`")
+        if only is not None:
+            named = only.split(",")
+            if named != [known for known in TARGETS if known in named] or not named:
+                raise Refused(f"ledger line {number}: targets must be known ones, once each, in the order of {', '.join(TARGETS)}")
+            if len(named) == len(TARGETS):
+                raise Refused(f"ledger line {number}: every target is named: leave the brackets out")
+            if target is not None and target not in named:
+                continue
         entries[test] = reason
     return entries
 
@@ -136,8 +156,12 @@ def junit_results(path: Path) -> dict[str, str]:
     return results
 
 
-def judge(expected: list[str], shards: list[dict[str, str]], ledger: dict[str, str]) -> dict:
-    """One target's verdict: its totals and every way it falls short."""
+def judge(expected: list[str], shards: list[dict[str, str]], ledger: dict[str, str], elsewhere: frozenset[str] = frozenset()) -> dict:
+    """One target's verdict: its totals and every way it falls short.
+
+    `ledger` holds the entries of this target, and `elsewhere` the tests the ledger lists for
+    other targets only, which must pass here.
+    """
     problems: list[str] = []
     results: dict[str, str] = {}
     for index, shard in enumerate(shards, 1):
@@ -153,7 +177,9 @@ def judge(expected: list[str], shards: list[dict[str, str]], ledger: dict[str, s
         problems.append(f"{test}: in the ledger and not a test of this build")
     failed = {test: outcome for test, outcome in results.items() if outcome != "passed"}
     for test, outcome in sorted(failed.items()):
-        if test not in ledger:
+        if test in elsewhere:
+            problems.append(f"{test}: failed, and the ledger lists it for other targets only ({outcome})")
+        elif test not in ledger:
             problems.append(f"{test}: failed and is not in the ledger ({outcome})")
         elif outcome != PANIC_FAILURE:
             problems.append(f"{test}: in the ledger, and did not fail as a test fails ({outcome})")
@@ -175,11 +201,12 @@ def target_verdict(args: argparse.Namespace) -> dict:
         raise Refused("head sha is not a full commit id")
     expected, skipped = expected_tests(read_json(args.tests_list))
     ledger_raw = args.ledger.read_bytes()
-    ledger = parse_ledger(ledger_raw.decode("utf-8"))
+    ledger = parse_ledger(ledger_raw.decode("utf-8"), args.target)
+    elsewhere = frozenset(parse_ledger(ledger_raw.decode("utf-8"))) - frozenset(ledger)
     reports = sorted(args.junit_dir.glob("**/junit.xml"))
     if len(reports) != args.shards:
         raise Refused(f"{len(reports)} JUnit reports for {args.shards} shards")
-    verdict = judge(expected, [junit_results(report) for report in reports], ledger)
+    verdict = judge(expected, [junit_results(report) for report in reports], ledger, elsewhere)
     verdict.update(
         {
             "schemaVersion": 1,
