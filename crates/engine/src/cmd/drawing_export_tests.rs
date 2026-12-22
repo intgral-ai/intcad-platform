@@ -2857,3 +2857,40 @@ fn views_sharing_a_centre_export_the_same_bytes_too() {
         assert_eq!(export(), first);
     }
 }
+
+/// Intcad (INT-1556, D1): the sheet-metal bracket of `tests/action_matrix/designs` gets a drawing
+/// with one base view by commands alone, and the sheet exports as a PDF.
+///
+/// Exporting twice gives the same bytes. Running the commands again in a new session gives the
+/// same bytes too once the provenance stamp is left out: a session draws its ids at random, the
+/// stamp prints a hash of the design, and that hash covers the ids.
+#[test]
+fn the_sheet_metal_bracket_exports_its_base_view_as_a_pdf() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/action_matrix/designs/sheet-metal-bracket.json")).unwrap();
+    let drawn = || {
+        let mut s = Session::default();
+        for command in script["commands"].as_array().unwrap() {
+            run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+        }
+        run(&mut s, "drawing.create", json!({}));
+        let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+        assert!(made["view"].is_string(), "{made}");
+        s
+    };
+    let mut s = drawn();
+    let (reply, stamped) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert_eq!(reply["pages"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(reply["views"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(reply["views"][0]["status"], json!("drawn"), "{reply}");
+    assert!(stamped.starts_with(b"%PDF-"), "not a PDF");
+    assert!(stamped.len() > 1000, "{} bytes", stamped.len());
+    assert!(stamped == exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"})), "exporting twice gives the same PDF");
+
+    let unstamped = json!({"sheet": "Sheet 1", "format": "pdf", "stamp": false});
+    let plain = exported(&mut s, unstamped.clone());
+    assert!(plain == exported(&mut drawn(), unstamped), "the same commands give the same unstamped PDF");
+    assert!(plain != stamped, "the stamp is drawn");
+    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        std::fs::write(std::path::Path::new(&folder).join("sheet-metal-bracket-base-view.pdf"), &stamped).unwrap();
+    }
+}
