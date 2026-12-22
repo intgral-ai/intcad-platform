@@ -2,11 +2,14 @@
 #
 # Every entry must still run and fail on every target. The gate fails if a
 # listed test passes, is ignored, filtered or absent, or if any unlisted test
-# fails. There are exactly four entries; public upstream issue references only.
+# fails. The entries and their reasons are upstream SolidCraft's, from its
+# tests/KNOWN_FAILING_TESTS at fce2fded25a4b3be77c5ecab483a929d5c53c3b6, without
+# the one for a package this repository does not import.
 #
 # Format: <package>::<test path> <reason>
 
-solidcraft-engine::tests::fillet_fit_taper_closes_to_a_point fillet status 1001 on the taper fit closing from radius 16 to 0; the pinned kernel refuses it as the C++ reference does; upstream solidcraft#293
-solidcraft-kernel::blend::corner_tests::a_round_ending_in_an_earlier_round_matches_both_together fillet status 1001 on the round that ends in the earlier one, as on the C++ reference; upstream solidcore#3445
-solidcraft-kernel::corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box at set backs 11 to 15 the fitted G2 corner patch bulges past the box; upstream solidcore#3445 / solidcraft#16586
-solidcraft-kernel::corner_g2::tests::the_box_corner_g2_patch_is_a_closed_solid_curvature_continuous_to_its_neighbours the fitted G2 corner patch bulges past the box; upstream solidcore#3445 / solidcraft#16586
+solidcraft-engine::tests::fillet_fit_taper_closes_to_a_point fillet status 1001 on the taper fit (radius 16 closing to 0), as on C++
+solidcraft-kernel-solidcore::blend::corner_tests::a_round_ending_in_an_earlier_round_matches_both_together fillet status 1001 on the round that ends in the earlier one, as on C++
+solidcraft-kernel-solidcore::blend_corner::tests::issue2422_vertical_after_separate_bottom_rounds the vertical edge after the separate bottom rounds is refused as smooth ("its faces meet tangentially, so there is nothing to round"): the rounds leave it tangent at solidcore 8ddce9016
+solidcraft-kernel-solidcore::corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box at set backs 11 to 15 the G2 corner patch bulges past the box, by 3.4e-6 (set back 13) to 1.28e-3 (set back 12), as on C++
+solidcraft-kernel-solidcore::corner_g2::tests::the_box_corner_g2_patch_is_a_closed_solid_curvature_continuous_to_its_neighbours the fitted G2 corner patch bulges 6.9e-6 past the box (top at z 20.0000069), as on C++
