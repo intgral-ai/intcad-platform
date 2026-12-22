@@ -72,21 +72,27 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "::error::checked out $(git rev-parse HEAD), expected $HEAD_SHA"; exit 1; }
-          work_dir="${RUNNER_TEMP//\\//}/workspace-full"
-          mkdir -p "$work_dir"
-          # The test targets need tens of gigabytes. Hosted Windows runners have about 25 GB free
-          # on C: and 220 GB on D:, and hosted Linux runners have their spare disk at /mnt.
+          # The test targets and their archive need tens of gigabytes, and a runner whose system
+          # disk fills stops answering (run 51087752503 lost its Linux build that way, or to
+          # memory: its log was lost with it). Hosted Windows runners have about 25 GB free on C:
+          # and 220 GB on D:, and hosted Linux runners have their spare disk at /mnt. Everything
+          # this job writes goes there.
           if [ "$RUNNER_OS" = "Windows" ]; then
-            if [ -d 'D:/' ]; then target_dir='D:/ci-target'; else target_dir='C:/ci-target'; fi
-            mkdir -p "$target_dir"
+            if [ -d 'D:/' ]; then root='D:/ci'; else root='C:/ci'; fi
+            mkdir -p "$root"
           elif [ "$RUNNER_OS" = "Linux" ] && [ -d /mnt ] && sudo -n true 2>/dev/null; then
-            target_dir=/mnt/ci-target
-            sudo mkdir -p "$target_dir"
-            sudo chown "$(id -u):$(id -g)" "$target_dir"
+            root=/mnt/ci
+            sudo mkdir -p "$root"
+            sudo chown "$(id -u):$(id -g)" "$root"
+            # More swap, for the links of the large test executables side by side.
+            sudo fallocate -l 16G /mnt/ci-swap && sudo chmod 600 /mnt/ci-swap && sudo mkswap /mnt/ci-swap >/dev/null && sudo swapon /mnt/ci-swap || echo "no extra swap"
+            free -m || true
           else
-            target_dir="$work_dir/target"
-            mkdir -p "$target_dir"
+            root="${RUNNER_TEMP//\\//}"
           fi
+          work_dir="$root/workspace-full"
+          target_dir="$root/target"
+          mkdir -p "$work_dir" "$target_dir"
           {
             echo "WORK_DIR=$work_dir"
             echo "CARGO_TARGET_DIR=$target_dir"
@@ -102,6 +108,10 @@ jobs:
       - name: Build the test archive
         run: |
           set -euo pipefail
+          # Disk and memory every five minutes, for a build that stops without a word.
+          ( while sleep 300; do date -u '+%H:%M:%S'; df -h "$WORK_DIR" / 2>/dev/null | tail -n +2; free -m 2>/dev/null | tail -n +2; done ) &
+          watch=$!
+          trap 'kill "$watch" 2>/dev/null || true' EXIT
           cargo nextest archive --workspace --lib --bins --tests --cargo-profile ci --locked \
             --archive-file "$WORK_DIR/tests.tar.zst" 2>&1 | tee "$WORK_DIR/build.log"
           python_bin=python3
@@ -131,10 +141,10 @@ jobs:
           if-no-files-found: warn
           compression-level: 0
           path: |
-            ${{ runner.temp }}/workspace-full/tests.tar.zst
-            ${{ runner.temp }}/workspace-full/tests.tar.zst.sha256
-            ${{ runner.temp }}/workspace-full/tests-list.json
-            ${{ runner.temp }}/workspace-full/*.log
+            ${{ env.WORK_DIR }}/tests.tar.zst
+            ${{ env.WORK_DIR }}/tests.tar.zst.sha256
+            ${{ env.WORK_DIR }}/tests-list.json
+            ${{ env.WORK_DIR }}/*.log
 
   test:
     name: Test ${{ matrix.shard }}/8 (${{ matrix.target }})
@@ -185,7 +195,18 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "::error::checked out $(git rev-parse HEAD), expected $HEAD_SHA"; exit 1; }
-          work_dir="${RUNNER_TEMP//\\//}/workspace-full"
+          # The archive and what it unpacks to go on the large disk, as in the build job.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if [ -d 'D:/' ]; then root='D:/ci'; else root='C:/ci'; fi
+            mkdir -p "$root"
+          elif [ "$RUNNER_OS" = "Linux" ] && [ -d /mnt ] && sudo -n true 2>/dev/null; then
+            root=/mnt/ci
+            sudo mkdir -p "$root"
+            sudo chown "$(id -u):$(id -g)" "$root"
+          else
+            root="${RUNNER_TEMP//\\//}"
+          fi
+          work_dir="$root/workspace-full"
           mkdir -p "$work_dir"
           echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
           gh run download "$GITHUB_RUN_ID" -n "workspace-archive-$TARGET" -D "$work_dir"
@@ -198,7 +219,8 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -uo pipefail
-          cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" \
+          cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --extract-to "$WORK_DIR/unpacked" \
+            --workspace-remap "$GITHUB_WORKSPACE" \
             --profile ci --no-fail-fast --partition "count:$SHARD/$SHARDS" 2>&1 | tee "$WORK_DIR/shard.log"
           status=${PIPESTATUS[0]}
           echo "nextest exit $status" | tee -a "$WORK_DIR/shard.log"
@@ -215,8 +237,8 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
           path: |
-            ${{ runner.temp }}/workspace-full/report/junit.xml
-            ${{ runner.temp }}/workspace-full/shard.log
+            ${{ env.WORK_DIR }}/report/junit.xml
+            ${{ env.WORK_DIR }}/shard.log
 
   bind:
     name: Judge and bind three workspace results
