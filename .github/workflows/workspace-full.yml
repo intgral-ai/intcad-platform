@@ -93,7 +93,12 @@ jobs:
           } >> "$GITHUB_ENV"
           { rustc -Vv; cargo -V; cargo nextest --version; df -h "$work_dir" "$target_dir" || true; } | tee "$work_dir/context.log"
       - name: Fetch locked dependencies
-        run: cargo fetch --locked 2>&1 | tee "$WORK_DIR/fetch.log"
+        env:
+          # The repository's Cargo settings are offline: only this step may reach the network.
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked 2>&1 | tee "$WORK_DIR/fetch.log"
       - name: Build the test archive
         run: |
           set -euo pipefail
@@ -148,6 +153,9 @@ jobs:
             target: x86_64-pc-windows-msvc
           - runner: macos-15
             target: aarch64-apple-darwin
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     steps:
