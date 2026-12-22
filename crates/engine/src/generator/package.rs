@@ -431,7 +431,7 @@ impl Package {
         let script = match script_name {
             Some(name) => {
                 let path = inside(dir, &name)?;
-                let source = read_limited(&path, craft_script::Limits::generator().source_bytes, "the script")?;
+                let source = read_limited(&path, super::script::source_limit(), "the script")?;
                 Some(Script::compile(&source, templates_for_script, tables.clone()).map_err(GeneratorError::Script)?)
             }
             None => None,

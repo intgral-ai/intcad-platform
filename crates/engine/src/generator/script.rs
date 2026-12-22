@@ -6,6 +6,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(not(feature = "scripts"))]
+#[path = "script_off.rs"]
+mod off;
+#[cfg(not(feature = "scripts"))]
+pub use off::Script;
+#[cfg(not(feature = "scripts"))]
+pub(super) use off::source_limit;
+
+#[cfg(feature = "scripts")]
 use craft_script::{Compiled, HostError, Limits, Profile, Run, Runtime};
 use serde_json::Value as Json;
 
@@ -59,6 +68,7 @@ impl std::fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
+#[cfg(feature = "scripts")]
 /// A compiled script and the data it can see.
 pub struct Script {
     runtime: Runtime,
@@ -66,6 +76,7 @@ pub struct Script {
     templates: Arc<Vec<Template>>,
 }
 
+#[cfg(feature = "scripts")]
 /// Decode only generator refusals; the shared runtime owns sandbox error classification.
 fn generator_error(error: craft_script::ScriptError) -> ScriptError {
     match error {
@@ -78,15 +89,18 @@ fn generator_error(error: craft_script::ScriptError) -> ScriptError {
     }
 }
 
+#[cfg(feature = "scripts")]
 fn params_of(value: &Json) -> Result<Params, HostError> {
     let map = value.as_object().ok_or_else(|| HostError::failed("code_template() takes a map"))?;
     Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
+#[cfg(feature = "scripts")]
 fn text_arg(args: &[Json], index: usize) -> Result<&str, HostError> {
     args.get(index).and_then(Json::as_str).ok_or_else(|| HostError::failed("expected text"))
 }
 
+#[cfg(feature = "scripts")]
 impl Script {
     /// Compile once with a generator profile; the matched template is supplied on each call.
     pub fn compile(source: &str, templates: Arc<Vec<Template>>, tables: Arc<BTreeMap<String, Table>>) -> Result<Script, ScriptError> {
@@ -207,4 +221,10 @@ impl Script {
 /// Read a code against `templates` for a script that wants to (shared with the commands).
 pub fn read_code(templates: &[Template], code: &str) -> Result<Option<(usize, Params)>, super::code_template::TemplateError> {
     match_any(templates, code)
+}
+
+/// The largest script source a generator package may hold, in bytes.
+#[cfg(feature = "scripts")]
+pub(super) fn source_limit() -> usize {
+    Limits::generator().source_bytes
 }

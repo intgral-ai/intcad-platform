@@ -16,12 +16,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+#[cfg(feature = "scripts")]
 use std::sync::Arc;
 
+#[cfg(feature = "scripts")]
 use craft_script::ts::{TsLimits, TsProfile};
+#[cfg(feature = "scripts")]
 use craft_script::{Call, HostError, Maths};
 use serde_json::{Value, json};
 
+#[cfg(feature = "scripts")]
 /// What a script's calls do: the host that runs it decides.
 pub trait ScriptHost: Send + Sync {
     /// Run command `id` with `params` (an object) and the step `options` the script gave
@@ -130,6 +134,7 @@ pub fn selected(only: &[&str]) -> Vec<&'static str> {
     script_commands().into_iter().filter(|id| only.is_empty() || named(id)).collect()
 }
 
+#[cfg(feature = "scripts")]
 /// solidcore's deterministic maths, for `Math.sin` and the rest.
 pub fn maths() -> Maths {
     use cad_geom::det;
@@ -158,6 +163,7 @@ pub fn maths() -> Maths {
     }
 }
 
+#[cfg(feature = "scripts")]
 fn object_or_empty(id: &str, v: Option<&Value>) -> Result<Value, HostError> {
     match v {
         None | Some(Value::Null) => Ok(json!({})),
@@ -166,6 +172,7 @@ fn object_or_empty(id: &str, v: Option<&Value>) -> Result<Value, HostError> {
     }
 }
 
+#[cfg(feature = "scripts")]
 fn options_of(id: &str, v: Option<&Value>) -> Result<Option<Value>, HostError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -174,6 +181,7 @@ fn options_of(id: &str, v: Option<&Value>) -> Result<Option<Value>, HostError> {
     }
 }
 
+#[cfg(feature = "scripts")]
 /// The profile a model script runs on: every command, `cmd`, `expect`, the prelude and the
 /// deterministic maths, with `host` behind them.
 pub fn profile(limits: TsLimits, host: Arc<dyn ScriptHost>) -> TsProfile {
@@ -450,6 +458,6 @@ fn union(parts: impl Iterator<Item = String>) -> String {
     if seen.is_empty() { "null".into() } else { seen.join(" | ") }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "scripts"))]
 #[path = "script_api_tests.rs"]
 mod tests;
