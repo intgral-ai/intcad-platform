@@ -10525,3 +10525,7 @@ f4f5aef48b64ce650b87c8a493b54b87f09b822b6ed594287d351af4efd3d3dc  tests/kernel-c
 b1eedbbe3b088a8d89462a2b9c1501d7055da09c91f45b27960908ed7a76fd82  tests/kernel-cases/booleans/3612-circular-pattern-of-spoke-tangent-to-hub/recipe.json
 30539ecac34f86006e28f7f2e9e60347da5980f442dd4dcb45d055d2dd9cc27f  tests/QUARANTINED_TESTS
 9f670d39b47368933caebeeadc560b115da1bcc979a57ed423607d201503a90e  scripts/usd-validate.py
+6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46  crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf
+7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da  crates/look/fonts/ibm-plex-mono/OFL.txt
+3b031aa4216174205bd8471f88a49b91f093169e9e87bd5262242bc5967fe2e3  crates/look/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf
+7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da  crates/look/fonts/ibm-plex-sans/OFL.txt

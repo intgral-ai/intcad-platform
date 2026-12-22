@@ -59,7 +59,14 @@ tests/QUARANTINED_TESTS
 scripts/usd-validate.py
 """.split()
 
-REPLACED = [f"crates/{c}" for c in CRATES] + SOLIDCORE + OTHER
+# Fonts that only tests read (SIL OFL 1.1; owner's decision, 22 December 2026). Nothing embeds
+# them. They are in upstream's `look` crate, which is not imported: its `fonts` folder is here
+# so the tests' paths are upstream's.
+TEST_FONTS = """
+crates/look/fonts/ibm-plex-mono crates/look/fonts/ibm-plex-sans
+""".split()
+
+REPLACED = [f"crates/{c}" for c in CRATES] + SOLIDCORE + OTHER + TEST_FONTS
 
 # Files under REPLACED that this repository must not hold, with the reason. They are never
 # copied, so they are in no commit here.

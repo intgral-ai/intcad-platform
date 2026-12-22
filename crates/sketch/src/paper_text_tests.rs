@@ -672,7 +672,10 @@ fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
 /// it once it comes, and is refused by name while its fetch has failed. Han takes the font of whose
 /// Han the text wants, as on the desktop. A text in two scripts waits for both. The one test, as the
 /// fonts' state is the process's.
+// Intcad: the web app's fonts (Noto Sans KR, SC, TC and Arabic, 18.7 MB) are not imported: this
+// repository builds no web app (owner's decision, 22 December 2026).
 #[test]
+#[ignore = "reads the web app's Noto fonts (assets/fonts/noto-sans-*), which this repository does not carry"]
 fn on_the_web_each_script_waits_for_its_own_font() {
     use crate::fonts::fallback::{WEB_COVERS, WebFont, provide_web_font, web_font_failed, web_fonts_wanted};
     let plain = TextStyle::default();
