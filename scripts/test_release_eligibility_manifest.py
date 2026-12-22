@@ -19,42 +19,42 @@ from release_eligibility_build import normalized_closure
 # named below; the observed-sample tests are skipped when it is unset.
 SAMPLE_DIR = Path(os.environ.get("INTCAD_PLATFORM_SAMPLE_DIR", "/nonexistent"))
 ARCHIVES = {
-    "x86_64-unknown-linux-gnu": "artifact-16456019877.zip",
-    "x86_64-pc-windows-msvc": "artifact-16459239504.zip",
-    "aarch64-apple-darwin": "artifact-16457974122.zip",
+    "x86_64-unknown-linux-gnu": "artifact-17565541539.zip",
+    "x86_64-pc-windows-msvc": "artifact-17565973666.zip",
+    "aarch64-apple-darwin": "artifact-17566997709.zip",
 }
-# Digests derived from the complete same-attempt hosted sample (run 48643422495/1).
+# Digests derived from the complete same-attempt hosted sample (run 51096193838/1).
 # Windows and macOS archives are observed hosted samples, not qualification evidence.
 EXPECTED = {
     "x86_64-unknown-linux-gnu": {
         "compile-native.log": (
-            "2195e46e10d7effaca3bdfd31901f71b8e3d5b6de4ec522cc160940d236d1f37", 209, 23, 0),
+            "565e430ae2896ca108c9f24c74fd3c39fce975b26a4524854143dfbbca741f0c", 209, 23, 0),
         "doc-all.log": (
-            "cd68f7b2fd1c2e24cca86e0ff222341e193a8fa7ac1c87d3466a4ef4282bc22a", 178, 23, 12),
+            "9724d0ced364e68d238ad535ac1908c3e43ac6c5113e3e2be9491219d96a6c7d", 178, 23, 12),
         "compile-supplement-boolean.log": (
             "804c015fcee4b4eb8ad2fd5dc06ca0797034fb97e0060e504763fcd0754a0b40", 65, 14, 0),
         "compile-supplement-bounds.log": (
-            "55b889cb3860e25beb34ab55c00cf141273b1ab9738b48fd5b48e65fbb56e224", 170, 23, 0),
+            "3aa5912da311d982cf8061ea80d5f1402404f94e54069fff02f6c9e8da62aa0b", 170, 23, 0),
     },
     "x86_64-pc-windows-msvc": {
         "compile-native.log": (
-            "05c52157aef341d3b52cc36579e4d7eb9ab6dc7a0e09752911fce7c444ab77dd", 211, 22, 0),
+            "a4d82eaab2b4cb55f0216a90275a57168f6034f38ac94e0b161be2483b6129d4", 211, 22, 0),
         "doc-all.log": (
-            "07bb45e32693f16f835def4f35fbcbe11801cf2b5db02a37a1827a1e8b7418de", 180, 22, 12),
+            "f2bec654f7904fab38503b8c58c81ee88aff579d01ff9d82f58fe3eb0efdc543", 180, 22, 12),
         "compile-supplement-boolean.log": (
             "1568808aeabd4ba6d2b726ec7555ff08c0aedbcd9a66364de12e82327e678bc1", 63, 13, 0),
         "compile-supplement-bounds.log": (
-            "e78a30b0b8971918f151029f6f9fd861a90b5297e9902aa34db9197a3d08df4c", 172, 22, 0),
+            "e1cc05d8f568daada2c47ce5be8018682b32f9acd6b4b93bec161291437a6c9f", 172, 22, 0),
     },
     "aarch64-apple-darwin": {
         "compile-native.log": (
-            "ffc99d63a4e550a9856f7e76f5e02573de5ba72049fc599d83f66f49a27b6499", 218, 26, 0),
+            "ac9f66f1ba8d1d94b0cc252e2217fd4b7a7e57a6bf98d2d68723261109f4d211", 218, 26, 0),
         "doc-all.log": (
-            "e50a60eb7f9d2924393d37aa8f2dbf12f19fa19a8559613436365c5284d16e38", 187, 26, 12),
+            "4bd7c638d46b47e87f60dea40afc99475cd54b2b8e181cba7c746d2a37252665", 187, 26, 12),
         "compile-supplement-boolean.log": (
             "e8de55c21a9ca0668010f71c35bba572f584b9337fe251e7ffbb8fb8648bb503", 64, 14, 0),
         "compile-supplement-bounds.log": (
-            "6786adab7c5a265cd475f08a4cc68620f53c3d27d23a73c7cb9d98e2ad3ed5e6", 178, 26, 0),
+            "4ad18a0d084ae3ae5e44b980d95a17af3d44ae2edf64597a5ae743c2151a23ee", 178, 26, 0),
     },
 }
 ARCHIVES_PRESENT = all((SAMPLE_DIR / name).is_file() for name in ARCHIVES.values())
