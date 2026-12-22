@@ -85,7 +85,7 @@ class ClosureGuardTests(unittest.TestCase):
             self.fail("solidcore package not found")
         result = run_check("--metadata", str(self.write_meta(meta)))
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("unapproved git identities", result.stderr)
+        self.assertIn("not a canonical local path", result.stderr)
 
     def test_unknown_solidcraft_package_is_red(self) -> None:
         meta = json.loads(json.dumps(self.metadata))
@@ -100,20 +100,35 @@ class ClosureGuardTests(unittest.TestCase):
         )
         result = run_check("--metadata", str(self.write_meta(meta)))
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("unknown solidcraft packages", result.stderr)
+        self.assertIn("unknown solidcraft, solidcore or craft packages", result.stderr)
 
 
-    def test_approved_git_with_different_resolved_commit_is_red(self) -> None:
+    def test_any_git_package_is_red(self) -> None:
         meta = json.loads(json.dumps(self.metadata))
-        package = next(p for p in meta["packages"] if p["name"] == "solidcore")
-        base = package["source"].split("#", 1)[0]
-        package["source"] = base + "#deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-        package["id"] = package["source"]
+        source = "git+https://github.com/tangency-labs/solidcore?rev=f5e8e9a29e0c9b7cf6c4040a5bc8878382b3c62f"
+        package = next(p for p in meta["packages"] if p["name"] == "serde")
+        package["source"] = source + "#f5e8e9a29e0c9b7cf6c4040a5bc8878382b3c62f"
         result = run_check("--metadata", str(self.write_meta(meta)))
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("git", result.stderr.lower())
+        self.assertIn("unapproved git identities", result.stderr)
 
-    def test_approved_git_relabeled_registry_is_red(self) -> None:
+    def test_vendored_kernel_package_as_workspace_member_is_red(self) -> None:
+        meta = json.loads(json.dumps(self.metadata))
+        package = next(p for p in meta["packages"] if p["name"] == "solidcore-record")
+        meta["workspace_members"].append(package["id"])
+        result = run_check("--metadata", str(self.write_meta(meta)))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("vendored kernel packages are workspace members", result.stderr)
+
+    def test_unknown_vendored_looking_package_is_red(self) -> None:
+        meta = json.loads(json.dumps(self.metadata))
+        package = next(p for p in meta["packages"] if p["name"] == "solidcore-record")
+        package["name"] = "solidcore-evil"
+        result = run_check("--metadata", str(self.write_meta(meta)))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("solidcore-evil", result.stderr)
+
+    def test_vendored_kernel_relabeled_registry_is_red(self) -> None:
         meta = json.loads(json.dumps(self.metadata))
         package = next(p for p in meta["packages"] if p["name"] == "solidcore")
         package["source"] = "registry+https://github.com/rust-lang/crates.io-index"
@@ -129,7 +144,7 @@ class ClosureGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("registry", result.stderr.lower())
 
-    def test_approved_git_solidcore_rewritten_as_registry_is_red(self) -> None:
+    def test_vendored_solidcore_rewritten_as_registry_is_red(self) -> None:
         meta = json.loads(json.dumps(self.metadata))
         package = next(p for p in meta["packages"] if p["name"] == "solidcore")
         new_id = f"{REGISTRY}#solidcore@{package['version']}"
@@ -137,7 +152,7 @@ class ClosureGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("solidcore", result.stderr)
 
-    def test_approved_git_solidcore_record_rewritten_as_registry_is_red(self) -> None:
+    def test_vendored_solidcore_record_rewritten_as_registry_is_red(self) -> None:
         meta = json.loads(json.dumps(self.metadata))
         package = next(p for p in meta["packages"] if p["name"] == "solidcore-record")
         new_id = f"{REGISTRY}#solidcore-record@{package['version']}"
@@ -168,15 +183,15 @@ class ClosureGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("dependencies", result.stderr.lower())
 
-    def test_real_c63_graph_shape_and_edge_agreement(self) -> None:
+    def test_real_graph_shape_and_edge_agreement(self) -> None:
         import collections
 
         counts = collections.Counter(
             "local" if p.get("source") is None else ("git" if p["source"].startswith("git+") else "registry")
             for p in self.metadata["packages"]
         )
-        self.assertEqual((len(self.metadata["packages"]), counts["registry"], counts["git"], counts["local"]), (181, 167, 2, 12))
-        self.assertEqual(len(self.metadata["resolve"]["nodes"]), 181)
+        self.assertEqual((len(self.metadata["packages"]), counts["registry"], counts["git"], counts["local"]), (665, 589, 0, 76))
+        self.assertEqual(len(self.metadata["resolve"]["nodes"]), 665)
         for node in self.metadata["resolve"]["nodes"]:
             self.assertEqual(set(node["dependencies"]), {dep["pkg"] for dep in node["deps"]}, node["id"])
 
