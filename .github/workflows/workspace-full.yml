@@ -70,12 +70,19 @@ jobs:
           }
           work_dir="${RUNNER_TEMP//\\//}/workspace-full"
           mkdir -p "$work_dir"
+          # The test targets need tens of gigabytes. Hosted Windows runners have about 25 GB free on
+          # C: and 220 GB on D:, and hosted Linux runners have their spare disk at /mnt.
           if [ "$RUNNER_OS" = "Windows" ]; then
-            target_dir='C:/ci-target'
+            if [ -d 'D:/' ]; then target_dir='D:/ci-target'; else target_dir='C:/ci-target'; fi
+            mkdir -p "$target_dir"
+          elif [ "$RUNNER_OS" = "Linux" ] && [ -d /mnt ] && sudo -n true 2>/dev/null; then
+            target_dir=/mnt/ci-target
+            sudo mkdir -p "$target_dir"
+            sudo chown "$(id -u):$(id -g)" "$target_dir"
           else
             target_dir="$work_dir/target"
+            mkdir -p "$target_dir"
           fi
-          mkdir -p "$target_dir"
           {
             echo "WORK_DIR=$work_dir"
             echo "LOG_PATH=$work_dir/workspace-full.log"
