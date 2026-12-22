@@ -116,18 +116,19 @@ The [full-workspace gate](.github/workflows/workspace-full.yml) is separate
 from manual save/reopen qualification. It runs by manual dispatch, or when a
 same-repository pull request carrying `full-workspace` is labeled, updated,
 or reopened. It runs on Linux x86_64, Windows x86_64, and macOS arm64. Each
-target runs the locked, offline, unfiltered
-`cargo test --locked --offline --profile ci --workspace --no-fail-fast`
-(the workflow adds `--target` for the host). `tests/KNOWN_FAILING_TESTS` is
-an enforced ledger: every listed test must still run and fail on every
-target, and the complement run must be clean. The gate runs each listed
-test alone and requires a normal test failure. An unlisted failure, a listed
-test that passes, or a crash fails the gate. Remove a ledger entry in the
-same change that makes its test pass. The bind job records the three
-results for one head SHA and run attempt; the macOS crash-report artifact
-is diagnostic only. The gate sets `PROPTEST_CASES=0`: property tests replay
-committed regression seeds without drawing new inputs, and fixed `#[test]`
-cases run as before.
+target builds one cargo-nextest archive of every test
+(`cargo nextest archive --workspace --lib --bins --tests --cargo-profile ci --locked`),
+runs it in eight shards (`--partition count:i/8`, profile `ci` of
+`.config/nextest.toml`, no retries), and runs the documentation tests.
+`scripts/workspace_shards.py` then judges each target from its shards' JUnit
+reports: every listed test must have run exactly once.
+`tests/KNOWN_FAILING_TESTS` is an enforced ledger: every listed test must
+still run and fail by a panic on every target, and no other test may fail. An
+unlisted failure, a listed test that passes, a crash or a timeout fails the
+gate. Remove a ledger entry in the same change that makes its test pass. The
+bind job records the three verdicts for one head SHA and ledger. The gate
+sets `PROPTEST_CASES=0`: property tests replay committed regression seeds
+without drawing new inputs, and fixed `#[test]` cases run as before.
 
 ## Shared: Review and handoff
 
