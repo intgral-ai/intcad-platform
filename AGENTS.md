@@ -61,8 +61,8 @@ release or a grant of rights to redistribute assets.
 - Upstream's code is the base: change an imported file only where this repository must differ,
   and keep the change small so that the next import stays readable. Files this repository must
   not hold are named in the script's `EXCLUDED` list with the reason.
-- `craft-plugin-wasm` and `craft-script` are workspace members that no member depends on.
-  Build and test with `--workspace --exclude craft-plugin-wasm --exclude craft-script`.
+- Upstream's plugin runtime (`craft-plugin-wasm`) and script runtime (`craft-script`) are not
+  imported. The engine's `plugins` and `scripts` features stay declared and do not build.
 
 ## Code
 

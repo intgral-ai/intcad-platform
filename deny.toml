@@ -16,10 +16,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # The kernel is vendored under solidcore/: no git source is allowed.
 allow-git = []
 
-# The plugin and script runtimes are workspace members that no other member depends on (see
-# Cargo.toml): what they alone bring in is not part of any build this repository ships.
-[graph]
-exclude = ["craft-plugin-wasm", "craft-script"]
 
 # Every dependency must offer one of these licences. A dependency under a dual licence passes
 # when one side is listed: `self_cell` (Apache-2.0 OR GPL-2.0-only) is taken under Apache-2.0.

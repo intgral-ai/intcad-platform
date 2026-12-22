@@ -26,11 +26,18 @@ mesh-convert = ["solidcraft-doc/mesh-convert"]
 # solidcore-cadir). A default for the engine's own build and tests, like `mesh-convert`; the app
 # roots turn it on, the kernel stub build leaves it out.
 cadir = ["solidcraft-io/cadir"]
-plugins = ["dep:craft-plugin-wasm"]
-# The embedded script runtime (Rhai and QuickJS) for generator packages and code-mode scripts.
-# Off by default: this repository does not carry a script runtime. Without it a generator
+# This repository does not carry the plugin runtime (upstream's craft-plugin-wasm): the feature
+# stays declared so the code behind it is still named, and it does not build when turned on.
+plugins = []
+# The embedded script runtime (upstream's craft-script: Rhai and QuickJS) for generator packages
+# and code-mode scripts. This repository does not carry it: the feature stays declared so the
+# code behind it is still named, and it does not build when turned on. Without it a generator
 # package that has a script is refused when it is loaded.
-scripts = ["dep:craft-script"]
+scripts = []
+# The engine's own HTTPS client for GitHub (upstream uses it to install plugins and to update the
+# desktop app). Off by default here: the engine makes no network request unless a host gives the
+# session a client of its own (`plugin::github::Client`).
+github-fetch = ["dep:ureq", "dep:rustls"]
 # Optional authored texture/HDR bytes; the command registry and metadata remain available.
 bundled-render-library = []
 raytrace-cpu = ["solidcraft-render/raytrace-cpu"]
@@ -53,7 +60,7 @@ mas = []
 solver-profiling = ["solidcraft-sketch/solver-profiling"]
 # Lets a test stop the clock its plugin calls' time limits read (`plugin::AppState::set_time_limit_clock_stopped`).
 # Enable it only as a dev-dependency.
-test-support = ["craft-plugin/test-support", "craft-plugin-wasm?/test-support"]
+test-support = ["craft-plugin/test-support"]
 # Compile the profiler in (solidcraft-profile/enabled): every app turns it on by default, so any
 # build can be profiled; it records only once switched on (SOLIDCRAFT_PROFILE=1, the CLI's
 # --profile, the app's preference, diagnostics.profile).
@@ -123,7 +130,6 @@ sha2 = { workspace = true }
 toml_edit = "0.25"
 # the generator package file (generator.toml) and its scripts
 toml = { workspace = true }
-craft-script = { workspace = true, optional = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde_path_to_error = { workspace = true }
@@ -173,7 +179,6 @@ required-features = ["raytrace-cpu", "bundled-render-library"]
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # Component-model sandbox; no WASI, cache deserialization, network or process imports.
-craft-plugin-wasm = { workspace = true, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 # Every shipped app ships stripped and carries a symbol index for its crash reports instead
@@ -184,8 +189,8 @@ flate2 = "1"
 rustc-demangle = "0.1"
 # Shared GitHub fetches for plugin installation and desktop updates. `win-system-proxy` lets the
 # Windows build use the HKCU proxy settings without changing the environment-first behaviour.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 
 # Upstream also names the plugin runtime here, so every test build has it. This repository does
 # not carry the runtime: the tests that need it are behind `plugins`, which brings it in with

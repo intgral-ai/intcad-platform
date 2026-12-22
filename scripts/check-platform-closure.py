@@ -60,8 +60,6 @@ FORBIDDEN = {
 # The workspace members: the engine-side crates imported from upstream (scripts/import_upstream.py).
 APPROVED_WORKSPACE = {
     "craft-plugin",
-    "craft-plugin-wasm",
-    "craft-script",
     "solidcraft-bookmarks",
     "solidcraft-cadmpeg",
     "solidcraft-color",

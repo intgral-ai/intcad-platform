@@ -20,14 +20,15 @@ UPSTREAM_REPOSITORY = "https://github.com/tangency-labs/solidcraft"
 UPSTREAM_COMMIT = "fce2fded25a4b3be77c5ecab483a929d5c53c3b6"
 
 # Crates on the engine side of upstream's workspace: everything `solidcraft-engine`, its tests
-# and the crates below it need. UI toolkit crates, apps and the MCP server are not imported.
+# and the crates below it need. UI toolkit crates, apps, the MCP server and the plugin and script
+# runtimes (craft-plugin-wasm, script) are not imported.
 CRATES = """
-bookmarks cadmpeg color control craft-plugin craft-plugin-wasm derive doc dynamics engine
+bookmarks cadmpeg color control craft-plugin derive doc dynamics engine
 engine-app engine-cam feature-cam feature-cell-grid feature-contact feature-drawing
 feature-fabrication feature-forms feature-frames feature-holes feature-mesh-fit feature-plastic
 feature-route feature-shaft-spline feature-sheet-metal feature-weld format geom icon-svg
 image-orientation io kernel kernel-api kernel-probe kernel-solidcore math panel-layout profile
-render script sketch smlib testkit ui-text viewport views weld-curved
+render sketch smlib testkit ui-text viewport views weld-curved
 """.split()
 
 # The vendored kernel. Its fixtures, documentation, scripts and CI are left out: the kernel's own

@@ -23,7 +23,9 @@ use std::sync::Arc;
 use craft_script::ts::{TsLimits, TsProfile};
 #[cfg(feature = "scripts")]
 use craft_script::{Call, HostError, Maths};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "scripts")]
+use serde_json::json;
 
 #[cfg(feature = "scripts")]
 /// What a script's calls do: the host that runs it decides.

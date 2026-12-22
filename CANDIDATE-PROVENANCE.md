@@ -54,11 +54,11 @@ These upstream directories and classes are outside the imported paths:
 - `tests/oracle`, `tests/tools`, and `tests/kernel-cases` except its `import` cases and one
   boolean case that tests here read.
 
-Kept out by features that are off by default:
+Not imported, with the feature that named them left declared:
 
-- the plugin runtime (`craft-plugin-wasm`, behind the engine's `plugins` feature) and the
-  script runtime (`craft-script`, behind `scripts`). Both crates are imported and are
-  workspace members that no member depends on.
+- the plugin runtime (`crates/craft-plugin-wasm`, the engine's `plugins` feature) and the script
+  runtime (`crates/script`, the engine's `scripts` feature). Neither feature builds here.
+  Without `scripts` a generator package that has a script is refused when it is loaded.
 - Open CASCADE: `backend-occt` stays declared and does not build.
 
 ## Notices

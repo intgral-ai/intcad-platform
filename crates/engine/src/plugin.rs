@@ -1107,7 +1107,7 @@ pub(crate) use events::{record_changed_link_reads, record_link_change, record_li
 pub mod folders;
 mod form;
 pub mod github;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "github-fetch", not(target_arch = "wasm32")))]
 pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;

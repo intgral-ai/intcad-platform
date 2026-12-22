@@ -5,9 +5,7 @@ usage: scripts/third_party_licences.py [--check] [--out <file>]
 
 Reads `cargo metadata --locked` and each crate's own licence and notice files. It lists every
 crate reachable from `solidcraft-engine` through normal and build dependencies, on any platform,
-that is not a member of this workspace: registry crates and the vendored kernel under solidcore/.
-The plugin and script runtimes and what only they bring in are left out: no build of this
-repository's defaults holds them. `--check` writes nothing and exits 1 when the file is out of date or a
+that is not a member of this workspace: registry crates and the vendored kernel under solidcore/. `--check` writes nothing and exits 1 when the file is out of date or a
 crate offers no permissive licence.
 
 The engine embeds the file, so a program built from it can show these licences.
@@ -21,8 +19,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FILE = "THIRD-PARTY-LICENSES.txt"
 ROOTS = ("solidcraft-engine",)
-# Members behind the engine's `plugins` and `scripts` features, which are off.
-NOT_BUILT = ("craft-plugin-wasm", "craft-script")
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT")
 COPYLEFT = ("GPL", "LGPL", "AGPL")
 
@@ -98,7 +94,7 @@ def crates():
     seen, queue = set(), [i for i in members if packages[i]["name"] in ROOTS]
     while queue:
         i = queue.pop()
-        if i in seen or packages[i]["name"] in NOT_BUILT:
+        if i in seen:
             continue
         seen.add(i)
         for dep in nodes[i]["deps"]:

@@ -29,10 +29,19 @@ impl PartialEq for Client {
         Arc::ptr_eq(&self.get, &other.get) && Arc::ptr_eq(&self.download, &other.download)
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "github-fetch", not(target_arch = "wasm32")))]
 impl Default for Client {
     fn default() -> Self {
         Self { get: Arc::new(super::github_http::get), download: Arc::new(super::github_http::download) }
+    }
+}
+/// Without the `github-fetch` feature the engine holds no HTTP client: every request is refused
+/// until the host gives the session its own [`Client`].
+#[cfg(all(not(feature = "github-fetch"), not(target_arch = "wasm32")))]
+impl Default for Client {
+    fn default() -> Self {
+        const REFUSAL: &str = "this build makes no network requests of its own";
+        Self { get: Arc::new(|_| Err(FetchError::Failed(REFUSAL.into()))), download: Arc::new(|_, _, _| Err(FetchError::Failed(REFUSAL.into()))) }
     }
 }
 

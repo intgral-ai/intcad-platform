@@ -3,7 +3,9 @@
 //! reach a file, the network, the clock, another module or `eval`, and it cannot change the
 //! design: it only returns data. Every run is bounded, and every way it can fail is a typed error.
 
+#[cfg(feature = "scripts")]
 use std::collections::BTreeMap;
+#[cfg(feature = "scripts")]
 use std::sync::Arc;
 
 #[cfg(not(feature = "scripts"))]
@@ -16,9 +18,11 @@ pub(super) use off::source_limit;
 
 #[cfg(feature = "scripts")]
 use craft_script::{Compiled, HostError, Limits, Profile, Run, Runtime};
+#[cfg(feature = "scripts")]
 use serde_json::Value as Json;
 
 use super::code_template::{Params, Template, match_any};
+#[cfg(feature = "scripts")]
 use super::csv_table::{Table, key_text};
 
 /// Why a code is refused by the script.

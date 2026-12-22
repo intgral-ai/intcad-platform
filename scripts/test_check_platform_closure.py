@@ -190,8 +190,8 @@ class ClosureGuardTests(unittest.TestCase):
             "local" if p.get("source") is None else ("git" if p["source"].startswith("git+") else "registry")
             for p in self.metadata["packages"]
         )
-        self.assertEqual((len(self.metadata["packages"]), counts["registry"], counts["git"], counts["local"]), (665, 589, 0, 76))
-        self.assertEqual(len(self.metadata["resolve"]["nodes"]), 665)
+        self.assertEqual((len(self.metadata["packages"]), counts["registry"], counts["git"], counts["local"]), (485, 411, 0, 74))
+        self.assertEqual(len(self.metadata["resolve"]["nodes"]), 485)
         for node in self.metadata["resolve"]["nodes"]:
             self.assertEqual(set(node["dependencies"]), {dep["pkg"] for dep in node["deps"]}, node["id"])
 

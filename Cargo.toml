@@ -6,10 +6,6 @@ members = [
     "crates/color",
     "crates/control",
     "crates/craft-plugin",
-    # The plugin and script runtimes stay members so that they inherit the workspace settings, but
-    # no member depends on them: build and test with `--exclude craft-plugin-wasm --exclude
-    # craft-script` unless the engine's `plugins` or `scripts` feature is wanted.
-    "crates/craft-plugin-wasm",
     "crates/derive",
     "crates/doc",
     "crates/dynamics",
@@ -43,7 +39,6 @@ members = [
     "crates/panel-layout",
     "crates/profile",
     "crates/render",
-    "crates/script",
     "crates/sketch",
     "crates/smlib",
     "crates/testkit",
@@ -68,9 +63,6 @@ authors = ["Intgral"]
 robust = "1.2"
 # internal
 craft-plugin = { path = "crates/craft-plugin" }
-craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
-# the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
-craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-math = { path = "crates/math" }
 solidcraft-smlib = { path = "crates/smlib" }
@@ -489,14 +481,6 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcraft-sketch]
 opt-level = 3
-[profile.web-release.package.egui]
-opt-level = 3
-[profile.web-release.package.epaint]
-opt-level = 3
-[profile.web-release.package.emath]
-opt-level = 3
-
-
 [profile.mutants]
 inherits = "ci"
 incremental = true

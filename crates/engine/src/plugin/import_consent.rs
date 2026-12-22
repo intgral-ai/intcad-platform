@@ -36,6 +36,8 @@ impl Prompt {
     pub fn new(sender: mpsc::Sender<Question>) -> Self {
         Self(Arc::new(State { sender, context: None, answer: Mutex::new(None) }))
     }
+    // Only the plugin runtime calls it, and this repository does not build the runtime.
+    #[cfg_attr(not(feature = "plugins"), allow(dead_code))]
     pub(super) fn for_import(&self, plugin: String, folder: String, root: PathBuf, id: String, grants: Grants) -> Self {
         Self(Arc::new(State { sender: self.0.sender.clone(), context: Some((plugin, folder, root, id, grants)), answer: Mutex::new(None) }))
     }
