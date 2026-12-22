@@ -23,7 +23,7 @@ solidcraft-kernel-solidcore::corner_g2::tests::the_box_corner_g2_patch_is_a_clos
 # A failure of upstream's own at the imported commit, which its ledger does not list because the
 # test runs only in its nightly tier. All 76 digests in the test's table are stale there: upstream
 # regenerated every row in its commit 198986e51, which is not in fce2fded ("all 76 rows of the
-# table were stale on main").
+# table were stale on main"). The owner accepted this entry on 22 December 2026.
 solidcraft-kernel-solidcore::step_export_bytes::step_export_keeps_its_bytes_and_reads_back the digest table is stale at fce2fded: #30509 writes the part number into PRODUCT.id, and #32683 and #33979 changed what the importer reads; upstream re-pinned all 76 rows later, in 198986e51
 
 # Intcad: the render library without its payloads. This repository carries the catalogue and the
