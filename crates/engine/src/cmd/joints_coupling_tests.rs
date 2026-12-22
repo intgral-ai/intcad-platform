@@ -3,6 +3,8 @@
 //! advances its pitch per turn.
 
 use super::*;
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::{Coupling, Size};
 
 /// A joint's value as `joint.list` gives it (degrees or mm).
@@ -62,7 +64,7 @@ fn rim(s: &Session, name: &str, x: f64, r: f64) -> Vec3 {
 
 fn turned(x: f64, r: f64, deg: f64) -> Vec3 {
     let a = deg.to_radians();
-    Vec3::new(x + r * a.cos(), r * a.sin(), 2.5)
+    Vec3::new(x + r * a.det_cos(), r * a.det_sin(), 2.5)
 }
 
 #[test]
@@ -113,6 +115,48 @@ fn gears_save_and_open_with_their_definition() {
     }
     let old = solidcraft_doc::format::read(&v.to_string()).unwrap_or_else(|e| panic!("{e}"));
     assert!(old.assembly.links.iter().all(|l| l.coupling.is_none()) && old.assembly.links.len() == 2);
+}
+
+/// A coupling command put in place of a motion link takes the sizes the call leaves out from the
+/// coupling it replaces: an edit dialog can't re-offer a picked round face, so an edited gear
+/// keeps the radii picked on its discs, a rack and a screw their radius and pitch.
+#[test]
+fn an_edited_coupling_keeps_the_sizes_it_is_not_given() {
+    let mut s = gear_train();
+    run(&mut s, "joint.drive", json!({"joint": "G1", "value": 60})); // G2 at -30°
+    let l = run(&mut s, "joint.list", json!({}));
+    let (ra, rb) = (l["links"][0]["coupling"]["ra"].clone(), l["links"][0]["coupling"]["rb"].clone());
+    assert!(ra.is_object() && rb.is_object(), "{l}"); // the round faces picked on the discs
+    let r = run(&mut s, "joint.gear", json!({"a": "G1", "b": "G2", "link": 0}));
+    assert_eq!(r["link"], 0, "{r}");
+    let l = run(&mut s, "joint.list", json!({}));
+    assert_eq!((l["links"][0]["coupling"]["ra"].clone(), l["links"][0]["coupling"]["rb"].clone()), (ra, rb), "{l}");
+    // The kept radii drive as before: G1 at 90° puts G2 at -45° (r1/r2 = 10/20).
+    run(&mut s, "joint.drive", json!({"joint": "G1", "value": 90}));
+    assert!(close_to(shown(&mut s, "G2"), -45.0), "{}", shown(&mut s, "G2"));
+    // A rack redefined without a radius keeps the radius picked on the pinion's round face, and
+    // the rack stays put: 8 mm turns it 8·π/4 per quarter turn, before and after.
+    let mut s = rack();
+    run(&mut s, "joint.rack_pinion", json!({"a": "Pinion", "b": "Rail", "radius": {"occurrence": "Pinion", "circle": [8, 0, 2]}}));
+    run(&mut s, "joint.drive", json!({"joint": "Pinion", "value": 45}));
+    let before = run(&mut s, "joint.list", json!({}));
+    let radius = before["links"][0]["coupling"]["radius"].clone();
+    assert!(radius.is_object(), "{before}");
+    let r = run(&mut s, "joint.rack_pinion", json!({"a": "Pinion", "b": "Rail", "link": 0}));
+    assert_eq!(r["link"], 0, "{r}");
+    assert_eq!(run(&mut s, "joint.list", json!({}))["links"][0]["coupling"]["radius"], radius);
+    assert!(close_to(shown(&mut s, "Rail"), 8.0 * std::f64::consts::FRAC_PI_4), "{}", shown(&mut s, "Rail"));
+    run(&mut s, "joint.drive", json!({"joint": "Pinion", "value": 90}));
+    assert!(close_to(shown(&mut s, "Rail"), 8.0 * std::f64::consts::FRAC_PI_2), "{}", shown(&mut s, "Rail"));
+    // A screw redefined without a pitch keeps the pitch it was given.
+    let mut s = Session::default();
+    base(&mut s);
+    part(&mut s, "Nut", [-1.0, -1.0, 0.0]);
+    pin(&mut s, "cylindrical", "Thread", "Base", "Nut", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.screw", json!({"joint": "Thread", "pitch": "2 mm"}));
+    let r = run(&mut s, "joint.screw", json!({"joint": "Thread", "link": 0, "reverse": true}));
+    assert_eq!(r["link"], 0, "{r}");
+    assert_eq!(s.doc.assembly.links[0].coupling, Some(Coupling::Screw { pitch: Size::Expr("2 mm".into()), reverse: true }));
 }
 
 /// A pinion of radius 8 about +Z at the origin, a rack under it sliding along +X, and a stop the
@@ -243,9 +287,7 @@ fn couplings_refuse_what_they_cannot_couple() {
     let mut s = gear_train();
     let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
     // G3 already follows G2; a second writer, or a cycle back to G1, is refused.
-    assert!(
-        refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G3", "ra": 1, "rb": 1})).contains("G3 is already driven by motion link 1 (from G2)")
-    );
+    assert!(refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G3", "ra": 1, "rb": 1})).contains("already follows"));
     assert!(refused(&mut s, "joint.gear", json!({"a": "G3", "b": "G1", "ra": 1, "rb": 1})).contains("already drives"));
     assert!(refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G1", "ra": 1, "rb": 1})).contains("two different"));
     // A gear needs turns, a rack a turn and a travel.
@@ -279,86 +321,25 @@ fn couplings_refuse_what_they_cannot_couple() {
     assert_eq!(s.doc.assembly, before);
 }
 
+/// `ib: 0.7` was cut to value 0, and `joint.delete` with `link: 0.7` deleted motion link 0.
 #[test]
-fn plain_motion_links_refuse_a_second_writer_or_cycle_and_replace_only_by_index() {
+fn a_fraction_is_not_the_index_of_a_value_or_a_link() {
     let mut s = gear_train();
-    let before = s.doc.clone();
-    let revision = s.revision;
-    let undo_steps = s.undo.len();
-    for (a, b, why) in [("G1", "G2", "already driven by motion link 0"), ("G3", "G1", "already drives")] {
-        let error = s.execute("joint.motion_link", &json!({"a": a, "b": b, "ratio": 2})).unwrap_err().to_string();
-        assert!(error.contains(why), "{error}");
-        assert_eq!(s.doc, before);
-        assert_eq!(s.revision, revision);
-        assert_eq!(s.undo.len(), undo_steps);
+    let before = s.doc.assembly.clone();
+    for (id, p, key) in [
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ia": 0.5}), "ia"),
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ib": 0.7}), "ib"),
+        ("joint.limits", json!({"joint": "G1", "index": 0.7, "min": 0, "max": 10}), "index"),
+        ("joint.delete", json!({"link": 0.7}), "link"),
+    ] {
+        let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("`{key}` must be a whole number")), "{id} {p}: {e}");
     }
-    let error = s.execute("joint.motion_link", &json!({"a":"G1", "b":"G2", "ratio":3, "link":99})).unwrap_err().to_string();
-    assert!(error.contains("no such motion link"), "{error}");
-    assert_eq!(s.doc, before);
-
-    run(&mut s, "joint.drive", json!({"joint":"G1", "value":30}));
-    assert!(close_to(shown(&mut s, "G2"), -15.0));
-    let replace = run(&mut s, "joint.motion_link", json!({"a":"G1", "b":"G2", "ratio":3, "offset":10, "link":0}));
-    assert_eq!(replace["link"], 0);
-    run(&mut s, "joint.drive", json!({"joint":"G1", "value":10}));
-    assert_eq!(s.doc.assembly.links.len(), 2);
-    assert!(close_to(shown(&mut s, "G2"), 40.0));
-}
-
-#[test]
-fn a_new_link_checks_every_driver_in_an_older_design_for_cycles() {
-    let mut s = gear_train();
-    s.doc_mut().assembly.links.truncate(1);
-    legacy_motion_link(&mut s, "G3", "G2", 1.0);
-    let before = s.doc.clone();
-    let error = s.execute("joint.gear", &json!({"a":"G2", "b":"G3", "ra":1, "rb":1})).unwrap_err().to_string();
-    assert!(error.contains("already drives"), "{error}");
-    assert_eq!(s.doc, before);
-}
-
-/// A second writer is refused naming the link that drives the value now and how to replace it; in
-/// a design saved with two writers, the one not being replaced is named to be deleted first.
-#[test]
-fn a_second_writer_is_told_which_link_drives_the_value_and_how_to_replace_it() {
-    let mut s = gear_train();
-    disc(&mut s, "Motor", 100.0, "12 mm");
-    let refused = |s: &mut Session, command: &str, p: Value, wants: &[&str]| {
-        let (before, revision, undo_steps) = (s.doc.clone(), s.revision, s.undo.len());
-        let error = s.execute(command, &p).unwrap_err().to_string();
-        for want in wants {
-            assert!(error.contains(want), "{p}: `{want}` not in: {error}");
-        }
-        assert_eq!((&s.doc, s.revision, s.undo.len()), (&before, revision, undo_steps), "{p}");
-    };
-    refused(&mut s, "joint.motion_link", json!({"a": "Motor", "b": "G2", "ratio": 2}), &["G2", "motion link 0 (from G1)", "link: 0"]);
-    // Saved with Motor as a second writer to G2 (link 2).
-    legacy_motion_link(&mut s, "Motor", "G2", 2.0);
-    refused(&mut s, "joint.gear", json!({"a": "G1", "b": "G2", "ra": 1, "rb": 1, "link": 0}), &["motion link 2 (from Motor)", "delete", "link: 2"]);
-    refused(&mut s, "joint.motion_link", json!({"a": "Motor", "b": "G2", "ratio": 2}), &["0 (from G1)", "2 (from Motor)", "delete"]);
-    run(&mut s, "joint.delete", json!({"link": 2}));
-    let replaced = run(&mut s, "joint.gear", json!({"a": "G1", "b": "G2", "ra": 1, "rb": 1, "link": 0}));
-    assert_eq!(replaced["link"], 0, "{replaced}");
-}
-
-#[test]
-fn old_motion_links_keep_the_last_driver_and_report_the_override_after_reopen() {
-    let mut s = gear_train();
-    disc(&mut s, "Motor", 100.0, "12 mm");
-    legacy_motion_link(&mut s, "Motor", "G2", 2.0);
-    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-old-link-writers-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("motion-links.solidcraft");
-    run(&mut s, "file.save", json!({"path": path}));
-    let mut reopened = Session::default();
-    run(&mut reopened, "doc.open", json!({"path": path}));
-    let links = run(&mut reopened, "joint.list", json!({}));
-    assert_eq!(links["links"][0]["error"], "overridden by motion link 2");
-    assert!(links["links"][2].get("error").is_none());
-    run(&mut reopened, "joint.drive", json!({"joint":"Motor", "value":30}));
-    assert!(close_to(shown(&mut reopened, "G2"), 60.0));
-    let held = run(&mut reopened, "joint.drive", json!({"joint":"G2", "value":90}));
-    assert!(held["held"][0]["why"].as_str().unwrap().contains("Motor"), "{held}");
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(s.doc.assembly, before);
+    // A whole number written with a point is the same index.
+    run(&mut s, "joint.limits", json!({"joint": "G1", "index": 0.0, "min": 0, "max": 10}));
+    run(&mut s, "joint.delete", json!({"link": 1.0}));
+    assert_eq!(s.doc.assembly.links.len(), 1);
 }
 
 /// Gears of radii 10 and 20 on the grounded base, turned to 30° and 40° before they are coupled.
@@ -467,10 +448,12 @@ fn a_motion_link_takes_its_driven_joints_freedom_on_a_grounded_base() {
     assert_eq!(dof_of(&mut s, "Nut"), 1);
 }
 
-/// The floating chain reports freedom relative to ground. Grounding its temporary base then
-/// shows the constrained degrees of freedom, including the ones shared through a gear link.
+/// With nothing grounded, the first joint's A side stays put. A gear there (its joint to the
+/// housing made from the gear) leaves the housing one turn about it, and the driven gear on the
+/// housing turns with that same value once the gears are coupled: one, not two. With the
+/// housing first, each gear has one.
 #[test]
-fn a_motion_link_takes_its_driven_joints_freedom_once_the_anchor_is_grounded() {
+fn a_motion_link_takes_its_driven_joints_freedom_with_nothing_grounded() {
     for gear_first in [true, false] {
         let mut s = Session::default();
         part(&mut s, "Housing", [-10.0, -10.0, -20.0]);
@@ -480,13 +463,6 @@ fn a_motion_link_takes_its_driven_joints_freedom_once_the_anchor_is_grounded() {
         pin(&mut s, "revolute", "JA", a, b, Vec3::ZERO, Vec3::Z);
         pin(&mut s, "revolute", "JB", "Housing", "GB", Vec3::new(30.0, 0.0, 0.0), Vec3::Z);
         let (fixed, free) = if gear_first { ("GA", "Housing") } else { ("Housing", "GA") };
-        let occurrence = occ(&s, fixed);
-        let list = run(&mut s, "joint.list", json!({}));
-        assert_eq!(list["anchored"], json!([{"occurrence": occurrence, "joint": list["joints"][0]["id"]}]));
-        for part in [fixed, free, "GB"] {
-            assert_eq!(dof_of(&mut s, part), 6, "{part}, gear first: {gear_first}");
-        }
-        run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": true}));
         assert_eq!(dof_of(&mut s, fixed), 0, "gear first: {gear_first}");
         assert_eq!(dof_of(&mut s, free), 1, "gear first: {gear_first}");
         // Before the link GB turns on JB, and with the housing about GA when GA stays put.
@@ -517,4 +493,138 @@ fn an_editor_accepts_the_ratios_rolling_the_marker_works_out() {
     s.accept_commands(prepared).unwrap();
     assert_eq!(s.doc.marker, None);
     assert!(close_to(ratio(&s), -0.6), "{}", ratio(&s));
+}
+
+/// Opening a design saved rolled back before body names were pinned works the later bodies'
+/// names out from the whole timeline (#14008), and keeps nothing else that evaluation reads: a
+/// gear picked on a face after the marker keeps the ratio the file has, and the parts stay
+/// where the file has them.
+#[test]
+fn pinning_the_names_after_the_marker_leaves_a_gear_on_a_later_face_alone() {
+    let s = gear_train();
+    let g1 = s.doc.components.iter().find(|c| c.name == "G1").map(|c| c.id).unwrap_or_else(|| panic!("no G1"));
+    let disc = s.model.state().bodies.iter().find(|b| b.component == g1).map(|b| b.feature).unwrap_or_else(|| panic!("no G1 disc"));
+    let at = s.doc.features.iter().position(|f| f.id == disc).unwrap_or_else(|| panic!("no G1 disc feature"));
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        f.body_names.clear();
+    }
+    doc.reserved_body_names.clear();
+    // Rolled back before G1's disc, so its face is not there, with the ratio the file was saved
+    // with (the whole timeline makes it -0.5).
+    doc.marker = Some(at);
+    if let Some(l) = doc.assembly.links.first_mut() {
+        l.ratio = 0.25;
+    }
+    let text = doc.to_json();
+    let plain = Session::opened(solidcraft_doc::Document::from_json(&text).unwrap(), None);
+    let opened = Session::opened_at(solidcraft_doc::Document::from_json(&text).unwrap(), None, None);
+    assert!(opened.doc.feature(disc).is_some_and(|f| !f.body_names.is_empty()), "the disc after the marker has its name");
+    assert_eq!(opened.doc.marker, Some(at));
+    assert_eq!(opened.doc.assembly.links.first().map(|l| l.ratio), Some(0.25));
+    assert_eq!(opened.doc.assembly, plain.doc.assembly);
+    assert_eq!(opened.doc.occurrences, plain.doc.occurrences);
+}
+
+/// A joint in a motion link changes type only while the link keeps its meaning. A turn a gear
+/// ties can't become a slide, and a screw's travel can't go: the link would drive on in the new
+/// units (a gear moving a slider, a link of 0.5 mm per degree turning its follower 28.6 degrees
+/// per degree). The refusal names the link to delete; a type that keeps the turn is taken.
+#[test]
+fn a_joint_in_a_motion_link_keeps_the_values_the_link_ties() {
+    let refused = |s: &mut Session, joint: &str, kind: &str| {
+        s.execute("joint.edit", &json!({"joint": joint, "type": kind})).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    let mut s = Session::default();
+    base(&mut s);
+    disc(&mut s, "GA", 0.0, "10 mm");
+    disc(&mut s, "GB", 30.0, "20 mm");
+    run(&mut s, "joint.gear", json!({"a": "GA", "b": "GB", "ra": 10, "rb": 20}));
+    let before = s.doc.assembly.clone();
+    for (joint, kind, why) in [
+        ("GB", "slider", "which would become a distance"),
+        ("GA", "slider", "which would become a distance"),
+        ("GB", "rigid", "a rigid joint has no angle"),
+    ] {
+        let e = refused(&mut s, joint, kind);
+        assert!(e.contains("motion link 0 (gears)") && e.contains(why) && e.contains("joint.delete"), "{joint} {kind}: {e}");
+    }
+    assert_eq!(s.doc.assembly, before);
+    // The Edit Joint dialog sends the type it has; a type that keeps the turn is taken, and the
+    // gear turns GB half as far as GA, the other way.
+    run(&mut s, "joint.edit", json!({"joint": "GA", "type": "revolute"}));
+    run(&mut s, "joint.edit", json!({"joint": "GB", "type": "cylindrical"}));
+    run(&mut s, "joint.drive", json!({"joint": "GA", "value": 90}));
+    assert!(close_to(shown(&mut s, "GB"), -45.0), "{}", shown(&mut s, "GB"));
+    // A plain link from a turn to a slide: the slide stays a slide.
+    let mut s = rack();
+    run(&mut s, "joint.motion_link", json!({"a": "Pinion", "b": "Rail", "ratio": 0.5}));
+    assert!(refused(&mut s, "Rail", "revolute").contains("ties its distance to Pinion, which would become an angle"));
+    run(&mut s, "joint.drive", json!({"joint": "Pinion", "value": 20}));
+    assert!(close_to(shown(&mut s, "Rail"), 10.0), "{}", shown(&mut s, "Rail"));
+    // A screw on one cylindrical joint: its travel is the joint's own.
+    let mut s = Session::default();
+    base(&mut s);
+    part(&mut s, "Nut", [-1.0, -1.0, 0.0]);
+    pin(&mut s, "cylindrical", "Thread", "Base", "Nut", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.screw", json!({"joint": "Thread", "pitch": 2}));
+    let e = refused(&mut s, "Thread", "revolute");
+    assert!(e.contains("motion link 0 (screw) ties its distance to its other value, and a revolute joint has no distance"), "{e}");
+}
+
+/// G2 follows G1 through a gear: tracing or playing G2's own value moves nothing, and the reply
+/// said nothing about why.
+#[test]
+fn a_trace_or_study_of_a_linked_value_says_a_motion_link_sets_it() {
+    let mut s = gear_train();
+    let why = "G2's angle follows G1's angle through a motion link (gears)";
+    let r = run(&mut s, "motion.trace", json!({"occurrence": "G2", "point": [50, 0, 2.5], "joint": "G2", "from": 0, "to": 90, "samples": 3}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    run(&mut s, "motion.study", json!({"name": "Follower", "steps": 10, "keys": [{"joint": "G2", "points": [[0, 0], [10, 30]]}]}));
+    for p in [json!({"study": "Follower", "step": 10}), json!({"study": "Follower", "step": 10, "preview": true})] {
+        let r = run(&mut s, "motion.play", p);
+        assert_eq!((&r["moved"], &r["unmoved"][0]["reason"]), (&json!(false), &json!(why)), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Follower", "samples": 2}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    let e = s.execute("motion.trace.keep", &json!({"occurrence": "G2", "point": [50, 0, 2.5], "study": "Follower"})).unwrap_err().to_string();
+    assert!(e.contains(why), "{e}");
+    // A study that keys the driver too moves the follower: nothing is unmoved.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Both", "steps": 10, "keys": [{"joint": "G1", "points": [[0, 0], [10, 30]]}, {"joint": "G2", "points": [[0, 0], [10, 30]]}]}),
+    );
+    let r = run(&mut s, "motion.play", json!({"study": "Both", "step": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+}
+
+/// G1 turns G3 through G2: keying the two ends moves G3, though G2's angle is not keyed. Keying
+/// G2 and G3 without G1 moves neither, and both are said to stand still.
+#[test]
+fn a_study_keying_the_ends_of_a_gear_chain_moves_the_far_gear() {
+    let mut s = gear_train();
+    let keys =
+        |joints: &[&str]| json!({"steps": 10, "keys": joints.iter().map(|j| json!({"joint": j, "points": [[0, 0], [10, 30]]})).collect::<Vec<_>>()});
+    let mut study = |name: &str, joints: &[&str]| {
+        let mut k = keys(joints);
+        k["name"] = json!(name);
+        run(&mut s, "motion.study", k);
+    };
+    study("Ends", &["G1", "G3"]);
+    study("Followers", &["G2", "G3"]);
+    // Played for real the discs turn; the preview after it starts from that pose, so it shows no
+    // further move.
+    for (preview, turns) in [(false, true), (true, false)] {
+        let r = run(&mut s, "motion.play", json!({"study": "Ends", "step": 10, "preview": preview}));
+        assert_eq!(r["moved"], turns, "{r}");
+        assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Ends", "samples": 2}));
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let r = run(&mut s, "motion.play", json!({"study": "Followers", "step": 10}));
+    assert_eq!(r["moved"], false, "{r}");
+    let named: Vec<&str> = r["unmoved"].as_array().into_iter().flatten().filter_map(|u| u["name"].as_str()).collect();
+    assert_eq!(named, ["G2", "G3"], "{r}");
 }

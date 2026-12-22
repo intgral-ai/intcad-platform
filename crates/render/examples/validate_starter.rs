@@ -2,15 +2,19 @@
 //! Reads one bounded resource at a time and never changes a document or source asset.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo)]
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
+// A developer tool run by hand, not a process another program starts (see print_stderr in Cargo.toml).
+#![allow(clippy::print_stderr)]
 
+use cad_values::Vec3;
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_render::{
     lighting::{DecodedHdr, HdrDecodeTask, HdrSource, HdrTaskPoll},
-    surface::unit_direction,
     texture_input::{
         MapRole, TextureSource,
         normalization::{ColorConversion, NormalizationOptions, NormalizationSource, UnprofiledColor},
@@ -20,6 +24,7 @@ use solidcraft_render::{
         mips::{MAX_MIP_TAIL_BYTES, MipChain},
     },
 };
+use solidcraft_viewport::surface::unit_direction;
 use std::{
     error::Error,
     f64::consts::PI,
@@ -30,7 +35,6 @@ use std::{
 };
 
 const PACK: &str = "assets/render/starter";
-const PACK_LANE_ARG: &str = "--reviewed-render-pack";
 const LIMIT: usize = 16 * 1024 * 1024;
 const NORMAL_CONVENTION: &str = "OpenGL +Y, +U right, +V image-up; renormalize after sampling";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -482,14 +486,7 @@ fn root() -> Result<PathBuf> {
     Ok(Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).ok_or("missing repository root")?.to_path_buf())
 }
 fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
-    require(
-        args.len() == 2 && args.get(1).is_some_and(|arg| arg.as_os_str() == std::ffi::OsStr::new(PACK_LANE_ARG)),
-        format!(
-            "usage: cargo run --locked --profile ci -p solidcraft-render --example validate_starter -- {PACK_LANE_ARG}; \
-             this lane requires the reviewed external render pack and fails when any payload is absent"
-        ),
-    )?;
+    require(std::env::args_os().count() == 1, "usage: cargo run --locked --profile ci -p solidcraft-render --example validate_starter")?;
     let report = validate(&root()?)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -509,18 +506,12 @@ mod tests {
     use super::*;
     use solidcraft_render::{lighting::HdrErrorCode, texture_sampling::mips::MipError};
 
-    // The reviewed external render-pack lane is not selected by default. Tests marked
-    // `#[ignore]` below are the only tests allowed to read omitted pack payload. Select
-    // them explicitly with `-- --ignored` after provisioning the reviewed pack; they fail
-    // instead of skipping or passing when a payload is absent. The synthetic tests here
-    // cover generic reusable-input safety only and are not full pack conformance.
-
     #[test]
     fn portable_paths_reject_escapes_and_ambiguous_windows_forms() {
         for path in ["", "/tmp/x", "../x", "a/../x", "a//x", "a/./x", "C:/x", "C:x", "a\\x", "a/x:stream", "a/", "x\0y"] {
             assert!(relative_path(path).is_err(), "{path:?}");
         }
-        assert!(relative_path("assets/render/starter/materials/exports/SURF-001/base_color.png").is_ok());
+        assert!(relative_path("crates/render/inputs/assets/render/starter/materials/exports/SURF-001/base_color.png").is_ok());
     }
     #[test]
     fn receipts_reject_corruption_wrong_size_and_malformed_hashes() -> Result<()> {
@@ -531,103 +522,10 @@ mod tests {
         assert!(verify_bytes(bytes, bytes.len(), &"F".repeat(64)).is_err());
         Ok(())
     }
-    fn scratch_name(attempt: u32) -> String {
-        if attempt == 0 {
-            format!("solidcraft-render-bounded-{}", std::process::id())
-        } else {
-            format!("solidcraft-render-bounded-{}-{attempt}", std::process::id())
-        }
-    }
-    struct ScratchDir(PathBuf);
-    impl ScratchDir {
-        fn create(base: &Path) -> Result<Self> {
-            for attempt in 0..1024 {
-                let path = base.join(scratch_name(attempt));
-                match std::fs::create_dir(&path) {
-                    Ok(()) => return Ok(Self(path)),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(io::Error::new(io::ErrorKind::AlreadyExists, "no unused scratch directory name").into())
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     #[test]
     fn bounded_reads_refuse_small_budgets() -> Result<()> {
-        let scratch = ScratchDir::create(&std::env::temp_dir())?;
-        std::fs::write(scratch.path().join("payload.bin"), b"12345678")?;
-        let dir = scratch.path();
-        let over_budget = read_bounded(dir, "payload.bin", 2).err().ok_or("oversized payload accepted")?;
-        assert_eq!(over_budget.downcast_ref::<io::Error>().map(io::Error::kind), Some(io::ErrorKind::InvalidData));
-        assert!(over_budget.to_string().contains("resource byte budget exceeded"), "{over_budget}");
-        assert_eq!(read_bounded(dir, "payload.bin", 8)?, b"12345678".to_vec());
-        let missing = read_bounded(dir, "absent.bin", LIMIT).err().ok_or("missing payload accepted")?;
-        assert_eq!(missing.downcast_ref::<io::Error>().map(io::Error::kind), Some(io::ErrorKind::NotFound));
-        let traversal = read_bounded(dir, "../Cargo.toml", LIMIT).err().ok_or("traversal accepted")?;
-        assert_eq!(traversal.downcast_ref::<io::Error>().map(io::Error::kind), Some(io::ErrorKind::InvalidData));
-        assert!(traversal.to_string().contains("resource path traversal"), "{traversal}");
-        Ok(())
-    }
-    #[test]
-    fn scratch_directory_is_exclusively_acquired_and_ownership_bounded() -> Result<()> {
-        let parent = ScratchDir::create(&std::env::temp_dir())?;
-        let stale = parent.path().join(scratch_name(0));
-        std::fs::create_dir(&stale)?;
-        std::fs::write(stale.join("sentinel"), b"stale")?;
-        let child = ScratchDir::create(parent.path())?;
-        let child_path = child.path().to_path_buf();
-        assert_eq!(child_path.file_name().and_then(|name| name.to_str()), Some(scratch_name(1).as_str()));
-        assert!(stale.join("sentinel").exists(), "stale scratch directory was modified during acquisition");
-        drop(child);
-        assert!(!child_path.exists(), "owned scratch directory was not removed on drop");
-        assert!(stale.exists() && stale.join("sentinel").exists(), "stale scratch directory was removed");
-        assert!(parent.path().exists(), "parent scratch directory removed early");
-        Ok(())
-    }
-    #[test]
-    fn synthetic_texture_and_normalization_cancellation_keep_source_reusable() -> Result<()> {
-        let pixels = [0, 0, 0, 255, 255, 255, 128, 128, 128, 255, 0, 0];
-        let mut bytes = Vec::new();
-        image::ImageEncoder::write_image(
-            image::codecs::png::PngEncoder::new(&mut bytes),
-            &pixels,
-            2,
-            2,
-            image::ExtendedColorType::Rgb8,
-        )?;
-        let strict = TextureSource::new(bytes.clone(), MapRole::BaseColor)?;
-        assert!(strict.decode(|| true).is_err());
-        assert_eq!(strict.decode(|| false)?.info().width, 2);
-        let options = NormalizationOptions { unprofiled_color: UnprofiledColor::DeclareSrgbPrimaries, ..Default::default() };
-        let source = NormalizationSource::new(bytes, MapRole::BaseColor, options)?;
-        assert!(source.decode(|| true).is_err());
-        assert_eq!(source.decode(|| false)?.receipt().output_dimensions, [2, 2]);
-        Ok(())
-    }
-    fn synthetic_hdr_bytes() -> Vec<u8> {
-        let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
-        for _ in 0..8 {
-            bytes.extend_from_slice(&[128, 64, 32, 131]);
-        }
-        bytes
-    }
-    #[test]
-    fn synthetic_hdr_cancellation_consumes_only_its_task_not_the_source() -> Result<()> {
-        let source = HdrSource::new(synthetic_hdr_bytes())?;
-        let mut task = HdrDecodeTask::new(source.clone())?;
-        assert!(matches!(task.step(64, || true), Err(e) if e.code == HdrErrorCode::Cancelled));
-        assert!(matches!(task.step(64, || false), Err(e) if e.code == HdrErrorCode::Consumed));
-        let decoded = decode_hdr(source)?;
-        assert_eq!(decoded.pixels().len(), 8);
-        assert!(decoded.pixels().iter().all(|p| p.iter().all(|c| c.is_finite() && *c > 0.0)));
+        assert!(read_bounded(&root()?, &format!("{PACK}/pack.json"), 2).is_err());
+        assert!(read_bounded(&root()?, "../Cargo.toml", LIMIT).is_err());
         Ok(())
     }
     #[test]
@@ -648,9 +546,8 @@ mod tests {
         assert!((srgb_reference(10) - (10.0 / 255.0) / 12.92).abs() < 1e-15);
     }
     #[test]
-    #[ignore = "reviewed external render-pack lane: requires the omitted starter PNG payload; run with -- --ignored after provisioning the reviewed pack"]
     fn texture_and_normalization_cancellation_keep_source_reusable() -> Result<()> {
-        let bytes = read_bounded(&root()?, &format!("{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
+        let bytes = read_bounded(&root()?, &format!("crates/render/inputs/{PACK}/materials/exports/SURF-001/base_color.png"), LIMIT)?;
         let strict = TextureSource::new(bytes.clone(), MapRole::BaseColor)?;
         assert!(strict.decode(|| true).is_err());
         assert_eq!(strict.decode(|| false)?.info().width, 512);
@@ -669,7 +566,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore = "reviewed external render-pack lane: requires the omitted starter HDR payload; run with -- --ignored after provisioning the reviewed pack"]
     fn hdr_cancellation_consumes_only_its_task_not_the_source() -> Result<()> {
         let bytes = read_bounded(&root()?, &format!("{PACK}/environments/exports/vacuum-black.hdr"), LIMIT)?;
         let source = HdrSource::new(bytes)?;

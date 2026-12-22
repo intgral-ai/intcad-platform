@@ -4,47 +4,76 @@
 //! configuration material cells. The design keeps them, so they are saved and undone like
 //! features.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcraft_doc::appearance::{Look, library};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::{DEFAULT_MATERIAL, MATERIALS, MAX_USER_MATERIALS, UserMaterial, valid_density};
 
 use super::CommandSpec;
-use super::inspect::{color_param, look_json};
+use super::inspect::color_param;
 use crate::params::{bad, str_};
+use crate::schema::TypedContract;
+use crate::schema::appearance::LookReply;
+use crate::schema::materials::{
+    DensityComparison, MaterialCreateParams, MaterialDeleteParams, MaterialDeleted, MaterialEditParams, MaterialInspectParams, MaterialInspected,
+    MaterialReply,
+};
+use crate::schema::output_schema_for;
 use crate::{Result, Session};
 
+const CREATE_CONTRACT: TypedContract<MaterialCreateParams> = TypedContract::new();
+const EDIT_CONTRACT: TypedContract<MaterialEditParams> = TypedContract::new();
+const INSPECT_CONTRACT: TypedContract<MaterialInspectParams> = TypedContract::new();
+const DELETE_CONTRACT: TypedContract<MaterialDeleteParams> = TypedContract::new();
+
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("material.create", "New Physical Material", create).icon("material").params(
+    CommandSpec::new("material.create", "New Physical Material", crate::checked!("material.create", create))
+        .icon("material")
+        .contract(&CREATE_CONTRACT)
+        .output(output_schema_for::<MaterialReply>)
+        .params(
         "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
     ),
-    CommandSpec::new("material.edit", "Edit Physical Material", edit).icon("material").enabled(has_user_materials).params(
-        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look",
+    CommandSpec::new("material.edit", "Edit Physical Material", crate::checked!("material.edit", edit))
+        .icon("material")
+        .enabled(has_user_materials)
+        .contract(&EDIT_CONTRACT)
+        .output(output_schema_for::<MaterialReply>)
+        .params(
+        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look; opacity? or pbr? alone change it (a PBR look made translucent needs pbr: null; a material without a look needs color)",
     ),
-    CommandSpec::new("material.inspect", "Inspect Physical Material", inspect).icon("material").noundo().doc_only().params(
+    CommandSpec::new("material.inspect", "Inspect Physical Material", crate::checked!("material.inspect", inspect))
+        .icon("material")
+        .noundo()
+        .doc_only()
+        .contract(&INSPECT_CONTRACT)
+        .output(output_schema_for::<MaterialInspected>)
+        .params(
         "material: built-in or design-owned name. Returns assigned density, default appearance, optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
     ),
-    CommandSpec::new("material.delete", "Delete Physical Material", delete).icon("delete").enabled(has_user_materials).params(
+    CommandSpec::new("material.delete", "Delete Physical Material", crate::checked!("material.delete", delete))
+        .icon("delete")
+        .enabled(has_user_materials)
+        .contract(&DELETE_CONTRACT)
+        .output(output_schema_for::<MaterialDeleted>)
+        .params(
         "material: a material defined in this design; replace?: material for the bodies and configuration cells that use it (without it, a material in use is refused)",
     ),
 ];
-
-#[cfg(test)]
-#[path = "material_card_persistence_tests.rs"]
-mod persistence_tests;
 
 fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
 
-/// A new material name: 1–128 characters, not a built-in material's or another design
+/// A new material name: 1–128 bytes, no control characters, not a built-in material's or another design
 /// material's (`except`: the one being renamed).
-fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
+pub(super) fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 128 {
-        return Err(bad(cmd, "`name` must have 1–128 characters"));
+    // What `library.export` and `library.apply` carry: no control characters, 128 bytes.
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(bad(cmd, "`name` must have 1–128 bytes and no control characters"));
     }
-    if MATERIALS.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+    if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
         return Err(bad(cmd, format!("`{name}` is a built-in material (material.list)")));
     }
     let taken = |m: &&UserMaterial| m.name.eq_ignore_ascii_case(name) && except.is_none_or(|e| !m.name.eq_ignore_ascii_case(e));
@@ -54,6 +83,14 @@ fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<
     Ok(name.to_string())
 }
 
+/// Room for one more design material: a design defines at most [`MAX_USER_MATERIALS`].
+pub(super) fn room(s: &Session, cmd: &str) -> Result<()> {
+    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
+        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
+    }
+    Ok(())
+}
+
 fn density(cmd: &str, p: &Value) -> Result<f64> {
     p.get("density_g_cm3")
         .and_then(Value::as_f64)
@@ -61,27 +98,38 @@ fn density(cmd: &str, p: &Value) -> Result<f64> {
         .ok_or_else(|| bad(cmd, "`density_g_cm3` must be a number above 0 and at most 1000"))
 }
 
-/// The look `appearance` / `color` / `opacity` give: `None` when none is given, `Some(None)`
-/// to clear it (`color: null`).
-fn look(cmd: &str, p: &Value, material: &str) -> Result<Option<Option<Look>>> {
-    if p.get("pbr").is_some() && str_(p, "appearance").is_none() && p.get("color").is_none_or(Value::is_null) {
-        return Err(bad(cmd, "`pbr` requires an appearance or color"));
-    }
+/// The look `appearance` / `color` / `opacity` / `pbr` give: `None` when none is given,
+/// `Some(None)` to clear it (`color: null`). `opacity` or `pbr` without `appearance` or `color`
+/// changes `current`, the material's look (`None` for a new material); a material without a look
+/// is refused with the fix, as the colour its bodies show depends on the theme.
+fn look(cmd: &str, p: &Value, material: &str, current: Option<&Look>) -> Result<Option<Option<Look>>> {
     let opacity = match p.get("opacity") {
         Some(o) => Some(o.as_f64().filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or_else(|| bad(cmd, "`opacity` must be 0…1"))?),
         None => None,
     };
+    let pbr = p.get("pbr").is_some();
     let mut l = match (str_(p, "appearance"), p.get("color")) {
         (Some(_), Some(c)) if !c.is_null() => return Err(bad(cmd, "give `appearance` or `color`, not both")),
         (Some(n), _) => library(n).ok_or_else(|| bad(cmd, format!("no appearance `{n}` in the library (appearance.library)")))?,
+        (None, Some(Value::Null)) if pbr => return Err(bad(cmd, "`pbr` requires an appearance or color")),
         (None, Some(Value::Null)) => return Ok(Some(None)),
         (None, Some(c)) => {
             let mut l = Look::custom(color_param(c).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0–255"))?, 1.0);
             l.name = material.to_string();
             l
         }
-        (None, None) if opacity.is_some() => return Err(bad(cmd, "`opacity` needs `appearance` or `color`")),
-        (None, None) => return Ok(None),
+        (None, None) if opacity.is_none() && !pbr => return Ok(None),
+        (None, None) => {
+            let key = if opacity.is_some() { "opacity" } else { "pbr" };
+            let l = current.cloned().ok_or_else(|| {
+                bad(cmd, format!("`{key}` alone changes the current look, and `{material}` has none yet: give `color` too, e.g. color: \"#b0bac6\""))
+            })?;
+            // As with `appearance` or `color`, a translucent look has scalar shading only.
+            if !pbr && l.pbr.is_some() && opacity.is_some_and(|o| o != 1.0) {
+                return Err(bad(cmd, format!("`{material}`'s look has an opaque PBR response: give `pbr: null` too for a translucent look")));
+            }
+            l
+        }
     };
     if let Some(o) = opacity {
         l.opacity = o;
@@ -90,25 +138,50 @@ fn look(cmd: &str, p: &Value, material: &str) -> Result<Option<Option<Look>>> {
     Ok(Some(Some(l)))
 }
 
-pub(super) fn material_json(m: &UserMaterial) -> Result<Value> {
-    let mut out = json!({"name": m.name, "density_g_cm3": m.density, "appearance": m.appearance.as_ref().map(look_json), "user": true});
+/// A design material as `material.create` and `material.edit` report it: with its card, the
+/// card's check and how the card's measured density compares, when it has a card.
+fn material_reply(cmd: &str, m: &UserMaterial) -> Result<MaterialReply> {
+    let mut out = MaterialReply {
+        name: m.name.clone(),
+        density_g_cm3: m.density,
+        appearance: m.appearance.as_ref().map(LookReply::from),
+        user: true,
+        physical_card: None,
+        physical_validation: None,
+        density_comparison: None,
+        bodies: None,
+        param_warnings: Vec::new(),
+    };
     if let Some(record) = &m.physical_card {
         let card = record.card();
-        out["physical_card"] = json!(record);
-        out["physical_validation"] = json!(card.validate()?);
+        out.physical_card = Some(serde_json::to_value(record).map_err(|e| bad(cmd, e.to_string()))?);
+        out.physical_validation = Some(card.validate()?.into());
         let measured = card.properties.iter().find_map(|p| match p.data {
             solidcraft_doc::physical_material::PropertyData::Density { kg_m3 } => Some(kg_m3),
             _ => None,
         });
-        if let Some(measured) = measured {
+        out.density_comparison = measured.map(|measured| {
             let assigned = m.density * 1000.0;
             let relative_difference = (assigned - measured).abs() / assigned.max(measured);
-            out["density_comparison"] = json!({"assigned_density_kg_m3":assigned,"card_density_kg_m3":measured,
-                "relative_difference":relative_difference,"matches_within_relative_tolerance":relative_difference <= 1e-9,
-                "relative_tolerance":1e-9});
-        }
+            DensityComparison {
+                assigned_density_kg_m3: assigned,
+                card_density_kg_m3: measured,
+                relative_difference,
+                matches_within_relative_tolerance: relative_difference <= 1e-9,
+                relative_tolerance: 1e-9,
+            }
+        });
     }
     Ok(out)
+}
+
+/// [`material_reply`] for `material.list` (`cmd/inspect.rs`).
+pub(super) fn listed_material(m: &UserMaterial) -> Result<MaterialReply> {
+    material_reply("material.list", m)
+}
+
+fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn physical_card(cmd: &str, p: &Value) -> Result<Option<Option<solidcraft_doc::physical_material::ValidatedCard>>> {
@@ -125,21 +198,38 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.inspect";
     let name = str_(p, "material").ok_or_else(|| bad(cmd, "`material` must be a material name"))?;
     let canonical = s.doc.material_name(name).ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
-    let mut out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
-        material_json(material)?
+    // The look a material's bodies show: its own, or a built-in material's default.
+    let appearance = s.doc.material_look(&canonical).as_ref().map(LookReply::from);
+    let out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
+        let own = material_reply(cmd, material)?;
+        MaterialInspected {
+            name: own.name,
+            density_g_cm3: own.density_g_cm3,
+            appearance,
+            user: true,
+            physical_card: own.physical_card,
+            physical_validation: own.physical_validation,
+            density_comparison: own.density_comparison,
+            param_warnings: Vec::new(),
+        }
     } else {
         let density = MATERIALS
             .iter()
-            .find(|(n, _)| *n == canonical.as_str())
-            .map(|(_, density)| *density)
+            .find(|(n, ..)| *n == canonical.as_str())
+            .map(|(_, density, _)| *density)
             .ok_or_else(|| bad(cmd, "material is unavailable"))?;
-        json!({"name":canonical,"density_g_cm3":density,"user":false})
+        MaterialInspected {
+            name: canonical,
+            density_g_cm3: density,
+            appearance,
+            user: false,
+            physical_card: None,
+            physical_validation: None,
+            density_comparison: None,
+            param_warnings: Vec::new(),
+        }
     };
-    out["appearance"] = json!(s.doc.material_look(&canonical).as_ref().map(look_json));
-    if out.get("physical_card").is_none() {
-        out["physical_card"] = Value::Null;
-    }
-    Ok(out)
+    reply(cmd, out)
 }
 
 /// The index of the design material `material` names.
@@ -155,12 +245,15 @@ fn existing(s: &Session, cmd: &str, p: &Value) -> Result<usize> {
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.create";
     let name = new_name(s, cmd, str_(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?, None)?;
-    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
-        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
-    }
-    let material =
-        UserMaterial { density: density(cmd, p)?, appearance: look(cmd, p, &name)?.flatten(), name, physical_card: physical_card(cmd, p)?.flatten() };
-    let out = material_json(&material)?;
+    room(s, cmd)?;
+    let material = UserMaterial {
+        density: density(cmd, p)?,
+        origin: None,
+        appearance: look(cmd, p, &name, None)?.flatten(),
+        name,
+        physical_card: physical_card(cmd, p)?.flatten(),
+    };
+    let out = reply(cmd, material_reply(cmd, &material)?)?;
     s.doc_mut().user_materials.push(material);
     Ok(out)
 }
@@ -192,13 +285,18 @@ fn move_uses(s: &mut Session, from: &str, to: &str) {
     let d = s.doc_mut();
     let bodies: Vec<String> = d.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(from)).map(|(b, _)| b.clone()).collect();
     for b in bodies {
-        if to == DEFAULT_MATERIAL {
+        if to == DEFAULT_MATERIAL && !d.has_copy_material_lineage(&b) {
             d.materials.remove(&b);
         } else {
             d.materials.insert(b, to.to_string());
         }
     }
+    // Rows another snapshot shares are copied only when one of their cells names `from`.
     for row in &mut d.configs.rows {
+        if !row.cells.iter().zip(&columns).any(|(cell, material)| *material && cell.trim().eq_ignore_ascii_case(from)) {
+            continue;
+        }
+        let row = std::sync::Arc::make_mut(row);
         for (cell, material) in row.cells.iter_mut().zip(&columns) {
             if *material && cell.trim().eq_ignore_ascii_case(from) {
                 *cell = to.to_string();
@@ -216,27 +314,34 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => old.name.clone(),
     };
     let density = if p.get("density_g_cm3").is_some() { density(cmd, p)? } else { old.density };
-    let appearance = match look(cmd, p, &name)? {
+    // A colour named after the material keeps following its name.
+    let current = old.appearance.clone().map(|mut l| {
+        if l.name == old.name {
+            l.name = name.clone();
+        }
+        l
+    });
+    let appearance = match look(cmd, p, &name, current.as_ref())? {
         Some(l) => l,
-        // A colour named after the material keeps following its name.
-        None => old.appearance.clone().map(|mut l| {
-            if l.name == old.name {
-                l.name = name.clone();
-            }
-            l
-        }),
+        None => current,
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
-    let material = UserMaterial { name: name.clone(), density, appearance, physical_card };
-    let mut out = material_json(&material)?;
+    // An edited copy keeps its library receipt: `library.entry.status` then says it changed here.
+    let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin };
+    let mut out = material_reply(cmd, &material)?;
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;
     }
     if name != old.name {
         move_uses(s, &old.name, &name);
+        // Renamed, a material a file gave a body is still the file's (#25169); a material deleted
+        // for another is not, so that one's look shows.
+        for m in s.doc_mut().file_materials.values_mut().filter(|m| m.eq_ignore_ascii_case(&old.name)) {
+            *m = name.clone();
+        }
     }
-    out["bodies"] = json!(uses(s, &name).0);
-    Ok(out)
+    out.bodies = Some(uses(s, &name).0);
+    reply(cmd, out)
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -268,5 +373,5 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         move_uses(s, &name, r);
     }
     s.doc_mut().user_materials.remove(i);
-    Ok(json!({"deleted": name, "replaced_by": replace, "bodies": bodies}))
+    reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, param_warnings: Vec::new() })
 }

@@ -1,16 +1,17 @@
 //! 3D sketch curves from the model: curves projected onto faces (on their display meshes), the
-//! bodies and faces an intersection curve is taken on, and spun profiles.
+//! sides an intersection curve is taken on (bodies, faces and other sketches' curves), and spun profiles.
 
-use solidcore_record::brep as b;
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::LinkSource;
+use solidcraft_sketch::{LinkSource, WireCurve};
 
 use crate::eval::ModelState;
 
-/// A whole body or the exact surface patch containing the picked face.
-pub(crate) fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, Option<Vec<usize>>)> {
+/// The body of a body or face reference and, for a face reference, the faces (indices in the
+/// body's face order) of the freeform surface its face is part of ([`smooth_patch`]), on the named
+/// body or else the nearest body, so a spline wall of one face per span meets as a whole (#9009).
+fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::ModelBody, Option<Vec<usize>>)> {
     match src {
         LinkSource::Body { body } => Some((st.body(body)?, None)),
         LinkSource::Face { body, at } => {
@@ -22,203 +23,245 @@ pub(crate) fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a c
     }
 }
 
-/// A fitted spline's wall can have a face per span. Join those spans for intersection
-/// only when both exact surfaces meet tangentially; display seam flags do not decide.
-pub(crate) fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
-    use crate::kernel::{ContinuityTolerances, MIN_SAMPLES, SeamVerdict, seam_diagnostics};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let record = body.record();
-    if !record.faces.get(face).is_some_and(|f| matches!(f.surface, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. })) {
+/// The faces one freeform surface with `face` makes, sorted: `face` and the spline faces joined to
+/// it at least tangentially (G1, measured on the exact surfaces), never across a crease. A
+/// fit-point spline's wall is one face per span, and a pick on any span means the whole wall; a
+/// plane, a fillet or any other analytic face is the face alone, as are faces whose seams cannot
+/// be measured.
+fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
+    // The kernel's own label: no surface is read or copied to tell a spline face.
+    let freeform = |f: usize| crate::kernel::face_label(body, f) == crate::kernel::FaceLabel::Spline;
+    if !freeform(face) {
         return vec![face];
     }
-    let tolerances = ContinuityTolerances::default();
-    // A face used more than once has no unique shell orientation for this proof.
-    let mut shell_faces = vec![None; record.faces.len()];
-    for (shell, s) in record.shells.iter().enumerate() {
-        if let b::Shell::Faces { faces, .. } = s {
-            for f in faces {
-                if let Some(slot) = shell_faces.get_mut(f.face as usize) {
-                    *slot = Some(if slot.is_none() { Some((shell, f.forward)) } else { None });
-                }
+    let topology = body.topology();
+    // The two-sided edges between freeform faces, the only seams worth measuring.
+    let between: Vec<(usize, [usize; 2])> = (0..topology.edge_count())
+        .filter_map(|ei| {
+            let mut fs: Vec<usize> = topology.edge_uses(ei).into_iter().flatten().map(|u| u.face as usize).collect();
+            fs.sort_unstable();
+            fs.dedup();
+            match fs[..] {
+                [x, y] if freeform(x) && freeform(y) => Some((ei, [x, y])),
+                _ => None,
             }
-        }
-    }
-    let sides: BTreeMap<_, _> = record
-        .edges
-        .iter()
-        .enumerate()
-        .filter_map(|(i, edge)| {
-            let [a, b] = edge.uses.as_slice() else { return None };
-            let [ia, ib] = [a.face as usize, b.face as usize];
-            let (sa, fa) = shell_faces.get(ia).copied().flatten().flatten()?;
-            let (sb, fb) = shell_faces.get(ib).copied().flatten().flatten()?;
-            if ia == ib || sa != sb {
-                return None;
-            }
-            let ends = straight_edge_ends(edge)?;
-            let side = |use_ref: &b::EdgeUseRef, forward| {
-                let f = record.faces.get(use_ref.face as usize)?;
-                let b::Loop::Edges { edges } = f.loops.get(use_ref.r#loop as usize)? else { return None };
-                let e = edges.get(use_ref.position as usize)?;
-                // Do not grow into analytic faces through a separately stored NURBS form.
-                if e.edge as usize != i || f.nurbs.is_some() {
-                    return None;
-                }
-                Some((ruling_normals(&f.surface, &e.pcurve, edge.interval, ends, forward)?, e.forward == forward))
-            };
-            let ((na, along_a), (nb, along_b)) = (side(a, fa)?, side(b, fb)?);
-            (along_a != along_b && normals_in_cone(na, nb, tolerances.angle_deg)).then_some((i, [ia, ib]))
         })
         .collect();
-    if sides.is_empty() {
-        return vec![face];
-    }
-    let edges: Vec<_> = sides.keys().copied().collect();
-    let Ok(report) = seam_diagnostics(body, &edges, MIN_SAMPLES, tolerances) else { return vec![face] };
-    let mut adjacent = BTreeMap::<usize, Vec<usize>>::new();
-    for seam in
-        report.seams.iter().filter(|s| s.stations.len() == MIN_SAMPLES && matches!(s.verdict, SeamVerdict::Smooth | SeamVerdict::CurvatureJump))
-    {
-        if let Some([a, b]) = sides.get(&seam.edge) {
-            adjacent.entry(*a).or_default().push(*b);
-            adjacent.entry(*b).or_default().push(*a);
-        }
-    }
-    let mut patch = BTreeSet::from([face]);
-    let mut pending = vec![face];
-    while let Some(current) = pending.pop() {
-        for &next in adjacent.get(&current).into_iter().flatten() {
-            if patch.insert(next) {
-                pending.push(next);
+    let edges: Vec<usize> = between.iter().map(|(ei, _)| *ei).collect();
+    let tangent: std::collections::BTreeSet<usize> = if edges.is_empty() {
+        Default::default()
+    } else {
+        crate::kernel::seam_diagnostics(body, &edges, crate::kernel::MIN_SAMPLES, crate::kernel::ContinuityTolerances::default())
+            .map(|rep| {
+                rep.seams
+                    .iter()
+                    .filter(|s| matches!(s.verdict, crate::kernel::SeamVerdict::Smooth | crate::kernel::SeamVerdict::CurvatureJump))
+                    .map(|s| s.edge)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut patch = std::collections::BTreeSet::from([face]);
+    let mut todo = vec![face];
+    while let Some(f) = todo.pop() {
+        for (_, pair) in between.iter().filter(|(ei, pair)| tangent.contains(ei) && pair.contains(&f)) {
+            for next in pair {
+                if patch.insert(*next) {
+                    todo.push(*next);
+                }
             }
         }
     }
     patch.into_iter().collect()
 }
 
-fn vec3([x, y, z]: [f64; 3]) -> Vec3 {
-    Vec3::new(x, y, z)
+/// One side of an intersection curve: a body (or a face patch of it), or a curve of another sketch.
+enum Side<'a> {
+    Part(&'a crate::ModelBody, Option<Vec<usize>>),
+    Curve { plane: Plane, segs: Vec<Seg2>, pts: Vec<Vec3> },
 }
 
-fn linear_span(n: usize, knots: &[f64]) -> Option<[f64; 2]> {
-    match *knots {
-        [a, b, c, d] if n == 2 && a == b && c == d && (d - a).is_finite() && a < d => Some([a, d]),
-        _ => None,
+fn side_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<Side<'a>> {
+    if let Some((b, f)) = part_of(st, src) {
+        return Some(Side::Part(b, f));
     }
+    let LinkSource::SketchCurve { sketch, curve } = src else { return None };
+    let ss = st.sketch(*sketch)?;
+    let ci = ss.sketch.curve_index(curve)?;
+    let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+    let pts: Vec<Vec3> = ss.sketch.segs(ci).iter().flat_map(|s| s.polyline(1e-3)).map(|p| ss.plane.to_world(p)).collect();
+    (!segs.is_empty() && pts.len() >= 2).then_some(Side::Curve { plane: ss.plane, segs, pts })
 }
 
-fn straight_edge_ends(edge: &b::Edge) -> Option<[Vec3; 2]> {
-    match edge.parameters() {
-        b::Curve::Line { start, end } if edge.interval == [0., 1.] => Some([vec3(*start), vec3(*end)]),
-        b::Curve::Spline { knots, points } if linear_span(points.len(), knots)? == edge.interval => {
-            let &[a, b] = points.as_slice() else { return None };
-            Some([vec3(a), vec3(b)])
+/// Bounds of a point set; `None` when empty or not finite.
+fn bounds_of<'a>(pts: impl IntoIterator<Item = &'a Vec3>) -> Option<(Vec3, Vec3)> {
+    let mut it = pts.into_iter();
+    let first = *it.next()?;
+    let (lo, hi) = it.fold((first, first), |(l, h), p| (l.min(*p), h.max(*p)));
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// The offsets along `plane`'s unit normal `n` that cover the box `lo`..`hi`, padded.
+fn span_over(plane: &Plane, n: Vec3, lo: Vec3, hi: Vec3) -> (f64, f64) {
+    let corners =
+        (0..8).map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
+    let (s0, s1) = corners.map(|c| (c - plane.origin).dot(n)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), s| (l.min(s), h.max(s)));
+    let pad = (hi - lo).len() * 0.02 + 1e-3;
+    (s0 - pad, s1 + pad)
+}
+
+/// Where intersection sides `a` and `b` meet, as whole curves ([`join_meeting`]): the edges
+/// SMLib's imprint of one by the other makes, each its exact record curve, its points at the
+/// display tolerance. A sketch curve stands in for its extrusion along its sketch's normal, both
+/// ways and as far as the other side reaches: a sheet made here for this alone and never added to
+/// the model (#11048).
+pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate::Result<Vec<(Vec<Vec3>, Vec<WireCurve>)>> {
+    let lost = |s: &LinkSource| crate::DocError::Unknown(format!("{} no longer exists", s.describe()));
+    let (sa, sb) = (side_of(st, a).ok_or_else(|| lost(a))?, side_of(st, b).ok_or_else(|| lost(b))?);
+    let unit = |p: &Plane, s: &LinkSource| p.normal().normalized().ok_or_else(|| lost(s));
+    // How far each curve is swept: across the other side's bounds, or for two curves as far as a
+    // crossing can lie (a + s·na = b + t·nb with a, b within the curves' bounds, so |s|·sin ≤ |a − b|).
+    let (ra, rb) = match (&sa, &sb) {
+        (Side::Curve { plane: pa, pts: qa, .. }, Side::Curve { plane: pb, pts: qb, .. }) => {
+            let sin = unit(pa, a)?.cross(unit(pb, b)?).len();
+            if sin < 1e-6 {
+                return Err(crate::DocError::Invalid("the two curves' sketches are parallel, so their extrusions never cross in a curve".into()));
+            }
+            let (lo, hi) = bounds_of(qa.iter().chain(qb)).ok_or_else(|| lost(a))?;
+            let reach = (hi - lo).len() / sin * 1.05 + 1e-3;
+            ((-reach, reach), (-reach, reach))
         }
-        b::Curve::RationalSpline { knots, homogeneous } if linear_span(homogeneous.len(), knots)? == edge.interval => {
-            let &[a, b] = homogeneous.as_slice() else { return None };
-            let (a, b) = constant_weight_pair(a, b)?;
-            Some([a, b])
+        (Side::Curve { plane, .. }, Side::Part(mb, _)) => {
+            let m = mb.body.exact_bounds()?;
+            (span_over(plane, unit(plane, a)?, m.min, m.max), (0.0, 0.0))
         }
-        _ => None,
-    }
-}
-
-fn constant_weight_pair([ax, ay, az, w]: [f64; 4], [bx, by, bz, wb]: [f64; 4]) -> Option<(Vec3, Vec3)> {
-    (w == wb && w.is_finite() && w > 0.0).then(|| (Vec3::new(ax / w, ay / w, az / w), Vec3::new(bx / w, by / w, bz / w)))
-}
-
-/// Certify a full boundary use, not merely two projecting endpoints (which can be
-/// ambiguous on a folded surface). The clamped transverse boundary uses only its two
-/// outer control rows for the first derivative. Each row is affine along the ruling;
-/// constant weights along each of those rows preserve this, multiplying the transverse
-/// derivative by the same positive ratio at both ends. The unnormalized normal is
-/// therefore an affine combination of the two endpoint cross products up to scale.
-pub(crate) fn ruling_normals(surface: &b::Surface, pcurve: &b::Curve2, interval: [f64; 2], ends: [Vec3; 2], outward: bool) -> Option<[Vec3; 2]> {
-    let b::Curve2::Spline { knots, points } = pcurve else { return None };
-    let &[start, end] = points.as_slice() else { return None };
-    if linear_span(points.len(), knots)? != interval {
-        return None;
-    }
-    let along = if start[0] == end[0] && start[1] != end[1] {
-        1
-    } else if start[1] == end[1] && start[0] != end[0] {
-        0
-    } else {
-        return None;
+        (Side::Part(mb, _), Side::Curve { plane, .. }) => {
+            let m = mb.body.exact_bounds()?;
+            ((0.0, 0.0), span_over(plane, unit(plane, b)?, m.min, m.max))
+        }
+        (Side::Part(..), Side::Part(..)) => ((0.0, 0.0), (0.0, 0.0)),
     };
-    let across = 1 - along;
-    let prove = |counts: [usize; 2], knots: [&[f64]; 2], at: &dyn Fn(usize, usize) -> Option<[f64; 4]>| {
-        let range = linear_span(counts[along], knots[along])?;
-        let reversed = if [start[along], end[along]] == range {
-            false
-        } else if [end[along], start[along]] == range {
-            true
-        } else {
-            return None;
-        };
-        let k = knots[across];
-        let n = counts[across];
-        let order = k.len().checked_sub(n)?;
-        if order < 2 || n < order {
-            return None;
+    let sheet = |s: &Side, (s0, s1): (f64, f64)| -> crate::Result<Option<crate::kernel::Body>> {
+        match s {
+            Side::Curve { plane, segs, .. } => Ok(Some(crate::kernel::extrude_sheet(plane, std::slice::from_ref(segs), s0, s1)?)),
+            Side::Part(..) => Ok(None),
         }
-        let low = k[0];
-        let high = k[n];
-        if !low.is_finite() || !high.is_finite() || low >= high {
-            return None;
-        }
-        let (boundary, neighbor, high_side) = if start[across] == low && k[..order].iter().all(|&t| t == low) && k[order] > low {
-            (0, 1, false)
-        } else if start[across] == high && k[n..].iter().all(|&t| t == high) && k[n - 1] < high {
-            (n - 1, n - 2, true)
-        } else {
-            return None;
-        };
-        let pair = |i| {
-            if along == 0 { constant_weight_pair(at(0, i)?, at(1, i)?) } else { constant_weight_pair(at(i, 0)?, at(i, 1)?) }
-        };
-        let (a, b) = pair(boundary)?;
-        let (c, d) = pair(neighbor)?;
-        if ends != if reversed { [b, a] } else { [a, b] } {
-            return None;
-        }
-        let direction = |p: Vec3, q: Vec3| {
-            let d = q - p;
-            // Bound directional error from dividing out weights, subtracting and
-            // normalizing. Refuse poorly conditioned differences of large coordinates.
-            let error = 32. * f64::EPSILON * (p.len().max(q.len()) / d.len());
-            error.is_finite().then_some((d.normalized()?, error))
-        };
-        let (tangent, along_error) = direction(a, b)?;
-        // Convert inward-transverse × increasing-ruler to outward u × v.
-        let sign = if (along == 0) ^ high_side ^ !outward { -1. } else { 1. };
-        let normal = |start, end| {
-            let (transverse, across_error) = direction(start, end)?;
-            let x = transverse.cross(tangent);
-            // Near-parallel partials amplify rounding. Require the cross product
-            // to exceed the estimated vector error by four orders of magnitude.
-            (x.len() > 1e-6_f64.max(1e4 * (along_error + across_error))).then_some(x * sign)?.normalized()
-        };
-        Some([normal(a, c)?, normal(b, d)?])
     };
-    match surface {
-        b::Surface::Spline { u_knots, v_knots, points } => prove([points.len(), points.first()?.len()], [u_knots, v_knots], &|u, v| {
-            let [x, y, z] = *points.get(u)?.get(v)?;
-            Some([x, y, z, 1.])
-        }),
-        b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
-            prove([homogeneous.len(), homogeneous.first()?.len()], [u_knots, v_knots], &|u, v| homogeneous.get(u)?.get(v).copied())
+    let (ka, kb) = (sheet(&sa, ra)?, sheet(&sb, rb)?);
+    let (Some((ba, fa)), Some((bb, fb))) = (body_of(&sa, ka.as_ref()), body_of(&sb, kb.as_ref())) else { return Err(lost(a)) };
+    let chord = (ba.size().max(bb.size()) * 1e-3).max(1e-3);
+    // The pieces end at the imprint's shared vertices, which the kernel places within its
+    // intersection tolerance; ten times that, as when it sews sheets, joins them and nothing else.
+    let tol = 10.0 * ba.tolerance().max(bb.tolerance()).max(1e-9);
+    let size = ba.size().max(bb.size()).max(1.0);
+    let mut wires = join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol);
+    // Each piece without the joints it runs through smoothly: the same curve on fewer control
+    // points, the moves within rounding of the bodies' size.
+    for (_, curves) in &mut wires {
+        for piece in curves.iter_mut() {
+            piece.curve = without_smooth_joints(&piece.curve, 1e-9 * size);
         }
-        _ => None,
+    }
+    Ok(wires)
+}
+
+/// `curve` without the joints it runs through smoothly (within `tolerance`), or `curve` itself
+/// where the kernel refuses it (an unclamped spline, a line): the piece is kept as it is, so an
+/// intersection or projection that was made is never refused for it.
+pub(crate) fn without_smooth_joints(
+    curve: &solidcraft_kernel::api::record::brep::Curve,
+    tolerance: f64,
+) -> solidcraft_kernel::api::record::brep::Curve {
+    crate::kernel::curves::without_smooth_joints(curve, tolerance).unwrap_or_else(|_| curve.clone())
+}
+
+/// The kernel body a side is intersected as: its model body (and face patch), or the curve's `sheet`.
+fn body_of<'b>(side: &'b Side<'b>, sheet: Option<&'b crate::kernel::Body>) -> Option<(&'b crate::kernel::Body, Option<&'b [usize]>)> {
+    match side {
+        Side::Part(mb, f) => Some((&mb.body, f.as_deref())),
+        Side::Curve { .. } => sheet.map(|k| (k, None)),
     }
 }
 
-pub(crate) fn normals_in_cone(a: [Vec3; 2], b: [Vec3; 2], angle_deg: f64) -> bool {
-    // A convex cone contains all positive blends of its rays, excluding zero here.
-    // Using a quarter of the G1 angle as its radius leaves room for rounding.
-    let limit = (angle_deg * 0.25).to_radians().cos();
-    a.into_iter().chain(b).all(|n| n.dot(a[0]) > limit)
+/// The meeting edges as whole curves: edges whose ends meet (within `tol`) joined end to end, each
+/// curve its points and its exact pieces in order along them. The imprint splits a crossing at
+/// every face boundary of either side, so one crossing of two spline walls comes as one edge per
+/// span; it is one curve.
+fn join_meeting(edges: Vec<crate::kernel::MeetingEdge>, tol: f64) -> Vec<(Vec<Vec3>, Vec<WireCurve>)> {
+    let mut left: Vec<(Vec<Vec3>, Vec<WireCurve>)> =
+        edges.into_iter().filter(|e| !e.points.is_empty()).map(|e| (e.points, vec![WireCurve { curve: e.curve, interval: e.interval }])).collect();
+    let flip = |(mut p, c): (Vec<Vec3>, Vec<WireCurve>)| {
+        p.reverse();
+        (p, c.iter().rev().map(reversed).collect::<Vec<_>>())
+    };
+    let mut out = Vec::new();
+    while let Some(mut cur) = left.pop() {
+        while let (Some(cs), Some(ce)) = (cur.0.first().copied(), cur.0.last().copied()) {
+            if cur.0.len() > 2 && cs.dist(ce) < tol {
+                break;
+            }
+            let ends = |w: &(Vec<Vec3>, Vec<WireCurve>)| w.0.first().copied().zip(w.0.last().copied());
+            let Some(i) = left.iter().position(|w| ends(w).is_some_and(|(s, e)| [s, e].iter().any(|q| q.dist(ce) < tol || q.dist(cs) < tol))) else {
+                break;
+            };
+            let next = left.swap_remove(i);
+            let Some((s, e)) = ends(&next) else { break };
+            // Append after the end or prepend before the start, turning `next` to run on.
+            let (mut head, tail) = if s.dist(ce) < tol {
+                (cur, next)
+            } else if e.dist(ce) < tol {
+                (cur, flip(next))
+            } else if e.dist(cs) < tol {
+                (next, cur)
+            } else {
+                (flip(next), cur)
+            };
+            head.0.extend(tail.0.into_iter().skip(1));
+            head.1.extend(tail.1);
+            cur = head;
+        }
+        out.push(cur);
+    }
+    out
+}
+
+/// `w` run the other way: the same points, its parameter reversed (record curves have no
+/// direction flag, so the curve itself is rewritten).
+fn reversed(w: &WireCurve) -> WireCurve {
+    use solidcraft_kernel::api::record::brep::Curve;
+    let [t0, t1] = w.interval;
+    let mirror = |knots: &[f64]| {
+        let (a, b) = (knots.first().copied().unwrap_or(0.0), knots.last().copied().unwrap_or(0.0));
+        (knots.iter().rev().map(|k| a + b - k).collect::<Vec<_>>(), a + b)
+    };
+    let (curve, interval) = match &w.curve {
+        Curve::Line { start, end } => (Curve::Line { start: *end, end: *start }, [1.0 - t1, 1.0 - t0]),
+        Curve::Circle { frame, radius } => (Curve::Circle { frame: flipped(frame), radius: *radius }, [-t1, -t0]),
+        Curve::Ellipse { frame, radii } => (Curve::Ellipse { frame: flipped(frame), radii: *radii }, [-t1, -t0]),
+        Curve::Polyline { points } => {
+            let n = points.len().saturating_sub(1) as f64;
+            (Curve::Polyline { points: points.iter().rev().copied().collect() }, [n - t1, n - t0])
+        }
+        Curve::Spline { knots, points } => {
+            let (k, s) = mirror(knots);
+            (Curve::Spline { knots: k, points: points.iter().rev().copied().collect() }, [s - t1, s - t0])
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            let (k, s) = mirror(knots);
+            (Curve::RationalSpline { knots: k, homogeneous: homogeneous.iter().rev().copied().collect() }, [s - t1, s - t0])
+        }
+        Curve::SurfaceIntersection { surfaces, leader, tolerance } => {
+            let r = reversed(&WireCurve { curve: (**leader).clone(), interval: w.interval });
+            (Curve::SurfaceIntersection { surfaces: surfaces.clone(), leader: Box::new(r.curve), tolerance: *tolerance }, r.interval)
+        }
+    };
+    WireCurve { curve, interval }
+}
+
+/// `f` with its y axis turned over, so a circle or ellipse on it runs the other way.
+fn flipped(f: &solidcraft_kernel::api::record::brep::Frame) -> solidcraft_kernel::api::record::brep::Frame {
+    let [x, y, z] = f.y_axis;
+    solidcraft_kernel::api::record::brep::Frame { origin: f.origin, x_axis: f.x_axis, y_axis: [-x, -y, -z] }
 }
 
 fn dist_to(m: &Mesh, p: Vec3) -> f64 {
@@ -249,6 +292,143 @@ fn ray_hit(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<f64> {
         return None;
     }
     Some(e2.dot(q) * inv)
+}
+
+/// Most triangles [`flat_outline`] looks through.
+const FLAT_OUTLINE_TRIANGLES: usize = 2_000_000;
+
+/// The outline of the flat patch of a mesh body's triangles at `at`: the triangle nearest `at`
+/// and every triangle joined to it edge to edge on its plane, traced as closed loops, each with its
+/// first point again at its end. An imported mesh is one face, so this flat patch is what a pick
+/// on one of its faces means (#13464). Empty when the mesh has no triangle or is too large.
+pub(crate) fn flat_outline(m: &Mesh, at: Vec3) -> Vec<Vec<Vec3>> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    if m.triangles.is_empty() || m.triangles.len() > FLAT_OUTLINE_TRIANGLES {
+        return Vec::new();
+    }
+    let size = m.bounds().diagonal().max(1e-9);
+    // Corners at one place are one corner: an STL repeats each corner for every triangle.
+    let weld = size * 1e-9;
+    let mut ids: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut corners: Vec<Vec3> = Vec::new();
+    let mut tri: Vec<[usize; 3]> = Vec::with_capacity(m.triangles.len());
+    for t in &m.triangles {
+        let Some(ps) = m.tri(t) else { continue };
+        let mut out = [0; 3];
+        for (o, p) in out.iter_mut().zip(ps) {
+            if !p.is_finite() {
+                return Vec::new();
+            }
+            let key = ((p.x / weld).round() as i64, (p.y / weld).round() as i64, (p.z / weld).round() as i64);
+            *o = *ids.entry(key).or_insert_with(|| {
+                corners.push(p);
+                corners.len() - 1
+            });
+        }
+        tri.push(out);
+    }
+    let at_of = |t: &[usize; 3]| t.map(|i| corners.get(i).copied().unwrap_or_default());
+    let normal = |t: &[usize; 3]| {
+        let [a, b, c] = at_of(t);
+        (b - a).cross(c - a).normalized()
+    };
+    // The triangle nearest the pick, and its plane.
+    let Some(seed) = (0..tri.len()).filter(|i| tri.get(*i).and_then(normal).is_some()).min_by(|x, y| {
+        let d = |i: &usize| {
+            tri.get(*i).map_or(f64::INFINITY, |t| {
+                let [a, b, c] = at_of(t);
+                crate::project::closest_on_triangle(at, a, b, c).dist(at)
+            })
+        };
+        d(x).total_cmp(&d(y))
+    }) else {
+        return Vec::new();
+    };
+    let Some((n0, p0)) = tri.get(seed).and_then(|t| Some((normal(t)?, at_of(t)[0]))) else { return Vec::new() };
+    let flat = |t: &[usize; 3]| normal(t).is_some_and(|n| n.dot(n0) > 1.0 - 1e-6) && at_of(t).iter().all(|p| (*p - p0).dot(n0).abs() <= size * 1e-6);
+    // Triangles by the edges they share.
+    let mut by_edge: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (i, t) in tri.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            by_edge.entry((a.min(b), a.max(b))).or_default().push(i);
+        }
+    }
+    // The flat patch: from the seed across shared edges onto triangles on its plane.
+    let mut patch: HashSet<usize> = HashSet::from([seed]);
+    let mut queue = VecDeque::from([seed]);
+    while let Some(i) = queue.pop_front() {
+        let Some(t) = tri.get(i) else { continue };
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            for j in by_edge.get(&(a.min(b), a.max(b))).into_iter().flatten() {
+                if !patch.contains(j) && tri.get(*j).is_some_and(flat) {
+                    patch.insert(*j);
+                    queue.push_back(*j);
+                }
+            }
+        }
+    }
+    // Its outline: the edges only one of its triangles has, each the way its triangle runs.
+    let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in &patch {
+        let Some(t) = tri.get(*i) else { continue };
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let inside = by_edge.get(&(a.min(b), a.max(b))).map_or(0, |ts| ts.iter().filter(|j| patch.contains(j)).count());
+            if inside == 1 {
+                next.entry(a).or_default().push(b);
+            }
+        }
+    }
+    let mut loops = Vec::new();
+    let mut starts: Vec<usize> = next.keys().copied().collect();
+    starts.sort_unstable();
+    for start in starts {
+        while let Some(mut v) = next.get_mut(&start).and_then(Vec::pop) {
+            let mut pts: Vec<Vec3> = [start, v].iter().filter_map(|i| corners.get(*i).copied()).collect();
+            let mut steps = 0;
+            while v != start && steps < patch.len() * 3 {
+                let Some(w) = next.get_mut(&v).and_then(Vec::pop) else { break };
+                pts.extend(corners.get(w).copied());
+                v = w;
+                steps += 1;
+            }
+            if v == start && pts.len() >= 4 {
+                // A corner off the line within the single precision a mesh file keeps is on it, but
+                // never one farther off than 1e-4 of the loop's own size: far from the origin a small
+                // patch's real corners stay.
+                let far = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let (lo, hi) = pts.iter().fold((far, -far), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+                let precision = (pts.iter().map(|p| p.len()).fold(1.0, f64::max) * 1e-6).min(lo.dist(hi) * 1e-4);
+                loops.extend(turning_corners(&pts, precision));
+            }
+        }
+    }
+    loops
+}
+
+/// A closed loop (its first point again at its end) without the corners where it runs straight
+/// on: a mesh's outline often has a corner part way along a side, where a triangle of the patch
+/// meets it. A corner within `tol` of the line through its neighbours runs straight on. None when
+/// fewer than three corners turn.
+fn turning_corners(pts: &[Vec3], tol: f64) -> Option<Vec<Vec3>> {
+    let ring = pts.get(..pts.len().saturating_sub(1))?;
+    let n = ring.len();
+    let turns = |i: usize| {
+        let (prev, here, next) = (ring.get((i + n - 1) % n), ring.get(i), ring.get((i + 1) % n));
+        let (Some(prev), Some(here), Some(next)) = (prev, here, next) else { return false };
+        // How far the corner lies off the line from the one before it to the one after.
+        let span = *next - *prev;
+        let off = (*here - *prev).cross(span).len() / span.len().max(1e-300);
+        span.len() <= tol || off > tol
+    };
+    let mut out: Vec<Vec3> = (0..n).filter(|i| turns(*i)).filter_map(|i| ring.get(i).copied()).collect();
+    if out.len() < 3 {
+        return None;
+    }
+    out.extend(out.first().copied());
+    Some(out)
 }
 
 /// Project a world polyline onto face `f` along `dir` (either way, nearest hit). Points that
@@ -382,7 +562,7 @@ pub(crate) fn iso_curve(m: &Mesh, f: u32, p: Vec3, dir: &str) -> Vec<Vec<Vec3>> 
     let nudge = m.bounds().diagonal().max(1e-9) * 1e-8;
     let cut = |off: f64| -> Vec<Vec<Vec3>> {
         let Some(pl) = Plane::from_normal(p + cut_n * off, cut_n) else { return Vec::new() };
-        let geom = crate::project::section(&pl, m, Some(f));
+        let geom = crate::project::section(&pl, m, Some(f), false);
         let pieces: Vec<Vec<Vec3>> =
             geom.iter().map(|g| link_polyline(g).into_iter().map(|q| pl.to_world(q)).collect()).filter(|w: &Vec<Vec3>| w.len() >= 2).collect();
         join_wires(pieces, m.bounds().diagonal().max(1e-9) * 1e-6)
@@ -452,5 +632,44 @@ fn link_polyline(g: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             solidcraft_sketch::spline_polyline_mode(pts, control, degree, periodic, nurbs.as_ref())
         }
         LinkGeom::Point(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    /// A piece the kernel refuses to take joints out of comes back as it was, not as an error:
+    /// an unclamped spline and a line. A clamped spline of two spans of one polynomial loses the
+    /// joint, and so does the same curve as a rational spline (every weight one).
+    #[test]
+    fn a_piece_the_kernel_refuses_is_kept_as_it_is() {
+        let third = 1.0 / 3.0;
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [third, 0.0, 0.0],
+            [2.0 * third, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [4.0 * third, 2.0, 0.0],
+            [5.0 * third, 4.0, 0.0],
+            [2.0, 8.0, 0.0],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let clamped = Curve::Spline { knots: knots.clone(), points: points.clone() };
+        let Curve::Spline { points: fewer, .. } = super::without_smooth_joints(&clamped, 1e-9) else { panic!("a spline") };
+        assert_eq!(fewer.len(), 4);
+        let mut open = knots.clone();
+        open[0] = -1.0;
+        open[10] = 3.0;
+        let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        let Curve::RationalSpline { homogeneous: fewer, .. } = super::without_smooth_joints(&Curve::RationalSpline { knots, homogeneous }, 1e-9)
+        else {
+            panic!("a rational spline")
+        };
+        assert_eq!(fewer.len(), 4);
+        for curve in [Curve::Spline { knots: open, points: points.clone() }, Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] }] {
+            assert_eq!(super::without_smooth_joints(&curve, 1e-9), curve);
+        }
     }
 }

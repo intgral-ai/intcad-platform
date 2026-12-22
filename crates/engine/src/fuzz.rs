@@ -1,4 +1,4 @@
-//! Random modelling sessions for robustness testing (`intcad-cli fuzz`, docs/robustness.md).
+//! Random modelling sessions for robustness testing (`solidcraft-cli fuzz`, docs/robustness.md).
 //!
 //! A seeded generator builds realistic feature sequences: a base (box, extruded sketch profile
 //! with an arc, revolved section), then joins and cuts of boxes, cylinders and spheres placed on
@@ -6,9 +6,10 @@
 //! and chamfers on random edges, shells, holes and patterns. Every step is checked: the command
 //! succeeds, every body is a sound solid, and the volume moves the right way.
 
+use cad_values::Vec3;
 use serde::Serialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::fuzz::Rng;
 pub use solidcraft_kernel::fuzz::{BoolCase, boolean_case, boolean_shapes};
 
@@ -67,7 +68,7 @@ pub struct Run {
 }
 
 impl Run {
-    /// The commands as a script for `intcad-cli run`.
+    /// The commands as a script for `solidcraft-cli run`.
     pub fn script(&self) -> Value {
         Value::Array(self.steps.iter().flat_map(|s| s.commands.iter().map(|(c, p)| json!({"command": c, "params": p}))).collect())
     }
@@ -84,16 +85,18 @@ fn classify(e: &EngineError) -> Outcome {
         EngineError::Panel(_)
         | EngineError::BadParams { .. }
         | EngineError::Disabled(..)
+        | EngineError::FileChangedOnDisk(_)
         | EngineError::Refused { .. }
+        | EngineError::Cancelled(_)
         | EngineError::UnknownCommand(_)
-        | EngineError::UnknownCommandDescription(_) => Outcome::new("rejected", msg),
+        | EngineError::LinkCycle { .. } => Outcome::new("rejected", msg),
         // A failed boolean is a failure even when it says "not supported": those are the cases
         // to fix. Features the kernel doesn't do yet are limitations.
         // Picks the generator got wrong (a centroid off its face).
-        EngineError::Other(_) if msg.starts_with("invalid input") => Outcome::new("rejected", msg),
-        EngineError::Other(_) if msg.contains("boolean") => Outcome::new("failed", msg),
-        EngineError::Other(_) if msg.contains("not supported") || msg.contains("only ") => Outcome::new("unsupported", msg),
-        EngineError::Other(_) => Outcome::new("failed", msg),
+        EngineError::Other(_) | EngineError::Feature(_) if msg.starts_with("invalid input") => Outcome::new("rejected", msg),
+        EngineError::Other(_) | EngineError::Feature(_) if msg.contains("boolean") => Outcome::new("failed", msg),
+        EngineError::Other(_) | EngineError::Feature(_) if msg.contains("not supported") || msg.contains("only ") => Outcome::new("unsupported", msg),
+        EngineError::Other(_) | EngineError::Feature(_) | EngineError::Plugin(_) | EngineError::PluginFailed(_) => Outcome::new("failed", msg),
     }
 }
 

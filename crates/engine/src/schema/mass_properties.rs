@@ -11,63 +11,13 @@ use serde::{Deserialize, Serialize};
 /// density. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct AssemblyMassParams {}
-
-/// How a mass is known. The order matters: several masses taken together are known as well as
-/// the least certain of them (`max`), so a total with one unknown body is unknown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MassStatus {
-    /// Nothing to weigh: an open body, or a placement or group without a closed body.
-    #[default]
-    NotApplicable,
-    /// From each body's volume and the density of the material assigned to it.
-    Measured,
-    /// A body has no material, so it was weighed at the default material's density.
-    Assumed,
-    /// A body has no material and no density was assumed for it: the mass is not known.
-    Unknown,
-}
-
-/// What a body without a material weighs in `component.properties`, `occurrence.properties` and
-/// `inspect.measure`. It belongs to the session (`Session::unassigned_material_mass`): the host
-/// sets it when the session starts, and no command changes it. `assembly.mass_properties` and
-/// URDF export always weigh such a body at the default material's density, since a dynamics
-/// model needs a number, and list it as assumed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum UnassignedMaterialMass {
-    /// Its mass is unknown (`null`, `mass_status: unknown`), and so is every total that
-    /// includes it.
-    #[default]
-    Unknown,
-    /// As before this setting: at the default material's density, `mass_status: assumed`.
-    DefaultDensity,
-}
-
-impl UnassignedMaterialMass {
-    pub const ALL: [Self; 2] = [Self::Unknown, Self::DefaultDensity];
-
-    /// Its name, as hosts and options spell it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::DefaultDensity => "default_density",
-        }
-    }
-
-    /// The setting `word` names (exactly, as `name` spells it).
-    pub fn parse(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|v| v.name() == word)
-    }
-
-    /// How the mass of a body without a material is known under this setting.
-    pub fn status(self) -> MassStatus {
-        match self {
-            Self::Unknown => MassStatus::Unknown,
-            Self::DefaultDensity => MassStatus::Assumed,
-        }
-    }
+pub struct AssemblyMassParams {
+    /// List an occurrence inside a subassembly that is placed more than once at each of its
+    /// placements, by its `path`, so the subassembly weighs what it holds wherever it is placed.
+    /// Default: false: such an occurrence is listed at the subassembly's first placement only,
+    /// and a warning says so.
+    #[serde(default)]
+    pub every_placement: Option<bool>,
 }
 
 /// A placed coordinate frame in world coordinates (mm): its origin and its unit axes.
@@ -91,16 +41,33 @@ pub struct RigidMass {
     /// Inertia tensor about the centre of mass, world axes, kg·mm², row by row: the moments on
     /// the diagonal (Ixx = ∫ (y² + z²) dm …), the negated products of inertia off it
     /// (−∫ x y dm …), as URDF and most dynamics libraries take it. `null` when a closed body's
-    /// mesh does not close (a warning names it).
+    /// inertia is unknown: a mesh body whose mesh does not close, or a failed exact integration
+    /// (a warning names it).
     pub inertia_world_kg_mm2: Option<[[f64; 3]; 3]>,
     /// The same tensor in the frame's axes, kg·mm². `null` as above, or when the frame is
     /// scaled (its axes are not a rotation).
     pub inertia_local_kg_mm2: Option<[[f64; 3]; 3]>,
+    /// Present only when `inertia_world_kg_mm2` is `null` because some closed bodies' meshes do
+    /// not close (`inertia_omitted_bodies` on the occurrence or group names them): the tensor of
+    /// the bodies whose inertia is known, in the same world axes, about the same point as the
+    /// full tensor would be (this record's `center_of_mass_mm`, the centre of ALL the closed
+    /// bodies, the omitted ones' mass included) and in the same units. It is not the tensor
+    /// about the centre of mass of the known bodies alone, so that the full tensor is this one
+    /// plus the omitted bodies' own terms about the same point. It is a lower bound of the
+    /// truth, never the inertia: `inertia_world_kg_mm2` stays `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_world_kg_mm2: Option<[[f64; 3]; 3]>,
+    /// `partial_inertia_world_kg_mm2` in the frame's axes, kg·mm². Absent as it is, or when the
+    /// frame is scaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_inertia_local_kg_mm2: Option<[[f64; 3]; 3]>,
 }
 
 /// One body of an occurrence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BodyMassEntry {
+    /// The body's world name (matching `inspect.measure`: qualified with its occurrence path for
+    /// further placements).
     pub name: String,
     /// Its physical material (the default material when none is assigned).
     pub material: String,
@@ -110,10 +77,6 @@ pub struct BodyMassEntry {
     /// Volume in mm³ and mass in kg, for a closed body only.
     pub volume_mm3: Option<f64>,
     pub mass_kg: Option<f64>,
-    /// `measured` with a material, `assumed` without one (weighed at the default material's
-    /// density), `not_applicable` for an open body.
-    #[serde(default)]
-    pub mass_status: MassStatus,
 }
 
 /// One occurrence (0: the design's own bodies, which never move).
@@ -134,12 +97,15 @@ pub struct OccurrenceMass {
     pub bodies: Vec<BodyMassEntry>,
     /// Bodies left out because they are not closed solids.
     pub open_bodies_skipped: usize,
+    /// The closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a
+    /// failed exact integration):
+    /// they count in `mass`, but their inertia is unknown, which leaves `mass.inertia_*` `null`.
+    /// Omitted when every closed body has one. `mass.partial_inertia_*` then holds the tensor
+    /// of the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
     /// Its own bodies' totals in its frame; `null` when it holds no closed body.
     pub mass: Option<RigidMass>,
-    /// How its mass is known: `assumed` when one of its closed bodies has no material, else
-    /// `measured`; `not_applicable` when it holds no closed body.
-    #[serde(default)]
-    pub mass_status: MassStatus,
 }
 
 /// Occurrences that move as one body.
@@ -157,32 +123,26 @@ pub struct RigidGroupMass {
     pub frame: MassFrame,
     /// Totals of all its occurrences in `frame` (parallel-axis theorem); `null` when massless.
     pub mass: Option<RigidMass>,
-    /// How its mass is known, as its least certain occurrence's (`assumed` before `measured`);
-    /// `not_applicable` when none of them holds a closed body.
-    #[serde(default)]
-    pub mass_status: MassStatus,
+    /// The bodies (world names) of its occurrences whose inertia is unknown, as
+    /// `inertia_omitted_bodies` on each occurrence: they leave `mass.inertia_*` `null`, and
+    /// `mass.partial_inertia_*` holds the tensor of the others. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inertia_omitted_bodies: Vec<String>,
 }
 
 /// What `assembly.mass_properties` returns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AssemblyMassResult {
-    /// Every occurrence, the design's own bodies (0) first, then by occurrence id.
+    /// Every occurrence, the design's own bodies (0) first, then by occurrence id. With
+    /// `every_placement`, the further placements of the occurrences inside a component that is
+    /// placed more than once follow, each with its `path`.
     pub occurrences: Vec<OccurrenceMass>,
     /// The rigid groups, in order of their lowest occurrence id.
     pub groups: Vec<RigidGroupMass>,
-    /// Closed bodies without a material, weighed at the default material's density because a
-    /// dynamics model needs a mass (each listed once, in `occurrences` order). A warning names them too.
-    #[serde(default)]
-    pub assumed_material: Vec<String>,
-    /// Approximations made (open bodies, repeated subassemblies, scaled frames, assumed
-    /// materials).
+    /// Approximations made (open bodies, repeated subassemblies, scaled frames).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "mass_properties_tests.rs"]
-mod tests;

@@ -15,7 +15,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
@@ -38,7 +38,8 @@ const MAX_STEPS: usize = 64;
 /// shorter than a step over this; at most `MAX_STEPS` such solves per drag.
 const HALVINGS: usize = 16;
 /// Steps of a drag that isn't live solved at once past a failed step, at most (see
-/// [`drag_entity`] and [`ahead_batch`]).
+/// [`drag_entity`] and [`ahead_batch`]). The browser build solves one at a time.
+#[cfg(not(target_arch = "wasm32"))]
 const AHEAD: usize = 8;
 /// An arc whose sweep gets this close (radians) to 0 or a full turn has run into its start.
 const SWEEP_EPS: f64 = 1e-6;
@@ -170,6 +171,18 @@ pub(super) fn drag_entity(
     let Some((path, hold, n, short)) = prepare(sk, e, with, from, to) else {
         return (Dragged::default(), Left::Unsolved);
     };
+    // Splines whose tangent handles nobody turned stay the natural curve through their moved fit
+    // points: their handles follow each step. Dragging a handle itself turns it.
+    let natural: Vec<usize> = {
+        let moved: Vec<usize> = path.points().collect();
+        sk.natural_handle_splines()
+            .into_iter()
+            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().any(|h| moved.contains(h))))
+            .collect()
+    };
+    // A turned spline's fit point carries its own tangent handle: both arms of its guide keep
+    // their direction and length, so the curve keeps its shape round the point.
+    let carried = sk.carried_spline_handles(path.points(), &natural);
     // A point dragged alone that ends tangent lines: each step first tries with their other ends
     // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
     // correction over every free point, so the line's far end moved (towards the dragged one)
@@ -195,6 +208,8 @@ pub(super) fn drag_entity(
     // Whether the sketch follows step `t` (with the tangent lines' far ends held, else free).
     let held = |sk: &mut Sketch, last: &Geometry, t: f64, budget: &mut Budget| {
         path.apply(sk, t);
+        sk.renew_natural_handles(&natural);
+        sk.carry_spline_handles(&carried);
         let kept = keep.as_ref().is_some_and(|keep| {
             let ok = counted_solve(sk, keep, Some(&last.pos), Analysis::StatusOnly, Some(&mut *budget)).ok()
                 && !last.sweep_wrapped(sk)
@@ -202,6 +217,8 @@ pub(super) fn drag_entity(
             if !ok {
                 last.restore(sk);
                 path.apply(sk, t);
+                sk.renew_natural_handles(&natural);
+                sk.carry_spline_handles(&carried);
             }
             ok
         });
@@ -403,6 +420,21 @@ pub(super) fn drag_entity(
             solves.cut |= budget.exhausted();
         }
         if followed {
+            // The correction moved the point on without its carried handles: they follow it
+            // there when the sketch still solves with them (a handle may have constraints too)
+            // and the carried pose passes the checks every other step passes. Otherwise the
+            // whole corrected sketch comes back, its driven dimension values with it.
+            if !carried.is_empty() {
+                let corrected = sk.clone();
+                let seed: Vec<_> = corrected.points.iter().map(|p| p.pos).collect();
+                sk.carry_spline_handles(&carried);
+                let mut own = Budget::full();
+                let budget = frame.as_mut().unwrap_or(&mut own);
+                let solved = counted_solve(sk, &hold, Some(&seed), Analysis::StatusOnly, Some(budget)).ok();
+                if !(solved && valid(&corrected, sk)) {
+                    *sk = corrected;
+                }
+            }
             #[cfg(test)]
             last_drag::set(solves);
             let at = line_grab.and_then(|g| g.point(sk)).or_else(|| if let Ent::Point(q) = e { sk.point(q) } else { None });
@@ -592,12 +624,17 @@ pub(super) struct Dragged {
 }
 
 impl Dragged {
-    pub(super) fn at(&self, sk: &Sketch, from: Vec2) -> Vec2 {
+    /// Where the grab went on its way from `from` to `to`: moved as the moving point that got
+    /// furthest toward `to` moved. A selection part of which is held back (a rectangle with a
+    /// corner on the origin) has its free part follow the pointer; the average of all its points
+    /// lagged the grab, and the next frame's catch-up took the free part past the pointer.
+    pub(super) fn at(&self, sk: &Sketch, from: Vec2, to: Vec2) -> Vec2 {
         if let Some(at) = self.line_grab.and_then(|g| g.point(sk)) {
             return at;
         }
-        let moves: Vec<_> = self.moving.iter().filter_map(|&(q, was)| Some(sk.point(q)? - was)).collect();
-        from + moves.iter().fold(Vec2::ZERO, |a, m| a + *m) * (1.0 / moves.len().max(1) as f64)
+        let d = to - from;
+        let furthest = self.moving.iter().filter_map(|&(q, was)| Some(sk.point(q)? - was)).max_by(|a, b| a.dot(d).total_cmp(&b.dot(d)));
+        from + furthest.unwrap_or(Vec2::ZERO)
     }
 }
 
@@ -676,6 +713,12 @@ impl Geometry {
     /// Did the step drive some arc's end through its start: the sweep jumped through 0 / a full
     /// turn, or ran from clear of them onto one? An arc already that close may still move.
     /// Measured on the arc's ends as they were before the step (a solve may swap them).
+    ///
+    /// A sweep that changed by half a turn is the arc mirrored across its chord (a quarter arc
+    /// read from its old ends now sweeps three quarters): it jumped as well. Solved exactly, that
+    /// change is exactly half a turn, so it is compared within `SWEEP_EPS`: compared with `>`
+    /// alone, whether a fillet may be dragged through to the other side of its corner hung on
+    /// the rounding the solve stopped at.
     fn sweep_wrapped(&self, sk: &Sketch) -> bool {
         let was = |q: usize| self.pos.get(q).copied();
         let now = |q: usize| sk.point(q);
@@ -683,7 +726,7 @@ impl Geometry {
         self.curves.iter().any(|(kind, _)| {
             let CurveKind::Arc { c, a, b } = *kind else { return false };
             let (Some(s0), Some(s1)) = (sweep(was(c), was(a), was(b)), sweep(now(c), now(a), now(b))) else { return false };
-            (s1 - s0).abs() > PI || (clear(s0) && !clear(s1))
+            (s1 - s0).abs() >= PI - SWEEP_EPS || (clear(s0) && !clear(s1))
         })
     }
 

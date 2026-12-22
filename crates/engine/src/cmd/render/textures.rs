@@ -1,6 +1,7 @@
 //! Bounded immutable file capture; decoding is deferred to the admitted worker.
-use crate::{Result, Session, params::bad};
+use crate::{Result, params::bad};
 use serde::Deserialize;
+use solidcraft_geom::MeshGeom;
 use solidcraft_render::{
     ProductScene,
     job::textures::{BaseColorMode, MAX_TEXTURE_BINDINGS, MAX_TEXTURE_SOURCE_BYTES, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
@@ -33,12 +34,12 @@ fn normal_strength() -> f64 {
     1.0
 }
 fn load(
-    s: &Session,
     path: &str,
     role: MapRole,
     remaining: &mut u64,
     command: &str,
     captured: &mut std::collections::BTreeMap<(String, u8), TextureMap>,
+    resources: Option<&solidcraft_doc::render_texture_resources::TextureResources>,
 ) -> Result<TextureMap> {
     if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
         return Err(bad(command, "texture path must be a bounded local path"));
@@ -55,15 +56,29 @@ fn load(
         return Ok(map.clone());
     }
     let maximum = (*remaining).min(solidcraft_render::texture_input::MAX_TEXTURE_BYTES as u64);
-    let bytes = if let Some(key) = path.strip_prefix("builtin://") {
-        super::library::texture_bytes(s, key, role, maximum, command)?
+    let bytes = if let Some(key) = path.strip_prefix("embedded://") {
+        let id: solidcraft_doc::render_resources::HdrId = serde_json::from_value(serde_json::json!(key)).map_err(|e| bad(command, e.to_string()))?;
+        let resource = resources
+            .ok_or_else(|| bad(command, "embedded texture resources are unavailable"))?
+            .required(&id)
+            .map_err(|e| bad(command, e.to_string()))?;
+        if resource.retained_bytes() as u64 > maximum {
+            return Err(bad(command, "embedded texture exceeds captured source budget"));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(resource.bytes().len()).map_err(|_| bad(command, "could not reserve captured texture"))?;
+        bytes.extend_from_slice(resource.bytes());
+        bytes
+    } else if let Some(key) = path.strip_prefix("builtin://") {
+        super::library::texture_bytes(key, role, maximum, command)?
     } else {
         solidcraft_io::vfs::read(path, maximum as usize).map_err(|e| bad(command, format!("could not capture texture: {e}")))?
     };
     if bytes.is_empty() {
         return Err(bad(command, "texture file must not be empty"));
     }
-    let map = TextureMap::new(bytes, role).map_err(|e| bad(command, e.to_string()))?;
+    let map = if path.starts_with("embedded://") { TextureMap::new_portable(bytes, role) } else { TextureMap::new(bytes, role) }
+        .map_err(|e| bad(command, e.to_string()))?;
     *remaining = remaining.checked_sub(map.retained_bytes() as u64).ok_or_else(|| bad(command, "encoded texture capacity exceeds budget"))?;
     captured.insert(key, map.clone());
     Ok(map)
@@ -90,14 +105,35 @@ pub(super) fn validate_targets(scene: &ProductScene, overrides: &[Override], com
         for x in [bounds.min.x, bounds.max.x] {
             for y in [bounds.min.y, bounds.max.y] {
                 for z in [bounds.min.z, bounds.max.z] {
-                    input.frame.uv(solidcore_record::Vec3::new(x, y, z)).map_err(|e| bad(command, e.to_string()))?;
+                    input.frame.uv(solidcraft_kernel::api::record::Vec3::new(x, y, z)).map_err(|e| bad(command, e.to_string()))?;
                 }
             }
         }
     }
     Ok(())
 }
-pub(super) fn capture(s: &Session, scene: &ProductScene, overrides: &[Override], command: &str) -> Result<Option<Arc<RuntimeTextures>>> {
+#[cfg(test)]
+pub(super) fn capture(scene: &ProductScene, overrides: &[Override], command: &str) -> Result<Option<Arc<RuntimeTextures>>> {
+    capture_with_resources(scene, overrides, None, command)
+}
+
+#[cfg(test)]
+pub(super) fn capture_with_resources(
+    scene: &ProductScene,
+    overrides: &[Override],
+    resources: Option<&solidcraft_doc::render_texture_resources::TextureResources>,
+    command: &str,
+) -> Result<Option<Arc<RuntimeTextures>>> {
+    capture_with_resources_and_filtering(scene, overrides, resources, command, false)
+}
+
+pub(super) fn capture_with_resources_and_filtering(
+    scene: &ProductScene,
+    overrides: &[Override],
+    resources: Option<&solidcraft_doc::render_texture_resources::TextureResources>,
+    command: &str,
+    filtering: bool,
+) -> Result<Option<Arc<RuntimeTextures>>> {
     if overrides.is_empty() {
         return Ok(None);
     }
@@ -121,11 +157,13 @@ pub(super) fn capture(s: &Session, scene: &ProductScene, overrides: &[Override],
             return Err(bad(command, "runtime maps support opaque bodies only"));
         }
         let base_color =
-            input.base_color_srgb.as_ref().map(|p| load(s, p, MapRole::BaseColor, &mut remaining, command, &mut captured)).transpose()?;
-        let normal = input.normal_opengl.as_ref().map(|p| load(s, p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured)).transpose()?;
+            input.base_color_srgb.as_ref().map(|p| load(p, MapRole::BaseColor, &mut remaining, command, &mut captured, resources)).transpose()?;
+        let normal =
+            input.normal_opengl.as_ref().map(|p| load(p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured, resources)).transpose()?;
         let roughness =
-            input.roughness_linear.as_ref().map(|p| load(s, p, MapRole::Roughness, &mut remaining, command, &mut captured)).transpose()?;
-        let metallic = input.metallic_linear.as_ref().map(|p| load(s, p, MapRole::Metallic, &mut remaining, command, &mut captured)).transpose()?;
+            input.roughness_linear.as_ref().map(|p| load(p, MapRole::Roughness, &mut remaining, command, &mut captured, resources)).transpose()?;
+        let metallic =
+            input.metallic_linear.as_ref().map(|p| load(p, MapRole::Metallic, &mut remaining, command, &mut captured, resources)).transpose()?;
         bindings.push(TextureBinding {
             body_index: input.body_index,
             body_name: input.body_name.clone(),
@@ -139,7 +177,7 @@ pub(super) fn capture(s: &Session, scene: &ProductScene, overrides: &[Override],
             flip_v: input.flip_v,
         });
     }
-    let resources = RuntimeTextures::new(bindings).map_err(|e| bad(command, e.to_string()))?;
+    let resources = RuntimeTextures::new(bindings).map_err(|e| bad(command, e.to_string()))?.with_filtering(filtering);
     resources.validate_scene(scene).map_err(|e| bad(command, e.to_string()))?;
     Ok(Some(Arc::new(resources)))
 }
@@ -159,19 +197,18 @@ mod tests {
                 color: [255; 3],
                 opacity: 1.,
                 surface: None,
-                transmission: Some(solidcraft_render::transmission::Transmission::new(solidcore_record::Vec3::ZERO, Some(1.)).unwrap()),
+                transmission: Some(solidcraft_render::transmission::Transmission::new(solidcraft_kernel::api::record::Vec3::ZERO, Some(1.)).unwrap()),
                 faces: vec![],
             }],
         };
         let value =
             json!({"body_index":0,"body_name":"Glass","frame":{"origin":[0,0,0],"u":[1,0,0],"v":[0,1,0]},"base_color_srgb":"nonexistent-image.png"});
         let input: Override = serde_json::from_value(value.clone()).unwrap();
-        let s = Session::default();
-        assert!(capture(&s, &scene, &[input], "render.start").unwrap_err().to_string().contains("opaque bodies"));
+        assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("opaque bodies"));
         let mut stale = value.clone();
         stale["body_name"] = json!("Stale");
         let input: Override = serde_json::from_value(stale).unwrap();
-        assert!(capture(&s, &scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
+        assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
         let mut unknown = value;
         unknown["metallic_map"] = json!("foo");
         assert!(serde_json::from_value::<Override>(unknown).is_err());

@@ -1,116 +1,141 @@
 //! Part properties and the bill of materials. `component.metadata` and
 //! `component.metadata.set` read and change a component definition's part number, description,
 //! revision and free properties (shared by every occurrence, saved with the component; the keys
-//! and their checks are `solidcraft_doc::metadata`'s `KEYS`, the rows a component takes);
-//! `assembly.bom` counts the placed components of the design, or of one component, and lists
-//! them as rows, optionally written to a CSV or JSON file. With `group_children`, a part with a
-//! part number keeps the parts placed inside it (a bolt's washers and nut) in its own row.
+//! and their checks are `solidcraft_doc::metadata`'s `KEYS` and `PART_ONLY`, the rows a component
+//! takes); `occurrence.bom_type` lets one occurrence count as another bill of materials type.
 //!
-//! A component's bill of materials type (`bom_type`, a part property) decides how it counts: a
-//! phantom has no row and what it holds, its own bodies too, counts in its parent; a reference
-//! counts nowhere, and nothing inside it does; a purchased or inseparable component is one row,
-//! and of what an inseparable one holds only its purchased parts reach the parts-only list.
-//!
-//! A part number names one part (#19). Definitions that share one are one row only
-//! when they are one part: placements of one definition, definitions linked to one design file,
-//! one size of one standard part, or definitions that measure the same (each body of them and
-//! placed below them where it sits in the definition's own frame, within `same_solid`'s
-//! tolerance) with the same description, revision, materials, finish, process and free
-//! properties, and whose parts placed below them have the same part properties. Any other
-//! definitions that share a number get a row each and a `conflicts` entry saying what differs
-//! (never nothing), and so does one part on rows of different bill of materials types or kits;
-//! the CSV's `conflict` column names the other rows. The design's own bodies are a part too
-//! (#20): one row from the design's properties, counted once.
-//!
-//! Each row also says what a shop needs to quote it (#22): whether it is bought or made, its
-//! materials as assigned to its bodies and whether every body has one, its sheet thickness, its
-//! finish and process (a free property of that name fills an empty one), and what one weighs and
-//! how that is known. A row that stands for a whole subassembly (at the top level, a folded
-//! numbered part, a purchased or an inseparable one) weighs every body below it; its mass is known
-//! as well as its least known body. The totals add each row's mass times its count, and
-//! `warnings` lists what to settle first, each problem once with its rows. The CSV writes every
-//! column, today's six first, after a UTF-8 byte order mark, and part numbers sort with their
-//! digits read as numbers (#23).
+//! `assembly.bom` presents the rows of a bill of materials view of the design, or of one
+//! component, as JSON, optionally written to a CSV or JSON file. `assembly.bom.renumber` and
+//! `assembly.bom.item.set` number a view, which saves its item numbers; [`record_item_numbers`]
+//! saves a numbered view's new rows' numbers after each change. The rows and every rule behind
+//! them (bill of materials types, folding, materials, mass, item numbers) are
+//! `solidcraft_doc::bom`'s.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
-use solidcraft_doc::metadata::{BOM_KEYS, BOM_TYPE, FINISH, MAX_KEYS, Metadata, Owner, PROCESS, check_text, key_list};
-use solidcraft_doc::{BomType, DEFAULT_MATERIAL, IDENTITY, Mat, ModelBody, ModelState, apply_point, mat_mul};
-use solidcraft_kernel::BodyMeasure;
+use solidcraft_doc::bom::{self, Bom, Group, ItemNumbers, MAX_ITEM, Mass, Numbering, Order, Quantity, Request, Row, Tree, Uncounted, View};
+use solidcraft_doc::metadata::{
+    BOM_KEYS, BOM_QUANTITY, DESCRIPTION, FINISH, MATERIAL, MAX_KEYS, Owner, PART_NUMBER, PART_ONLY, REVISION, check_text, key_list,
+};
+use solidcraft_doc::{BomType, ComponentNameSplit};
 
 use super::CommandSpec;
-use super::component_link::same_measure;
-use super::design_link::{absolute, resolve};
-use super::inspect::encloses_volume;
-use super::mass_properties::{has_material, weigh};
 use crate::params::{bad, str_};
-use crate::schema::bom::{Bom, BomChild, BomConflict, BomParams, BomRow, BomWarning, BomWarningCode, MakeOrBuy, MaterialStatus};
-use crate::schema::mass_properties::MassStatus;
+use crate::schema::bom::{
+    BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult, OccurrenceBomTypeParams,
+    OccurrenceBomTypeResult,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const BOM_CONTRACT: TypedContract<BomParams> = TypedContract::new();
+const OCCURRENCE_BOM_TYPE_CONTRACT: TypedContract<OccurrenceBomTypeParams> = TypedContract::new();
+const METADATA_CONTRACT: TypedContract<ComponentMetadataParams> = TypedContract::new();
+const METADATA_SET_CONTRACT: TypedContract<ComponentMetadataSetParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("component.metadata", "Part Properties", read).icon("settings").noundo().doc_only().params(
-        "component: id or name (0 or \"root\": the design's own properties) → component, name, part_number, description, revision, \
-         process, finish, bom_type (components only), metadata (as saved, other tools' keys too), properties: {name: text}",
-    ),
-    CommandSpec::new("component.metadata.set", "Change Part Properties", set).icon("settings").doc_only().params(
-        "component: id or name (not the root: use document.metadata.set); part_number?, description?, revision?, process?, finish?: \
-         text (empty or null removes); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); values?: \
-         {key: value} (Intcad's keys, as document.metadata's properties lists them, bom_type, or a reverse-DNS key holding an object); \
-         properties?: {name: text, …} (free properties; empty or null removes). All or nothing, one undo step → component, \
-         metadata, properties, changed: [keys]",
+    CommandSpec::new("component.metadata", "Part Properties", crate::checked!("component.metadata", read))
+        .icon("settings")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&METADATA_CONTRACT)
+        .output(output_schema_for::<ComponentMetadataResult>)
+        .params(
+            "component: id or name (0 or \"root\": the design's own properties) → component, name, part_number, description, revision, \
+         material (its static material or null), finish (or null), bom_type, bom_quantity (or null) and virtual (components only), metadata (as saved, other tools' keys too), \
+         properties: {name: text} (authored values), name_split?: the component's rule for drawing properties",
+        ),
+    CommandSpec::new("component.metadata.set", "Change Part Properties", crate::checked!("component.metadata.set", set))
+        .icon("settings")
+        .doc_only()
+        .contract(&METADATA_SET_CONTRACT)
+        .output(output_schema_for::<ComponentMetadataSetResult>)
+        .params(
+            "component: id or name (not the root: use document.metadata.set, which takes material and finish too); part_number?, description?, revision?: text (empty or null \
+         removes); part_number_expression?: a text expression the part number follows as parameters change, as a sketch text's words \
+         (\"'STRIP-' + number(k, 0)\", or a text parameter's name; empty or null removes it and keeps the part number; a part_number \
+         given as text ends it); finish?: text, the part's finish, free (\"powder coat, RAL 9005, matt\", \"zinc plate, clear\", \"#4 brushed\"; empty or null removes it); bom_type?: normal|phantom|reference|purchased|inseparable (empty or null: normal); material?: text, a static \
+         material: what its bill of materials rows say it is made of, in place of its bodies' materials (it doesn't change the \
+         mass; empty or null clears it); bom_quantity?: an expression, what one placement means in a bill of materials: a \
+         number of pieces (\"4\") or a length (\"2.5 m\", \"2 * span + 50 mm\"), evaluated with the design's parameters, above \
+         0 (empty or null removes it: one piece); virtual?: true|false (a component with no geometry, such as grease or a \
+         label: it can't be the active component or hold bodies, sketches or components); values?: {key: value} (SolidCraft's \
+         keys, as document.metadata's properties lists them (material and finish too), bom_type, bom_quantity, virtual, or a reverse-DNS key \
+         holding an object); properties?: {name: text, …} (free properties; empty or null removes); name_split?: {separator, left_property, right_property} \
+         derives missing drawing properties from the current name, split at the first literal separator (null removes the rule). All or nothing, one undo step \
+         → component, metadata, properties, name_split?, changed: [keys]",
+        ),
+    CommandSpec::new("occurrence.bom_type", "Bill of Materials Type", crate::checked!("occurrence.bom_type", occurrence_type))
+        .icon("bom")
+        .doc_only()
+        .contract(&OCCURRENCE_BOM_TYPE_CONTRACT)
+        .output(output_schema_for::<OccurrenceBomTypeResult>)
+        .params(
+        "occurrence: id or name; path?: [occurrence ids] (checked when given); bom_type: normal|phantom|reference|purchased|inseparable \
+         (this occurrence counts as that type in every bill of materials, in place of its component's; an occurrence inside a \
+         subassembly belongs to its definition, so the type holds wherever the subassembly is placed) | same_as_component or null \
+         (as its component again). One undo step → occurrence, bom_type (its own, or same_as_component), effective (the type it \
+         counts as), changed",
     ),
     CommandSpec::new("assembly.bom", "Bill of Materials", crate::checked!("assembly.bom", bom))
         .at("SOLID", "INSPECT")
         .icon("bom")
         .noundo()
         .contract(&BOM_CONTRACT)
-        .output(output_schema_for::<Bom>)
+        .output(output_schema_for::<crate::schema::bom::Bom>)
         .params(
-            "component?: id or name (default the design); levels?: flat (default: every part at any depth, counted through its \
-         subassemblies) | top (the component's direct children, subassemblies as one row each); group_by?: [\"part_number\"] \
-         (default: definitions with one part number are one row when they are one part: placements of one definition, definitions \
-         linked to one file, one size of one standard part, or the same bodies, theirs and those placed below them, measured in \
-         their own frames, with the same description, revision, materials, finish, process and properties; other definitions \
-         with that number get a row each and a conflict; components without a part number get a row per definition) | \
-         [\"definition\"]; group_children?: true (a component with a part number is one row, the parts placed inside it listed \
-         under it as children: [{item, part_number, description, revision, each, count, definition}], not as rows of their own; \
-         one part's kits are one row when they hold the same parts); path?: write a .csv or .json file (children as items 1.1, \
-         1.2…; the CSV's conflict column names the other rows and children with the same part number); format?: csv|json (default from the \
-         path). Each component's bom_type counts: phantom has no row (what it holds, its own bodies too, counts here), \
-         reference counts nowhere, purchased and inseparable are one row (in flat, an inseparable one's purchased parts are \
-         listed too, under it with group_children and a part number). The design's own closed bodies, when it has any, are a \
-         row of their own (component 0, the design's properties, its name as definition, count 1) → rows: [{item, part_number, \
-         description, revision, count, definition, unit (EA), make_or_buy (buy: purchased or a standard part), process, material \
-         (its closed bodies' materials, `; ` between), grade_source (empty), material_status (generic|none|mixed|not_applicable), \
-         thickness_mm (sheet metal, `; ` between), finish (process and finish: the part property, else a free property of that \
-         name), mass_g (one unit; null when unknown or no closed body), mass_status (measured|assumed|unknown|not_applicable), bom_type, files (empty), components, \
-         properties, children?: [{…, unit, make_or_buy}]}] sorted by part number with digits read as numbers (PN-2 before PN-10), \
-         total_occurrences (children included), total_mass_g (rows' mass × count; null when a row is unknown), known_mass_g, \
-         unknown_mass_rows: [item], conflicts: [{part_number, rows: [item], children?: [item], components, differs: \
-         [description|revision|material|finish|process|mass|properties|contents|geometry|bom_type] (never empty)}] (a part number \
-         that different parts share, or one part on rows of different bom_types or kits, with group_children the kits' parts \
-         too; empty when none), warnings: [{code: \
-         part_number_conflict|material_none|material_generic|material_mixed|material_property_mismatch|finish_missing|\
-         process_missing|finish_property_mismatch|process_property_mismatch|mass_unknown|mass_assumed, rows: [item], components, \
-         bodies}]. A row that stands for a subassembly (top level, folded, purchased or inseparable) weighs every body below it, \
-         known as its least known body. The CSV starts with a UTF-8 byte order mark and has every column, today's six first, then \
-         prop:<name> per free property; a field that starts with =, +, -, @, a tab or a carriage return is written after a '",
+        "component?: id or name (default the design); levels?: flat (default: every part at any depth, counted through its \
+         subassemblies) | top (the component's direct children, subassemblies as one row each) | all (as top, each subassembly's \
+         own rows listed after it, to any depth: items 1.1, 1.1.1, as in the CSV); show_purchased_contents?: true (in all, a \
+         purchased part's contents listed under it too); show_suppressed_parts?: true (a part a configuration switches off, with \
+         no bodies and a suppressed feature of its own, listed as placed; by default it counts nowhere); group_by?: [\"part_number\"] \
+         (default; components without a part number get a row per definition) | [\"definition\"]; group_children?: true (a component \
+         with a part number is one row, the parts placed inside it listed under it as children: [{item, part_number, description, \
+         revision, each, count, definition, material, mass_g?}], not as rows of their own); mass?: true (measures each part: \
+         mass_g, what one of the row's parts weighs in grams with what is placed inside it, except what the list shows as rows of \
+         their own beside it (in parts only a part's contents are rows of their own, but not a folded part's or a purchased one's, \
+         and of an inseparable one's only its purchased parts are), so the rows add up to the assembly; a reference placement \
+         adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); path?: write \
+         a .csv (columns item, part_number, description, revision, count, definition, material, quantity, finish, and mass_g with mass) or .json file (children as \
+         items 1.1, 1.2…); format?: csv|json (default from the path). Each placement counts as \
+         its occurrence's bom_type, else its component's: phantom has no row (what it holds counts here; its own bodies, \
+         if it has any, are a row of their own), reference counts nowhere, purchased and inseparable are one row (in flat, an inseparable one's purchased parts are listed too, under it with group_children and a part number); placements \
+         of one component that count as different types are different rows → rows: [{item, part_number, description, revision, \
+         bom_type, count, definition, finish (the part's finish property, else a free property named finish), material (the physical materials of the definitions' own bodies, \"; \" between them; a \
+         row that weighs what is placed inside it shows the one material all of that shares, else \"\"), mass_g?, quantity? \
+         (when its definitions have a bom_quantity: what its placements add up to, a number with quantity_unit pieces or mm, a \
+         placement without one counting 1 piece; null with quantity_unknown mixed (pieces and a length) or invalid (a quantity \
+         that no longer evaluates)), components, \
+         properties, children?, static? ([\"material\"]: a value typed in for the component, shown in place of the worked-out \
+         one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
+         what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
+         (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
+         counted until Update Links reads them). In a numbered view each level is listed by item number \
+         and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
+         by the next change), locked and duplicate when true",
         ),
+    CommandSpec::new("assembly.bom.renumber", "Renumber Items", renumber).icon("bom").params(
+        "component?, levels?, group_by?, group_children?, show_purchased_contents?, show_suppressed_parts?: the view, as assembly.bom takes them; \
+         start?: 1; step?: 1 (whole numbers, 1 to 999999); order?: list (default: by part number, as an unnumbered view \
+         lists) | item (in item-number order, closing the gaps). Numbers every row from start by step, each level on its \
+         own (in all levels, within its parent); locked rows keep their numbers and the others skip them; rows that are \
+         gone are forgotten. Saves the view's numbers, with these list options: after it, a row added takes the highest \
+         number at its level + 1 and a row removed leaves a gap until the next renumber. One undo step → the view as \
+         assembly.bom gives it",
+    ),
+    CommandSpec::new("assembly.bom.item.set", "Change Item Number", item_set).icon("bom").params(
+        "component?, levels?, group_by?, group_children?, show_purchased_contents?, show_suppressed_parts?: the view, as assembly.bom takes them; \
+         row: the row's item as the view shows it now (\"3\", or \"1.2\" under row 1); item?: 1 to 999999 (a number \
+         another row has is allowed: both are marked duplicate); locked?: true|false (a renumber keeps a locked number). \
+         A view not numbered yet is numbered first, every row keeping the number it shows. One undo step → the view as \
+         assembly.bom gives it, with duplicates: [item numbers used twice at the row's level]",
+    ),
 ];
 
 /// Longest free property name, in bytes.
 const MAX_PROPERTY_NAME_BYTES: usize = 128;
-/// How deep, and over how many placements, the bill of materials walks.
-const MAX_DEPTH: usize = 64;
-const MAX_PLACEMENTS: usize = 100_000;
 
 fn key(v: Option<&Value>) -> Option<String> {
     match v {
@@ -122,40 +147,54 @@ fn key(v: Option<&Value>) -> Option<String> {
 
 fn component_id(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     let k = key(p.get("component")).ok_or_else(|| bad(cmd, "`component` must be a component id or name"))?;
-    s.doc.find_component(&k).ok_or_else(|| bad(cmd, format!("no component `{k}`")))
+    s.doc.resolve_component(&k).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{k}`")))
 }
 
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.metadata";
     let id = component_id(s, p, cmd)?;
     // The root is the design: its own properties, and no free ones.
-    let (name, m, properties) = if id == 0 {
-        (&s.doc.name, &s.doc.metadata, json!({}))
+    let (name, m, properties, name_split) = if id == 0 {
+        (&s.doc.name, &s.doc.metadata, BTreeMap::new(), None)
     } else {
         let c = s.doc.components.iter().find(|c| c.id == id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
-        (&c.name, &c.metadata, json!(c.properties))
+        (&c.name, &c.metadata, c.properties.clone(), c.name_split.clone())
     };
-    let mut out = Map::new();
-    out.insert("component".into(), json!(id));
-    out.insert("name".into(), json!(name));
-    for k in BOM_KEYS {
-        out.insert(k.to_string(), json!(m.text(k)));
+    let text = |k: &str| m.text(k).map(str::to_string);
+    // A bill of materials type, quantity and virtual flag are a component's; the design has none.
+    // A material and a finish are a design's too: a single part has no component to hold them.
+    let part = id != 0;
+    let reply = ComponentMetadataResult {
+        component: id,
+        name: name.clone(),
+        part_number: text(PART_NUMBER),
+        description: text(DESCRIPTION),
+        revision: text(REVISION),
+        bom_type: part.then(|| m.bom_type().as_str().to_string()),
+        material: Some(m.material().map(str::to_string)),
+        finish: Some(m.finish().map(str::to_string)),
+        bom_quantity: part.then(|| m.bom_quantity().map(str::to_string)),
+        r#virtual: part.then(|| m.is_virtual()),
+        metadata: m.0.clone(),
+        properties,
+        name_split,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn check_property_name(name: &str, cmd: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > MAX_PROPERTY_NAME_BYTES || name.chars().any(char::is_control) {
+        let shown: String = name.chars().take(64).collect();
+        return Err(bad(cmd, format!("property name `{shown}` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));
     }
-    // A bill of materials type is a component's; the design has none.
-    if id != 0 {
-        out.insert(BOM_TYPE.into(), json!(m.bom_type().as_str()));
-    }
-    out.insert("metadata".into(), json!(m));
-    out.insert("properties".into(), properties);
-    Ok(Value::Object(out))
+    Ok(())
 }
 
 /// A free property as it may be saved (`None`: remove it), or why not.
 fn property(name: &str, value: &Value, cmd: &str) -> Result<Option<String>> {
+    check_property_name(name, cmd)?;
     let shown: String = name.chars().take(64).collect();
-    if name.trim().is_empty() || name.len() > MAX_PROPERTY_NAME_BYTES || name.chars().any(char::is_control) {
-        return Err(bad(cmd, format!("property name `{shown}` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));
-    }
     let text = match value {
         Value::Null => return Ok(None),
         Value::String(t) if t.is_empty() => return Ok(None),
@@ -169,14 +208,37 @@ fn property(name: &str, value: &Value, cmd: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+fn read_name_split(value: &Value, cmd: &str) -> Result<Option<ComponentNameSplit>> {
+    let rule: Option<ComponentNameSplit> = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("`name_split`: {e}")))?;
+    if let Some(rule) = &rule {
+        if rule.separator.is_empty() || rule.separator.len() > MAX_PROPERTY_NAME_BYTES || rule.separator.chars().any(char::is_control) {
+            return Err(bad(cmd, format!("`name_split.separator` must be 1…{MAX_PROPERTY_NAME_BYTES} bytes of text without control characters")));
+        }
+        check_property_name(&rule.left_property, cmd)?;
+        check_property_name(&rule.right_property, cmd)?;
+        if rule.left_property == rule.right_property {
+            return Err(bad(cmd, "`name_split` must use two distinct property names"));
+        }
+    }
+    Ok(rule)
+}
+
+/// `component.metadata.set`: changes a component's part properties and free properties, all or
+/// nothing, and replies with what changed. The root is refused here: the design's own properties
+/// are `document.metadata.set`'s.
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.metadata.set";
     let id = component_id(s, p, cmd)?;
     if id == 0 {
         return Err(bad(cmd, "the root is the design: its properties are document.metadata.set's"));
     }
+    // Its part properties are the linked design's, which Update Links writes again.
+    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
     let c = s.doc.components.iter().find(|c| c.id == id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
     let (mut metadata, mut properties) = (c.metadata.clone(), c.properties.clone());
+    let name_split = p.get("name_split").map(|v| read_name_split(v, cmd)).transpose()?.unwrap_or_else(|| c.name_split.clone());
     let mut entries: Vec<(String, Value)> = Vec::new();
     match p.get("values") {
         None => {}
@@ -184,7 +246,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`values` can hold at most {MAX_KEYS} keys"))),
         Some(_) => return Err(bad(cmd, "`values` must be an object: {key: value, …}")),
     }
-    for k in BOM_KEYS.iter().chain([&BOM_TYPE]) {
+    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH, &solidcraft_doc::metadata::PART_NUMBER_EXPRESSION]).chain(PART_ONLY.iter()) {
         if let Some(v) = p.get(*k) {
             entries.push((k.to_string(), v.clone()));
         }
@@ -195,14 +257,35 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`properties` can hold at most {MAX_KEYS} names"))),
         Some(_) => return Err(bad(cmd, "`properties` must be an object: {name: text, …}")),
     };
-    if entries.is_empty() && props.is_empty() {
-        return Err(bad(cmd, format!("give {}, {BOM_TYPE}, values or properties ({})", BOM_KEYS.join(", "), key_list(Owner::Component))));
+    if entries.is_empty() && props.is_empty() && p.get("name_split").is_none() {
+        return Err(bad(
+            cmd,
+            format!(
+                "give {}, {MATERIAL}, {FINISH}, {}, values or properties ({})",
+                BOM_KEYS.join(", "),
+                PART_ONLY.join(", "),
+                key_list(Owner::Component)
+            ),
+        ));
     }
     let mut changed: Vec<String> = Vec::new();
+    if name_split != c.name_split {
+        changed.push("name_split".to_string());
+    }
     for (k, v) in entries {
         if metadata.set(Owner::Component, &k, v).map_err(|e| bad(cmd, e.to_string()))? && !changed.contains(&k) {
             changed.push(k);
         }
+    }
+    super::metadata::built_part_number(cmd, &s.doc, Owner::Component, &mut metadata, &mut changed)?;
+    if changed.iter().any(|k| k == BOM_QUANTITY)
+        && let Some(text) = metadata.bom_quantity()
+    {
+        bom::amount(&s.doc, text).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
+    }
+    // What a virtual component may not hold is `Session::execute`'s check, for every command.
+    if metadata.is_virtual() && s.active_component == id {
+        return Err(bad(cmd, "the active component can't be virtual: activate another one first"));
     }
     for (name, value) in props {
         let was = properties.get(name).cloned();
@@ -227,1289 +310,240 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     {
         c.metadata = metadata;
         c.properties = properties;
+        c.name_split = name_split;
     }
-    let c = s.doc.components.iter().find(|c| c.id == id);
-    Ok(json!({"component": id, "metadata": c.map(|c| &c.metadata), "properties": c.map(|c| &c.properties), "changed": changed}))
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Levels {
-    Flat,
-    Top,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Group {
-    PartNumber,
-    Definition,
-}
-
-/// One row being gathered.
-struct Row {
-    part_number: String,
-    description: String,
-    revision: String,
-    process: String,
-    finish: String,
-    bom_type: BomType,
-    count: u64,
-    components: Vec<u64>,
-    names: Vec<String>,
-    properties: BTreeMap<String, String>,
-    /// With `group_children`: what is placed inside one of this row's parts, and how often.
-    kit: BTreeMap<u64, u64>,
-}
-
-/// What the bill of materials lists and how.
-#[derive(Clone, Copy)]
-struct Options {
-    levels: Levels,
-    group: Group,
-    /// A part with a part number keeps its sub-parts in its row.
-    fold: bool,
-}
-
-fn options(p: &Value, cmd: &str) -> Result<Options> {
-    let levels = match p.get("levels") {
-        None | Some(Value::Null) => Levels::Flat,
-        Some(Value::String(l)) if l == "flat" => Levels::Flat,
-        Some(Value::String(l)) if l == "top" => Levels::Top,
-        Some(_) => return Err(bad(cmd, "`levels` is flat or top")),
+    let c = s.doc.components.iter().find(|c| c.id == id).ok_or_else(|| bad(cmd, format!("no component `{id}`")))?;
+    let reply = ComponentMetadataSetResult {
+        component: id,
+        metadata: c.metadata.0.clone(),
+        properties: c.properties.clone(),
+        name_split: c.name_split.clone(),
+        changed,
+        param_warnings: Vec::new(),
     };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The word that clears an occurrence's own bill of materials type.
+pub(crate) const SAME_AS_COMPONENT: &str = "same_as_component";
+
+/// `occurrence.bom_type`'s `bom_type`: a type, or `None` for the component's (`same_as_component`
+/// or null); the handler's message for anything else, or for none given.
+pub(crate) fn occurrence_bom_type(v: Option<&Value>) -> std::result::Result<Option<BomType>, String> {
+    let words = || format!("{}, or {SAME_AS_COMPONENT}", BomType::ALL.map(BomType::as_str).join(", "));
+    match v {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(w)) if w == SAME_AS_COMPONENT => Ok(None),
+        Some(Value::String(w)) => BomType::parse(w).map(Some).ok_or_else(|| format!("`bom_type` is one of {}", words())),
+        _ => Err(format!("give `bom_type`: {}", words())),
+    }
+}
+
+fn occurrence_type(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.bom_type";
+    let id = super::component::occurrence(s, p, cmd)?;
+    if p.get("path").is_some() {
+        super::component::occurrence_path(s, p, id, cmd)?;
+    }
+    let want = occurrence_bom_type(p.get("bom_type")).map_err(|e| bad(cmd, e))?;
+    let changed = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "no occurrence"))?.bom_type != want;
+    // Only a real change touches the design (an undo step, unsaved changes).
+    if changed && let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
+        o.bom_type = want;
+    }
+    let effective = s.doc.occurrences.iter().zip(s.doc.occurrence_bom_types()).find(|(o, _)| o.id == id).map(|(_, t)| t).unwrap_or_default();
+    let reply = OccurrenceBomTypeResult {
+        occurrence: id,
+        bom_type: want.map_or(SAME_AS_COMPONENT, BomType::as_str).to_string(),
+        effective: effective.as_str().to_string(),
+        changed,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// What `assembly.bom`'s parameters ask for: the design's bill of materials unless `component`
+/// names one.
+fn request(s: &Session, p: &Value, cmd: &str) -> Result<Request> {
+    let source = if p.get("component").is_some_and(|v| !v.is_null()) { component_id(s, p, cmd)? } else { 0 };
+    let views = || format!("`levels` is {}", View::ALL.map(View::as_str).join(" or "));
+    let view = match p.get("levels") {
+        None | Some(Value::Null) => View::default(),
+        Some(Value::String(l)) => View::parse(l).ok_or_else(|| bad(cmd, views()))?,
+        Some(_) => return Err(bad(cmd, views())),
+    };
+    let group_by = || bad(cmd, "`group_by` is [\"part_number\"] or [\"definition\"]");
     let group = match p.get("group_by") {
-        None | Some(Value::Null) => Group::PartNumber,
+        None | Some(Value::Null) => Group::default(),
         Some(Value::String(g)) => group_key(g, cmd)?,
         Some(Value::Array(a)) => match a.as_slice() {
             [Value::String(g)] => group_key(g, cmd)?,
-            _ => return Err(bad(cmd, "`group_by` is [\"part_number\"] or [\"definition\"]")),
+            _ => return Err(group_by()),
         },
-        Some(_) => return Err(bad(cmd, "`group_by` is [\"part_number\"] or [\"definition\"]")),
+        Some(_) => return Err(group_by()),
     };
-    let fold = match p.get("group_children") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad(cmd, "`group_children` is true or false")),
+    let flag = |k: &str| match p.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, format!("`{k}` is true or false"))),
     };
-    Ok(Options { levels, group, fold })
-}
-
-/// The design's structure, looked up once per bill of materials.
-struct Index {
-    /// What each component places (by its id; 0 is the root).
-    children: BTreeMap<u64, Vec<u64>>,
-    /// Components whose rows carry bodies of their own: closed ones (an open body is not made and
-    /// weighs nothing), its own or those of a phantom placed in it (a phantom's own bodies count
-    /// where it is placed, as what it holds does).
-    owners: HashSet<u64>,
-    /// Components with a part number: with `group_children`, one row however much is inside.
-    numbered: HashSet<u64>,
-    /// Components whose bill of materials type isn't normal.
-    types: BTreeMap<u64, BomType>,
-}
-
-impl Index {
-    fn new(s: &Session) -> Index {
-        let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for o in &s.doc.occurrences {
-            children.entry(o.parent).or_default().push(o.component);
-        }
-        let numbered = s.doc.components.iter().filter(|c| c.metadata.part_number().is_some_and(|n| !n.is_empty())).map(|c| c.id).collect();
-        let types: BTreeMap<u64, BomType> =
-            s.doc.components.iter().map(|c| (c.id, c.metadata.bom_type())).filter(|(_, t)| *t != BomType::Normal).collect();
-        let state = s.model.state();
-        let mut owners: HashSet<u64> =
-            state.bodies.iter().zip(s.doc.model_body_components(&state)).filter(|(b, _)| encloses_volume(&b.body)).map(|(_, c)| c).collect();
-        // A phantom with bodies makes its parent hold them, one level up per pass.
-        for _ in 0..=MAX_DEPTH {
-            let up: Vec<u64> = s
-                .doc
-                .occurrences
-                .iter()
-                .filter(|o| types.get(&o.component) == Some(&BomType::Phantom) && owners.contains(&o.component) && !owners.contains(&o.parent))
-                .map(|o| o.parent)
-                .collect();
-            if up.is_empty() {
-                break;
-            }
-            owners.extend(up);
-        }
-        Index { children, owners, numbered, types }
-    }
-
-    fn bom_type(&self, component: u64) -> BomType {
-        self.types.get(&component).copied().unwrap_or_default()
-    }
-}
-
-/// What a walk below a component lists.
-#[derive(Clone, Copy, PartialEq)]
-enum Walk {
-    /// What the bill of materials lists.
-    Listed,
-    /// Inside an inseparable component, in parts only: just its purchased parts.
-    Purchased,
+    Ok(Request {
+        source,
+        view,
+        group,
+        fold: flag("group_children")?,
+        mass: flag("mass")?,
+        purchased_contents: flag("show_purchased_contents")?,
+        suppressed_parts: flag("show_suppressed_parts")?,
+    })
 }
 
 fn group_key(g: &str, cmd: &str) -> Result<Group> {
-    match g {
-        "part_number" => Ok(Group::PartNumber),
-        "definition" => Ok(Group::Definition),
-        o => Err(bad(cmd, format!("can't group by `{o}` (part_number or definition)"))),
+    Group::parse(g).ok_or_else(|| bad(cmd, format!("can't group by `{g}` (part_number or definition)")))
+}
+
+/// A mass as `assembly.bom` gives it: grams, or null when it isn't known.
+fn grams(mass: Mass) -> Value {
+    match mass {
+        Mass::Grams(grams) => json!(grams),
+        Mass::NotAsked | Mass::Unknown(_) => Value::Null,
     }
 }
 
-/// How many times each component is listed below `root`, by its bill of materials type: in
-/// `Top`, the direct children; in `Flat`, the parts at any depth (a part in a subassembly placed
-/// twice counts twice), not below a purchased part, nor below a numbered part when `fold`, and of
-/// what an inseparable part holds only its purchased parts. A phantom's contents count where the
-/// phantom is placed; a reference counts nowhere, and nothing inside it does. `walk` chooses
-/// whether the root's contents are listed normally or as an inseparable part's purchased children.
-fn counts(ix: &Index, root: u64, levels: Levels, fold: bool, walk: Walk, cmd: &str) -> Result<BTreeMap<u64, u64>> {
-    let mut out: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut placed = 0usize;
-    let mut stack: Vec<(u64, usize, Walk)> = vec![(root, 0, walk)];
-    while let Some((comp, depth, walk)) = stack.pop() {
-        for child in ix.children.get(&comp).into_iter().flatten() {
-            placed += 1;
-            if depth >= MAX_DEPTH || placed > MAX_PLACEMENTS {
-                return Err(bad(cmd, format!("the assembly is deeper than {MAX_DEPTH} levels or has more than {MAX_PLACEMENTS} placements")));
-            }
-            let inside = ix.children.contains_key(child);
-            match (ix.bom_type(*child), walk) {
-                (BomType::Reference, _) => {}
-                (BomType::Phantom, _) => stack.push((*child, depth + 1, walk)),
-                (BomType::Purchased, _) => *out.entry(*child).or_default() += 1,
-                (_, Walk::Purchased) => {
-                    if inside {
-                        stack.push((*child, depth + 1, Walk::Purchased));
-                    }
-                }
-                (BomType::Inseparable, Walk::Listed) => {
-                    *out.entry(*child).or_default() += 1;
-                    if levels == Levels::Flat && inside && !(fold && ix.numbered.contains(child)) {
-                        stack.push((*child, depth + 1, Walk::Purchased));
-                    }
-                }
-                (BomType::Normal, Walk::Listed) => {
-                    // Parts only: a subassembly is listed through its parts, unless it has bodies
-                    // of its own (or, folding, a part number).
-                    let folded = fold && ix.numbered.contains(child);
-                    if levels == Levels::Top || !inside || folded || ix.owners.contains(child) {
-                        *out.entry(*child).or_default() += 1;
-                    }
-                    if levels == Levels::Flat && inside && !folded {
-                        stack.push((*child, depth + 1, Walk::Listed));
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// How a kit reads when rows are compared: its parts by the definition that stands for their part
-/// (`same` for those with a part number, `alike` for the others, so copies of one kit read alike),
-/// bill of materials type and count, so a kit holding a bought bolt isn't the kit holding a made
-/// one, nor a kit holding one shim the kit holding another shim with its number.
-fn kit_key(s: &Session, ix: &Index, kit: &BTreeMap<u64, u64>, same: &BTreeMap<u64, u64>, alike: &BTreeMap<u64, u64>) -> String {
-    let mut parts: Vec<String> = kit
-        .iter()
-        .map(|(id, n)| {
-            let pn = s.doc.components.iter().find(|c| c.id == *id).and_then(|c| c.metadata.part_number()).unwrap_or_default();
-            let bom_type = ix.bom_type(*id).as_str();
-            if pn.is_empty() {
-                format!("#{} {bom_type}×{n}", alike.get(id).unwrap_or(id))
-            } else {
-                format!("{pn} #{} {bom_type}×{n}", same.get(id).unwrap_or(id))
-            }
-        })
-        .collect();
-    parts.sort();
-    parts.join("\n")
-}
-
-/// What a row lists: a component, or the design itself (0) for the bodies of its own. Its name,
-/// part properties and free properties (the design has none).
-fn definition(s: &Session, id: u64) -> Option<(&str, &Metadata, Option<&BTreeMap<String, String>>)> {
-    if id == 0 {
-        return Some((s.doc.name.as_str(), &s.doc.metadata, None));
-    }
-    s.doc.components.iter().find(|c| c.id == id).map(|c| (c.name.as_str(), &c.metadata, Some(&c.properties)))
-}
-
-fn part_number(s: &Session, id: u64) -> Option<String> {
-    definition(s, id).and_then(|(_, m, _)| m.part_number()).filter(|n| !n.is_empty()).map(str::to_string)
-}
-
-/// What two definitions that share a part number are compared on besides their bodies (#19).
-#[derive(PartialEq, Debug)]
-struct Facts {
-    description: String,
-    revision: String,
-    /// The assigned material of each body of it and placed below it ([`Contents`]) as the design
-    /// spells it, sorted. Empty is none, and so is the library's `Default`: a link writes it for a
-    /// source body without a material.
-    materials: Vec<String>,
-    /// The same, of the bodies placed below it only: what it holds.
-    held: Vec<String>,
-    finish: String,
-    process: String,
-    properties: BTreeMap<String, String>,
-    /// What the definitions placed below it ([`Contents`]) are called, each once, sorted: a
-    /// subassembly whose screw has another part number or finish is another part.
-    contents: Vec<Named>,
-}
-
-/// A definition's part number, description, revision, finish, process and free properties.
-type Named = (String, String, String, String, String, BTreeMap<String, String>);
-
-fn named(s: &Session, id: u64) -> Named {
-    let Some((_, m, properties)) = definition(s, id) else { return Named::default() };
-    let text = |f: fn(&Metadata) -> Option<&str>| f(m).unwrap_or_default().to_string();
-    let properties = properties.cloned().unwrap_or_default();
-    (text(Metadata::part_number), text(Metadata::description), text(Metadata::revision), text(Metadata::finish), text(Metadata::process), properties)
-}
-
-/// What a definition is made of, to tell parts apart: every body of it and placed below it (not
-/// in a reference), each with where it sits in the definition's own frame, so a subassembly is
-/// compared on its contents and not only on its own bodies; its bill of materials type, then the
-/// different types placed below it; and the definitions placed below it.
-struct Contents {
-    bodies: Vec<(usize, Mat, BodyScope)>,
-    types: (&'static str, BTreeSet<&'static str>),
-    placed: BTreeSet<u64>,
-}
-
-/// Where a body counts when the definition and its children are listed separately.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BodyScope {
-    Own,
-    Nested,
-    Purchased,
-}
-
-/// Which definitions are one part (#19): the facts and measured contents of the definitions
-/// asked about, each worked out once per bill of materials. Also what each definition's own
-/// bodies are made of and weigh (#22).
-struct Parts<'a> {
-    s: &'a Session,
-    ix: &'a Index,
-    state: Arc<ModelState>,
-    /// The model's bodies (by index) of each definition.
-    owned: HashMap<u64, Vec<usize>>,
-    /// What each component places, with each placement in its frame.
-    placed: BTreeMap<u64, Vec<(u64, Mat)>>,
-    facts: BTreeMap<u64, Facts>,
-    /// Each definition's contents; `None` past the walk's limits.
-    contents: HashMap<u64, Option<Contents>>,
-    /// Each definition's contents measured in its own frame; `None` when one could not be
-    /// measured.
-    shapes: BTreeMap<u64, Option<Vec<(BodyMeasure, BodyScope)>>>,
-    /// Each definition's own bodies as a row reads them.
-    own: HashMap<u64, Vec<BodyFacts>>,
-}
-
-/// One body as a row reads it.
-#[derive(Clone)]
-struct BodyFacts {
-    name: String,
-    /// Its material as the design spells it; `None` without one.
-    material: Option<String>,
-    /// A sheet metal body's thickness in mm.
-    thickness: Option<f64>,
-    /// Whether it encloses a volume: an open body (a construction surface) is not made.
-    closed: bool,
-    /// How its mass is known (`not_applicable`: an open body) and, when it is, the mass in grams.
-    status: MassStatus,
-    mass: Option<f64>,
-}
-
-/// `b` as a row reads it: weighed as `component.properties` weighs it (its own volume, a
-/// perforated sheet's holes taken out, at its material's density, or without a material as the
-/// session says). A closed body that cannot be measured has an unknown mass.
-fn body_facts(s: &Session, state: &ModelState, b: &ModelBody) -> BodyFacts {
-    let doc = &s.doc;
-    let material = has_material(doc, &b.name).then(|| doc.body_material(&b.name));
-    let sheet = state.sheets.iter().find(|sheet| sheet.body == b.definition_name());
-    let closed = encloses_volume(&b.body);
-    let mut facts =
-        BodyFacts { name: b.name.clone(), material, thickness: sheet.map(|sheet| sheet.t), closed, status: MassStatus::NotApplicable, mass: None };
-    if !closed {
-        return facts;
-    }
-    let weighing = weigh(doc, &b.name, s.unassigned_material_mass);
-    let volume = b
-        .measure()
-        .ok()
-        .and_then(|mut m| {
-            if let Some(sheet) = sheet.filter(|sheet| !sheet.perforations.is_empty()) {
-                sheet.correct_perforation_properties(&mut m, &IDENTITY).ok()?;
-            }
-            Some(m.volume)
-        })
-        .filter(|v| v.is_finite());
-    facts.mass = weighing.density.zip(volume).map(|(density, volume)| volume * density / 1000.0).filter(|m| m.is_finite());
-    facts.status = if facts.mass.is_some() { weighing.status } else { MassStatus::Unknown };
-    facts
-}
-
-/// What a row is made of and weighs, over the bodies it stands for.
-struct Made {
-    /// What one weighs, in grams, when that is known.
-    mass: Option<f64>,
-    status: MassStatus,
-    /// Its closed bodies, each once, in the order found: an open body is not made and weighs
-    /// nothing, so it says nothing of the row's material either (as `component.properties`).
-    bodies: Vec<BodyFacts>,
-}
-
-impl Made {
-    /// The different materials, sorted, `; ` between them.
-    fn material(&self) -> String {
-        let names: BTreeSet<&str> = self.bodies.iter().filter_map(|b| b.material.as_deref()).collect();
-        names.into_iter().collect::<Vec<_>>().join("; ")
-    }
-
-    fn material_status(&self) -> MaterialStatus {
-        let with = self.bodies.iter().filter(|b| b.material.is_some()).count();
-        match (with, self.bodies.len()) {
-            (_, 0) => MaterialStatus::NotApplicable,
-            (0, _) => MaterialStatus::NoMaterial,
-            (w, n) if w == n => MaterialStatus::Generic,
-            _ => MaterialStatus::Mixed,
-        }
-    }
-
-    /// The different sheet thicknesses, smallest first, `; ` between them.
-    fn thickness(&self) -> String {
-        let mut t: Vec<f64> = self.bodies.iter().filter_map(|b| b.thickness).collect();
-        t.sort_by(f64::total_cmp);
-        t.dedup();
-        t.iter().map(f64::to_string).collect::<Vec<_>>().join("; ")
-    }
-
-    /// The names of the bodies `keep` picks.
-    fn names(&self, keep: impl Fn(&BodyFacts) -> bool) -> Vec<String> {
-        self.bodies.iter().filter(|b| keep(b)).map(|b| b.name.clone()).collect()
+/// The rows as `assembly.bom` gives them. In all levels they come one after another, each followed
+/// by the rows under it (items 1, 1.1, 1.1.1), as the CSV lists them: nested, 64 levels would be
+/// two containers a level, deeper than JSON readers take (serde_json stops at 128). Otherwise a
+/// row's children (a folded part's contents, one level) are listed in it.
+fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
+    if view == View::AllLevels {
+        list.rows_deep().iter().map(|(item, row)| row_json(row, item, mass, list.numbered, false)).collect()
+    } else {
+        list.rows.iter().map(|row| row_json(row, &[row.item], mass, list.numbered, true)).collect()
     }
 }
 
-/// Whether a row of `id` stands for everything placed below it (`whole`), and if so whether the
-/// purchased parts below it are rows of their own (`apart`): the design's own bodies and a part
-/// whose contents are listed apart stand for their own bodies only.
-fn reach(ix: &Index, o: Options, id: u64) -> (bool, bool) {
-    if id == 0 {
-        return (false, false);
+/// One row, `item` its item numbers from the top (`[2, 1]` reads 2.1), with its children in it when
+/// `nested`. A row listed under another reads its item as "2.1" and gives `each`, and leaves out
+/// its components and properties (the output #1888 set). Its numbering flags are given when true;
+/// provisional only in a `numbered` view (in one never numbered every number is).
+fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -> Value {
+    let mut v = json!({"part_number": row.part_number, "description": row.description, "revision": row.revision,
+        "bom_type": row.bom_type.as_str(), "count": row.count, "definition": row.names.join("; "), "material": row.materials.join("; "),
+        "finish": row.finish});
+    if item.len() <= 1 {
+        v["item"] = json!(row.item);
+        v["components"] = json!(row.components);
+        v["properties"] = json!(row.properties);
+    } else {
+        v["item"] = json!(bom::item_text(item));
+        v["each"] = json!(row.each);
     }
-    if o.levels == Levels::Top {
-        return (true, false);
+    if mass {
+        v["mass_g"] = grams(row.mass);
     }
-    let folded = o.fold && ix.numbered.contains(&id);
-    match ix.bom_type(id) {
-        BomType::Purchased => (true, false),
-        // Flat lists an inseparable part's purchased parts as rows, unless they are its children.
-        BomType::Inseparable => (true, !folded),
-        _ => (folded, false),
-    }
-}
-
-/// The definitions one `root` stands for, each with how many of it one `root` holds (`root`
-/// itself once): with `whole`, everything placed below it at any depth except references and
-/// what they hold (and with `apart`, purchased parts and what they hold); without, the phantoms
-/// placed in it and in them, whose own bodies count where they are placed.
-fn below(ix: &Index, root: u64, whole: bool, apart: bool, cmd: &str) -> Result<BTreeMap<u64, u64>> {
-    let mut out = BTreeMap::from([(root, 1u64)]);
-    let mut placed = 0usize;
-    let mut stack: Vec<(u64, u64, usize)> = vec![(root, 1, 0)];
-    while let Some((comp, n, depth)) = stack.pop() {
-        for child in ix.children.get(&comp).into_iter().flatten() {
-            placed += 1;
-            if depth >= MAX_DEPTH || placed > MAX_PLACEMENTS {
-                return Err(bad(cmd, format!("the assembly is deeper than {MAX_DEPTH} levels or has more than {MAX_PLACEMENTS} placements")));
-            }
-            let stands_for = match ix.bom_type(*child) {
-                BomType::Reference => false,
-                BomType::Purchased if apart => false,
-                BomType::Phantom => true,
-                _ => whole,
-            };
-            if stands_for {
-                let held = out.entry(*child).or_default();
-                *held = held.saturating_add(n);
-                stack.push((*child, n, depth + 1));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// A body measured where `at` puts it in a definition's own frame (after the body's own offset
-/// into its component's frame), as Replace with Link's `same_solid` measures it. A move without a
-/// turn moves the body's own measurement; any other placement is measured as placed.
-fn measure_at(s: &Session, b: &ModelBody, at: &Mat) -> Option<BodyMeasure> {
-    let place = s.doc.model_body_offset(b).map_or(*at, |offset| mat_mul(at, offset));
-    // Only moved: its upper 3 × 3, the turn, is the identity's.
-    let moved = place.iter().zip(IDENTITY).take(3).all(|(axis, unit)| axis.iter().zip(unit).take(3).all(|(x, y)| *x == y));
-    if !moved {
-        return solidcraft_kernel::transform_matrix(&b.body, place).and_then(|t| solidcraft_kernel::measure(&t)).ok();
-    }
-    let mut m = b.measure().ok()?;
-    m.centroid = apply_point(&place, m.centroid);
-    m.bbox.min = apply_point(&place, m.bbox.min);
-    m.bbox.max = apply_point(&place, m.bbox.max);
-    Some(m)
-}
-
-/// The index in `root` of the class that `i` belongs to.
-fn class_of(root: &[usize], mut i: usize) -> usize {
-    // Each step goes to a lower index, so this ends.
-    while let Some(&up) = root.get(i) {
-        if up == i {
-            break;
-        }
-        i = up;
-    }
-    i
-}
-
-impl<'a> Parts<'a> {
-    fn new(s: &'a Session, ix: &'a Index) -> Self {
-        let state = s.model.state();
-        let mut owned: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, owner) in s.doc.model_body_components(&state).into_iter().enumerate() {
-            owned.entry(owner).or_default().push(i);
-        }
-        let mut placed: BTreeMap<u64, Vec<(u64, Mat)>> = BTreeMap::new();
-        for o in &s.doc.occurrences {
-            placed.entry(o.parent).or_default().push((o.component, o.transform));
-        }
-        Parts { s, ix, state, owned, placed, facts: BTreeMap::new(), contents: HashMap::new(), shapes: BTreeMap::new(), own: HashMap::new() }
-    }
-
-    /// A definition's own bodies as a row reads them, each worked out once.
-    fn own(&mut self, id: u64) -> &[BodyFacts] {
-        if !self.own.contains_key(&id) {
-            let (s, state) = (self.s, &self.state);
-            let facts: Vec<BodyFacts> =
-                self.owned.get(&id).into_iter().flatten().filter_map(|i| state.bodies.get(*i)).map(|b| body_facts(s, state, b)).collect();
-            self.own.insert(id, facts);
-        }
-        self.own.get(&id).map(Vec::as_slice).unwrap_or_default()
-    }
-
-    /// What a definition is made of, worked out once; `None` past the walk's limits.
-    fn contents(&mut self, id: u64) -> Option<&Contents> {
-        if !self.contents.contains_key(&id) {
-            let found = self.walk(id);
-            self.contents.insert(id, found);
-        }
-        self.contents.get(&id).and_then(Option::as_ref)
-    }
-
-    fn walk(&self, id: u64) -> Option<Contents> {
-        let mut contents = Contents { bodies: Vec::new(), types: (self.ix.bom_type(id).as_str(), BTreeSet::new()), placed: BTreeSet::new() };
-        let mut placements = 0usize;
-        let mut stack = vec![(id, IDENTITY, 0, BodyScope::Own)];
-        while let Some((comp, at, depth, scope)) = stack.pop() {
-            contents.bodies.extend(self.owned.get(&comp).into_iter().flatten().map(|i| (*i, at, scope)));
-            for (child, place) in self.placed.get(&comp).into_iter().flatten() {
-                placements += 1;
-                if depth >= MAX_DEPTH || placements > MAX_PLACEMENTS {
-                    return None;
-                }
-                let bom_type = self.ix.bom_type(*child);
-                let child_scope = match (scope, bom_type) {
-                    (_, BomType::Reference) => continue,
-                    (BodyScope::Purchased, _) | (_, BomType::Purchased) => BodyScope::Purchased,
-                    (_, BomType::Phantom) => scope,
-                    _ => BodyScope::Nested,
-                };
-                contents.types.1.insert(bom_type.as_str());
-                contents.placed.insert(*child);
-                stack.push((*child, mat_mul(&at, place), depth + 1, child_scope));
-            }
-        }
-        Some(contents)
-    }
-
-    /// What a row of `components` is made of and weighs. One of it weighs what the first of them
-    /// stands for (they are one part), known as the least known body of any of them.
-    fn made(&mut self, ix: &Index, o: Options, components: &[u64], cmd: &str) -> Result<Made> {
-        let mut made = Made { mass: None, status: MassStatus::NotApplicable, bodies: Vec::new() };
-        let mut seen: HashSet<String> = HashSet::new();
-        for (i, id) in components.iter().enumerate() {
-            let (whole, apart) = reach(ix, o, *id);
-            let mut mass = 0.0;
-            for (k, n) in below(ix, *id, whole, apart, cmd)? {
-                for b in self.own(k) {
-                    made.status = made.status.max(b.status);
-                    mass += b.mass.unwrap_or_default() * n as f64;
-                    if b.closed && seen.insert(b.name.clone()) {
-                        made.bodies.push(b.clone());
-                    }
-                }
-            }
-            if i == 0 {
-                made.mass = Some(mass);
-            }
-        }
-        if !matches!(made.status, MassStatus::Measured | MassStatus::Assumed) {
-            made.mass = None;
-        }
-        if made.mass.is_some_and(|m| !m.is_finite()) {
-            return Err(bad(cmd, "a row's mass exceeds the supported numeric range"));
-        }
-        Ok(made)
-    }
-
-    /// Two definitions' facts, each worked out once.
-    fn facts(&mut self, a: u64, b: u64) -> (Option<&Facts>, Option<&Facts>) {
-        for id in [a, b] {
-            if !self.facts.contains_key(&id) {
-                let facts = self.facts_of(id);
-                self.facts.insert(id, facts);
-            }
-        }
-        (self.facts.get(&a), self.facts.get(&b))
-    }
-
-    fn facts_of(&mut self, id: u64) -> Facts {
-        let s = self.s;
-        let state = Arc::clone(&self.state);
-        let found = self.contents(id);
-        let bodies = found.map(|c| c.bodies.as_slice()).unwrap_or_default();
-        let mut contents: Vec<Named> = found.into_iter().flat_map(|c| &c.placed).map(|c| named(s, *c)).collect();
-        contents.sort();
-        contents.dedup();
-        let material = |i: &usize| {
-            state.bodies.get(*i).map(|b| match s.doc.materials.get(&b.name).map(|m| s.doc.material_name(m).unwrap_or_else(|| m.trim().to_string())) {
-                Some(m) if !m.eq_ignore_ascii_case(DEFAULT_MATERIAL) => m,
-                _ => String::new(),
-            })
-        };
-        let mut materials: Vec<String> = bodies.iter().filter_map(|(i, _, _)| material(i)).collect();
-        materials.sort();
-        let mut held: Vec<String> = bodies.iter().filter(|(_, _, scope)| *scope != BodyScope::Own).filter_map(|(i, _, _)| material(i)).collect();
-        held.sort();
-        let (m, properties) = match definition(s, id) {
-            Some((_, m, properties)) => (Some(m), properties.cloned().unwrap_or_default()),
-            None => (None, BTreeMap::new()),
-        };
-        let text = |f: fn(&Metadata) -> Option<&str>| m.and_then(f).unwrap_or_default().to_string();
-        Facts {
-            description: text(Metadata::description),
-            revision: text(Metadata::revision),
-            materials,
-            held,
-            finish: text(Metadata::finish),
-            process: text(Metadata::process),
-            properties,
-            contents,
-        }
-    }
-
-    /// A definition's contents measured in its own frame, worked out once; `None` when one could
-    /// not be measured.
-    fn shape(&mut self, id: u64) -> Option<&[(BodyMeasure, BodyScope)]> {
-        if !self.shapes.contains_key(&id) {
-            let (s, state) = (self.s, Arc::clone(&self.state));
-            let measured = self
-                .contents(id)
-                .and_then(|c| c.bodies.iter().map(|(i, at, scope)| measure_at(s, state.bodies.get(*i)?, at).map(|m| (m, *scope))).collect());
-            self.shapes.insert(id, measured);
-        }
-        self.shapes.get(&id).and_then(Option::as_deref)
-    }
-
-    /// Whether the contents measure the same in their own frames, optionally checking which
-    /// bodies count toward a row when its children are listed separately.
-    fn same_shape(&mut self, a: u64, b: u64, match_scope: bool) -> bool {
-        for id in [a, b] {
-            self.shape(id);
-        }
-        let (Some(Some(x)), Some(Some(y))) = (self.shapes.get(&a), self.shapes.get(&b)) else { return false };
-        if x.len() != y.len() {
-            return false;
-        }
-        let mut left: Vec<_> = y.iter().collect();
-        for (m, scope) in x {
-            match left.iter().position(|(o, other_scope)| (!match_scope || scope == other_scope) && same_measure(m, o)) {
-                Some(i) => {
-                    left.swap_remove(i);
-                }
-                None => return false,
-            }
-        }
-        true
-    }
-
-    /// The design file a definition is linked to.
-    fn link(&self, id: u64) -> Option<PathBuf> {
-        self.s.doc.links.get(&id).map(|l| absolute(&resolve(self.s.path.as_deref(), &l.path)))
-    }
-
-    /// Whether two definitions with one part number are one part.
-    fn same_part(&mut self, a: u64, b: u64) -> bool {
-        if self.link(a).is_some_and(|l| self.link(b).as_ref() == Some(&l)) {
-            return true;
-        }
-        let parts = &self.s.doc.parts;
-        if parts.get(&a).is_some_and(|p| parts.get(&b) == Some(p)) {
-            return true;
-        }
-        let (x, y) = self.facts(a, b);
-        x.is_some() && x == y && self.same_shape(a, b, true)
-    }
-
-    /// What differs between two definitions, in the order `differs` lists it: for one part on rows
-    /// of its own (`one`), only what tells those rows apart: what its contents are made of, their
-    /// bill of materials types, what they are called and their geometry. Bill of materials types
-    /// differ when the definitions' own do, or when both hold parts and the types of those differ
-    /// (a kit and a part alone differ in contents, not type). A declared mass is not kept yet, so
-    /// `mass` never differs.
-    fn differs(&mut self, a: u64, b: u64, one: bool) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        let same_geometry = self.same_shape(a, b, false);
-        for id in [a, b] {
-            self.contents(id);
-        }
-        let types = |id: u64| self.contents.get(&id).and_then(Option::as_ref).map(|c| &c.types);
-        let other_types = match (types(a), types(b)) {
-            (Some((x, xs)), Some((y, ys))) => x != y || (!xs.is_empty() && !ys.is_empty() && xs != ys),
-            (x, y) => x.is_some() != y.is_some(),
-        };
-        if other_types || (same_geometry && !self.same_shape(a, b, true)) {
-            out.push("bom_type");
-        }
-        if let (Some(x), Some(y)) = self.facts(a, b) {
-            // One part's own description and the like are one row's; what it holds may differ. Held
-            // bodies of their own count differ in contents or geometry, not material.
-            let materials = if one { x.held.len() != y.held.len() || x.held == y.held } else { x.materials == y.materials };
-            let fields = [
-                ("description", one || x.description == y.description),
-                ("revision", one || x.revision == y.revision),
-                ("material", materials),
-                ("finish", one || x.finish == y.finish),
-                ("process", one || x.process == y.process),
-                ("properties", one || x.properties == y.properties),
-            ];
-            for (field, same) in fields {
-                if !same {
-                    out.push(field);
-                }
-            }
-            if x.contents != y.contents {
-                out.push("contents");
-            }
-        }
-        if !same_geometry {
-            out.push("geometry");
-        }
-        out
-    }
-
-    /// Each of `ids` that has a part number, and the definition that stands for its part: the
-    /// first (lowest id) of the definitions with that number it is one part with.
-    fn identify(&mut self, ids: impl Iterator<Item = u64>) -> BTreeMap<u64, u64> {
-        let mut by_number: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for id in ids {
-            if let Some(pn) = part_number(self.s, id) {
-                by_number.entry(pn).or_default().push(id);
-            }
-        }
-        let mut out = BTreeMap::new();
-        for members in by_number.into_values() {
-            out.extend(self.classes(members));
-        }
-        out
-    }
-
-    /// Each of `members` and the definition that stands for its part among them: the first (lowest
-    /// id) of those it is one part with, directly or through others. Only definitions that could
-    /// be one part are compared: those linked to a file or of a standard size with each other, and
-    /// any two with equal facts, as many bodies and volumes that add up alike within what
-    /// [`same_measure`] allows. So a kit of many different parts is not compared pair by pair.
-    fn classes(&mut self, mut members: Vec<u64>) -> BTreeMap<u64, u64> {
-        members.sort_unstable();
-        members.dedup();
-        // One definition is its own part: nothing to compare, so nothing is measured.
-        if members.len() < 2 {
-            return members.into_iter().map(|m| (m, m)).collect();
-        }
-        // Each member's class, as the index of a member with a lower index in it.
-        let mut root: Vec<usize> = (0..members.len()).collect();
-        // Joins the classes of the members at `i` and `j` (`i` lower) when they are one part.
-        let join = |parts: &mut Self, root: &mut Vec<usize>, i: usize, j: usize| {
-            let (ci, cj) = (class_of(root, i), class_of(root, j));
-            if ci != cj
-                && let (Some(a), Some(b)) = (members.get(i), members.get(j))
-                && parts.same_part(*a, *b)
-                && let Some(r) = root.get_mut(ci.max(cj))
-            {
-                *r = ci.min(cj);
-            }
-        };
-        let sourced: Vec<usize> =
-            (0..members.len()).filter(|i| members.get(*i).is_some_and(|id| self.link(*id).is_some() || self.s.doc.parts.contains_key(id))).collect();
-        for (k, i) in sourced.iter().enumerate() {
-            for j in sourced.iter().skip(k + 1) {
-                join(self, &mut root, *i, *j);
-            }
-        }
-        // The others by their facts and number of bodies; in each, by the bodies' total volume.
-        let mut groups: BTreeMap<(String, usize), Vec<(f64, f64, usize)>> = BTreeMap::new();
-        for (i, id) in members.iter().enumerate() {
-            let facts = match self.facts(*id, *id) {
-                (Some(f), _) => format!("{f:?}"),
-                _ => continue,
-            };
-            let Some(shape) = self.shape(*id) else { continue };
-            let volume: f64 = shape.iter().map(|(m, _)| m.volume).sum();
-            let size: f64 = shape.iter().map(|(m, _)| m.volume.abs()).sum();
-            groups.entry((facts, shape.len())).or_default().push((volume, size, i));
-        }
-        for ((_, bodies), mut group) in groups {
-            group.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // Bodies alike within `same_measure` have volumes within this of each other in all.
-            let tolerance = 1e-4 * (bodies as f64 + group.iter().map(|g| g.1).fold(0.0, f64::max));
-            for (k, (v, _, i)) in group.iter().enumerate() {
-                for (_, _, j) in group.iter().skip(k + 1).take_while(|(w, ..)| w - v <= tolerance) {
-                    join(self, &mut root, (*i).min(*j), (*i).max(*j));
-                }
-            }
-        }
-        members.iter().enumerate().filter_map(|(i, id)| members.get(class_of(&root, i)).map(|first| (*id, *first))).collect()
-    }
-}
-
-fn rows(
-    s: &Session,
-    ix: &Index,
-    counts: &BTreeMap<u64, u64>,
-    group: Group,
-    kits: &BTreeMap<u64, BTreeMap<u64, u64>>,
-    same: &BTreeMap<u64, u64>,
-    alike: &BTreeMap<u64, u64>,
-) -> Vec<Row> {
-    let mut grouped: BTreeMap<(String, String, u64, BomType), Row> = BTreeMap::new();
-    for (id, n) in counts {
-        let Some((name, m, properties)) = definition(s, *id) else { continue };
-        let part_number = m.part_number().unwrap_or_default().to_string();
-        let kit = kits.get(id).cloned().unwrap_or_default();
-        let bom_type = ix.bom_type(*id);
-        // Without a part number a definition is its own row; with one, each part (`same`) is a
-        // row. Parts with different contents (a bolt with or without its nut) or different bill
-        // of materials types are different rows.
-        let k = match group {
-            Group::PartNumber if !part_number.is_empty() => {
-                (part_number.clone(), kit_key(s, ix, &kit, same, alike), same.get(id).copied().unwrap_or(*id), bom_type)
-            }
-            _ => (String::new(), String::new(), *id, bom_type),
-        };
-        let row = grouped.entry(k).or_insert_with(|| Row {
-            part_number: part_number.clone(),
-            description: String::new(),
-            revision: String::new(),
-            process: String::new(),
-            finish: String::new(),
-            bom_type,
-            count: 0,
-            components: Vec::new(),
-            names: Vec::new(),
-            properties: BTreeMap::new(),
-            kit,
-        });
-        row.count += n;
-        row.components.push(*id);
-        if !row.names.iter().any(|n| n == name) {
-            row.names.push(name.to_string());
-        }
-        for (field, value) in [
-            (&mut row.description, m.description()),
-            (&mut row.revision, m.revision()),
-            (&mut row.process, m.process()),
-            (&mut row.finish, m.finish()),
-        ] {
-            if field.is_empty() {
-                *field = value.unwrap_or_default().to_string();
-            }
-        }
-        for (k, v) in properties.into_iter().flatten() {
-            row.properties.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-    }
-    let mut out: Vec<Row> = grouped.into_values().collect();
-    // By part number, its digits read as numbers; rows without one after them, by name.
-    out.sort_by(|a, b| {
-        a.part_number
-            .is_empty()
-            .cmp(&b.part_number.is_empty())
-            .then_with(|| natural(&a.part_number, &b.part_number))
-            .then_with(|| (&a.names, &a.components).cmp(&(&b.names, &b.components)))
-    });
-    out
-}
-
-/// Text in natural order: a run of digits compares by its value (PN-2 before PN-10, however long
-/// the run), anything else byte by byte; text that compares equal so (PN-040 and PN-40) is
-/// ordered byte by byte, so different text is never equal.
-fn natural(a: &str, b: &str) -> Ordering {
-    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
-    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
-    loop {
-        match (x.first(), y.first()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
-                let (dx, dy) = (digits(x), digits(y));
-                let (nx, rest_x) = x.split_at_checked(dx).unwrap_or((x, &[]));
-                let (ny, rest_y) = y.split_at_checked(dy).unwrap_or((y, &[]));
-                // The value: without leading zeros, a longer run is larger.
-                let value = |n: &[u8]| -> Vec<u8> { n.iter().skip_while(|c| **c == b'0').copied().collect() };
-                let (vx, vy) = (value(nx), value(ny));
-                let order = vx.len().cmp(&vy.len()).then_with(|| vx.cmp(&vy));
-                if order != Ordering::Equal {
-                    return order;
-                }
-                (x, y) = (rest_x, rest_y);
-            }
-            (Some(p), Some(q)) if p != q => return p.cmp(q),
-            _ => {
-                x = x.get(1..).unwrap_or_default();
-                y = y.get(1..).unwrap_or_default();
-            }
-        }
-    }
-}
-
-/// Whether two texts say the same, but for case and surrounding spaces.
-fn same_text(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
-}
-
-/// A CSV field, always quoted.
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-/// A CSV data field: quoted, and after a `'` when it starts like a spreadsheet formula (`=`, `+`,
-/// `-`, `@`, a tab or a carriage return), so a spreadsheet shows the text instead of working it out.
-fn cell(s: &str) -> String {
-    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { quote(&format!("'{s}")) } else { quote(s) }
-}
-
-/// The CSV's columns, today's six first so readers that go by position still find them, then
-/// `prop:<name>` per free property.
-const CSV_COLUMNS: [&str; 19] = [
-    "item",
-    "part_number",
-    "description",
-    "revision",
-    "count",
-    "definition",
-    "unit",
-    "make_or_buy",
-    "process",
-    "material",
-    "grade_source",
-    "material_status",
-    "thickness_mm",
-    "finish",
-    "mass_g",
-    "mass_status",
-    "bom_type",
-    "conflict",
-    "files",
-];
-
-/// A JSON value as one CSV field: text as it is, null as nothing, a list `; ` between its items.
-fn field_text(v: &Value) -> String {
-    match v {
-        Value::String(t) => t.clone(),
-        Value::Null => String::new(),
-        Value::Array(items) => items.iter().map(field_text).collect::<Vec<_>>().join("; "),
-        v => v.to_string(),
-    }
-}
-
-/// The bill of materials as CSV: a UTF-8 byte order mark (so a spreadsheet reads the text as
-/// UTF-8), [`CSV_COLUMNS`], then a `prop:<name>` column per free property by name; every field
-/// quoted, a data field that starts like a formula after a `'` ([`cell`]), lines ending in LF.
-/// `conflict` names, for a line (a row, or a part in a row's kit) whose part number other parts
-/// use too, the other lines with that number (`; ` between them).
-fn csv(rows: &[Value], conflicts: &[BomConflict]) -> String {
-    let properties: BTreeSet<&str> = rows.iter().filter_map(|r| r["properties"].as_object()).flat_map(|p| p.keys()).map(String::as_str).collect();
-    let mut out = String::from('\u{feff}');
-    let header: Vec<String> = CSV_COLUMNS.into_iter().map(quote).chain(properties.iter().map(|p| quote(&format!("prop:{p}")))).collect();
-    out.push_str(&header.join(","));
-    out.push('\n');
-    let lines: Vec<&Value> = rows.iter().flat_map(|r| std::iter::once(r).chain(r["children"].as_array().into_iter().flatten())).collect();
-    // Each line of a conflict, by its item as text (`2`, `2.1`): every line with the number is one.
-    let mut others: BTreeMap<String, String> = BTreeMap::new();
-    for c in conflicts {
-        let items: Vec<String> = lines.iter().filter(|l| l["part_number"] == c.part_number.as_str()).map(|l| field_text(&l["item"])).collect();
-        for item in &items {
-            let rest: Vec<&str> = items.iter().filter(|i| *i != item).map(String::as_str).collect();
-            others.insert(item.clone(), rest.join("; "));
-        }
-    }
-    for r in lines {
-        let mut fields: Vec<String> = Vec::with_capacity(CSV_COLUMNS.len() + properties.len());
-        for c in CSV_COLUMNS {
-            fields.push(match c {
-                "conflict" => cell(others.get(&field_text(&r["item"])).map_or("", String::as_str)),
-                c => cell(&field_text(&r[c])),
+    match row.quantity {
+        Quantity::Count => {}
+        Quantity::Pieces(n) => (v["quantity"], v["quantity_unit"]) = (json!(n), json!("pieces")),
+        Quantity::Length(mm) => (v["quantity"], v["quantity_unit"]) = (json!(mm), json!("mm")),
+        Quantity::Unknown(why) => {
+            v["quantity"] = Value::Null;
+            v["quantity_unknown"] = json!(match why {
+                Uncounted::Mixed => "mixed",
+                Uncounted::Invalid => "invalid",
             });
         }
-        fields.extend(properties.iter().map(|p| cell(&field_text(&r["properties"][*p]))));
-        out.push_str(&fields.join(","));
+    }
+    for (flag, on) in [("provisional", numbered && row.provisional), ("locked", row.locked), ("duplicate", row.duplicate)] {
+        if on {
+            v[flag] = json!(true);
+        }
+    }
+    if !row.statics.is_empty() {
+        v["static"] = json!(row.statics.iter().map(|s| s.key()).collect::<Vec<_>>());
+    }
+    if nested && !row.children.is_empty() {
+        let mut under = item.to_vec();
+        under.push(0);
+        v["children"] = row
+            .children
+            .iter()
+            .map(|c| {
+                if let Some(last) = under.last_mut() {
+                    *last = c.item;
+                }
+                row_json(c, &under, mass, numbered, true)
+            })
+            .collect();
+    }
+    v
+}
+
+/// The bill of materials as CSV: fixed columns, every field quoted, and a field a spreadsheet
+/// would run as a formula written as text; each row followed by the rows listed under it. A column
+/// added later goes at the end, so the others keep their places. With `mass`, `mass_g` ends each
+/// row: the row's mass in grams in the text JSON writes, empty where JSON has null.
+fn csv(list: &Bom, mass: bool) -> String {
+    let quote = solidcraft_doc::csv::quoted;
+    let mut out = ["item", "part_number", "description", "revision", "count", "definition", "material", "quantity", "finish"].map(quote).join(",");
+    if mass {
+        out.push(',');
+        out.push_str(&quote("mass_g"));
+    }
+    out.push('\n');
+    for (item, r) in list.rows_deep() {
+        let (item, count, definition, material) = (bom::item_text(&item), r.count.to_string(), r.names.join("; "), r.materials.join("; "));
+        let quantity = match r.quantity {
+            Quantity::Pieces(n) => n.to_string(),
+            Quantity::Length(mm) => format!("{mm} mm"),
+            Quantity::Count | Quantity::Unknown(_) => String::new(),
+        };
+        let fields: [&str; 9] = [&item, &r.part_number, &r.description, &r.revision, &count, &definition, &material, &quantity, &r.finish];
+        out.push_str(&fields.map(quote).join(","));
+        if mass {
+            // The text JSON writes for the same mass (`1290.0`, `1.29e-9`), so both files agree.
+            let text = match grams(r.mass) {
+                number @ Value::Number(_) => serde_json::to_string(&number).unwrap_or_default(),
+                _ => String::new(),
+            };
+            out.push(',');
+            out.push_str(&quote(&text));
+        }
         out.push('\n');
     }
     out
 }
 
-/// A part in a row's kit (`group_children`), as [`conflicts`] compares it with the rows.
-struct KitPart {
-    /// Its row's item.
-    row: usize,
-    /// Its own, such as `2.1`.
-    item: String,
-    part_number: String,
-    bom_type: BomType,
-    components: Vec<u64>,
-}
-
-/// The part numbers among `rows` and the parts in their kits (`kit_parts`) that name more than one
-/// thing: different parts share it (by the parts `same` found), or one part is a row or a kit's
-/// part of different bill of materials types, or on rows of different kits (`kits`, each row's).
-/// Each with its rows, its kits' parts, their definitions and what differs.
-fn conflicts(
-    parts: &mut Parts<'_>,
-    rows: &[BomRow],
-    kits: &[String],
-    kit_parts: &[KitPart],
-    same: &BTreeMap<u64, u64>,
-    cmd: &str,
-) -> Result<Vec<BomConflict>> {
-    /// A row, or a part in a row's kit: its row, its own item (a kit's part), its definitions, its
-    /// bill of materials type and, for a row, its kit.
-    struct Line<'a> {
-        row: usize,
-        child: Option<&'a str>,
-        components: &'a [u64],
-        bom_type: &'a str,
-        kit: Option<&'a str>,
-    }
-    let mut by_number: BTreeMap<&str, Vec<Line<'_>>> = BTreeMap::new();
-    for (row, kit) in rows.iter().zip(kits).filter(|(r, _)| !r.part_number.is_empty()) {
-        let line = Line { row: row.item, child: None, components: &row.components, bom_type: row.bom_type.as_str(), kit: Some(kit.as_str()) };
-        by_number.entry(row.part_number.as_str()).or_default().push(line);
-    }
-    for k in kit_parts.iter().filter(|k| !k.part_number.is_empty()) {
-        let line = Line { row: k.row, child: Some(k.item.as_str()), components: &k.components, bom_type: k.bom_type.as_str(), kit: None };
-        by_number.entry(k.part_number.as_str()).or_default().push(line);
-    }
-    // The part a definition is, by the definition that stands for it.
-    let part = |c: &u64| same.get(c).copied().unwrap_or(*c);
-    // The numbers to compare, each with its lines, definitions, types and the definitions to
-    // compare, so that the pairs are counted before any is compared.
-    let mut numbers = Vec::new();
-    for (number, shared) in by_number {
-        // Each definition once, in the order of its lines.
-        let mut listed: HashSet<u64> = HashSet::new();
-        let components: Vec<u64> = shared.iter().flat_map(|l| l.components.iter().copied()).filter(|c| listed.insert(*c)).collect();
-        let named: BTreeSet<u64> = components.iter().map(part).collect();
-        let types: BTreeSet<&str> = shared.iter().map(|l| l.bom_type).collect();
-        let kits: BTreeSet<&str> = shared.iter().filter_map(|l| l.kit).collect();
-        if named.len() < 2 && types.len() < 2 && kits.len() < 2 {
-            continue;
-        }
-        // Each line by its first definition (a line's definitions are one part), once per part,
-        // type and kit: lines alike in all three add nothing to compare. For one part on two
-        // lines, only what tells them apart.
-        let mut seen: BTreeSet<(u64, &str, Option<&str>)> = BTreeSet::new();
-        let mut firsts: Vec<u64> =
-            shared.iter().filter_map(|l| l.components.first().filter(|c| seen.insert((part(c), l.bom_type, l.kit))).copied()).collect();
-        firsts.sort_unstable();
-        firsts.dedup();
-        numbers.push((number, shared, components, types, firsts));
-    }
-    // A window watching the bill of materials (as Properties is watched) sees how far the
-    // comparing is, and stops it every few hundred pairs.
-    let watch = solidcraft_kernel::watch::current();
-    let total: usize = numbers.iter().map(|n| n.4.len() * n.4.len().saturating_sub(1) / 2).sum();
-    let look = |done: usize| -> Result<()> {
-        if let Some(w) = &watch {
-            if w.cancelled() {
-                return Err(bad(cmd, "cancelled"));
-            }
-            w.progress("bom_conflicts", done, total);
-        }
-        Ok(())
-    };
-    let mut done = 0;
-    let mut out = Vec::new();
-    for (number, shared, components, types, firsts) in numbers {
-        // `bom_type` is here because one part number on two rows is never silent: a part bought on
-        // one row and made on another, or kits whose contents differ in type, are a conflict too;
-        // kits whose contents are called otherwise differ in `contents`, in shape in `geometry`.
-        let order = ["description", "revision", "material", "finish", "process", "mass", "properties", "contents", "geometry", "bom_type"];
-        let mut found: Vec<&'static str> = Vec::new();
-        for (i, a) in firsts.iter().enumerate() {
-            for b in firsts.iter().skip(i + 1) {
-                if done % PAIRS_PER_LOOK == 0 {
-                    look(done)?;
-                }
-                done += 1;
-                for field in parts.differs(*a, *b, part(a) == part(b)) {
-                    if !found.contains(&field) {
-                        found.push(field);
-                    }
-                }
-            }
-        }
-        // Nothing compared tells them apart (kits that differ only in parts without bodies): what
-        // splits them still differs, never a conflict that names nothing.
-        if found.is_empty() {
-            found.push(if types.len() > 1 { "bom_type" } else { "contents" });
-        }
-        let differs: Vec<String> = order.iter().filter(|f| found.contains(f)).map(|f| f.to_string()).collect();
-        let mut rows: Vec<usize> = shared.iter().map(|l| l.row).collect();
-        rows.sort_unstable();
-        rows.dedup();
-        let mut items: HashSet<&str> = HashSet::new();
-        let children: Vec<String> = shared.iter().filter_map(|l| l.child).filter(|c| items.insert(*c)).map(str::to_string).collect();
-        out.push(BomConflict { part_number: number.to_string(), rows, children, components, differs });
-    }
-    look(done)?;
-    // In the order of their first rows.
-    out.sort_by_key(|c| c.rows.first().copied().unwrap_or_default());
-    Ok(out)
-}
-
-/// Pairs compared between two looks at the watch over a bill of materials ([`conflicts`]).
-const PAIRS_PER_LOOK: usize = 256;
-
-/// The kits' parts without a part number, each by the definition that stands for its part, in the
-/// kits that copies could make one: those of rows that would otherwise be one (one part number,
-/// part and type) yet hold different definitions. Elsewhere such a part stands for itself, so a
-/// kit alone is never compared part by part.
-fn alike(parts: &mut Parts<'_>, ix: &Index, kits: &BTreeMap<u64, BTreeMap<u64, u64>>, same: &BTreeMap<u64, u64>) -> BTreeMap<u64, u64> {
-    let s = parts.s;
-    let mut rows: BTreeMap<(String, u64, BomType), Vec<&BTreeMap<u64, u64>>> = BTreeMap::new();
-    for (id, kit) in kits {
-        if let Some(pn) = part_number(s, *id) {
-            rows.entry((pn, same.get(id).copied().unwrap_or(*id), ix.bom_type(*id))).or_default().push(kit);
-        }
-    }
-    let itself = BTreeMap::new();
-    let mut loose: Vec<u64> = Vec::new();
-    for kits in rows.values().filter(|k| k.len() > 1) {
-        let keys: BTreeSet<String> = kits.iter().map(|k| kit_key(s, ix, k, same, &itself)).collect();
-        if keys.len() > 1 {
-            loose.extend(kits.iter().flat_map(|k| k.keys().copied()).filter(|id| part_number(s, *id).is_none()));
-        }
-    }
-    parts.classes(loose)
-}
-
-/// Refuses to go on when a window that watches this bill of materials (as Properties watches its
-/// measuring) no longer wants it.
-fn stopped(cmd: &str) -> Result<()> {
-    if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) { Err(bad(cmd, "cancelled")) } else { Ok(()) }
-}
-
 fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.bom";
-    let root = if p.get("component").is_some_and(|v| !v.is_null()) { component_id(s, p, cmd)? } else { 0 };
-    let o = options(p, cmd)?;
-    let ix = Index::new(s);
-    let mut counts = counts(&ix, root, o.levels, o.fold, Walk::Listed, cmd)?;
-    // The design's own bodies are a part too: one row, from the design's properties (#20).
-    if root == 0 && ix.owners.contains(&0) {
-        counts.insert(0, 1);
-    }
-    // Folding: what one of each numbered part holds, as parts at any depth. Inseparable parts
-    // list only purchased descendants; purchased parts keep all their contents out of the list.
-    let mut kits: BTreeMap<u64, BTreeMap<u64, u64>> = BTreeMap::new();
-    if o.fold {
-        for id in counts.keys().filter(|id| ix.numbered.contains(id)) {
-            let walk = match ix.bom_type(*id) {
-                BomType::Normal => Walk::Listed,
-                BomType::Inseparable => Walk::Purchased,
-                _ => continue,
-            };
-            let kit = self::counts(&ix, *id, Levels::Flat, false, walk, cmd)?;
-            if !kit.is_empty() {
-                kits.insert(*id, kit);
+    let request = request(s, p, cmd)?;
+    let state = s.model.state();
+    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let rows = rows_json(&list, request.view, request.mass);
+    let mut out = Map::new();
+    out.insert("component".into(), json!(request.source));
+    out.insert("levels".into(), json!(request.view.as_str()));
+    out.insert("group_by".into(), json!([request.group.as_str()]));
+    out.insert("group_children".into(), json!(request.fold));
+    out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
+    out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
+    out.insert("mass".into(), json!(request.mass));
+    if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
+        // Only warn for linked parts in this view. A list of another component may have none.
+        let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
+        let mut warnings = Vec::new();
+        for component in &s.doc.components {
+            let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
+            if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
+                warnings.push(format!(
+                    "Suppressed parts were not recorded for the linked design `{}`. This list may count them. Run Update Links to read the design again.",
+                    component.name
+                ));
             }
         }
-    }
-    stopped(cmd)?;
-    let mut parts = Parts::new(s, &ix);
-    // One part wherever it is: the rows' definitions and their kits' parts with a part number, each
-    // by the definition that stands for its part.
-    let same = parts.identify(counts.keys().copied().chain(kits.values().flat_map(|k| k.keys().copied())));
-    stopped(cmd)?;
-    let alike = alike(&mut parts, &ix, &kits, &same);
-    stopped(cmd)?;
-    let mut total: u64 = 0;
-    let found_rows = rows(s, &ix, &counts, o.group, &kits, &same, &alike);
-    let mut rows: Vec<BomRow> = Vec::with_capacity(found_rows.len());
-    let mut kit_keys: Vec<String> = Vec::with_capacity(found_rows.len());
-    let mut kit_parts: Vec<KitPart> = Vec::new();
-    // Each problem once, with every row it concerns, in the order of its code (and the bodies it
-    // names so far).
-    let mut found: BTreeMap<BomWarningCode, (BomWarning, HashSet<String>)> = BTreeMap::new();
-    for (i, r) in found_rows.into_iter().enumerate() {
-        stopped(cmd)?;
-        let item = i + 1;
-        total += r.count;
-        kit_keys.push(kit_key(s, &ix, &r.kit, &same, &alike));
-        let children = if r.kit.is_empty() {
-            None
-        } else {
-            let kit = self::rows(s, &ix, &r.kit, Group::PartNumber, &BTreeMap::new(), &same, &alike);
-            let mut children = Vec::with_capacity(kit.len());
-            for (j, c) in kit.into_iter().enumerate() {
-                let count = c.count.saturating_mul(r.count);
-                total += count;
-                let child = format!("{item}.{}", j + 1);
-                kit_parts.push(KitPart {
-                    row: item,
-                    item: child.clone(),
-                    part_number: c.part_number.clone(),
-                    bom_type: c.bom_type,
-                    components: c.components.clone(),
-                });
-                children.push(BomChild {
-                    item: child,
-                    make_or_buy: make_or_buy(s, c.bom_type, &c.components),
-                    part_number: c.part_number,
-                    description: c.description,
-                    revision: c.revision,
-                    bom_type: c.bom_type.as_str().to_string(),
-                    each: c.count,
-                    count,
-                    definition: c.names.join("; "),
-                    unit: UNIT.to_string(),
-                });
-            }
-            Some(children)
-        };
-        let made = parts.made(&ix, o, &r.components, cmd)?;
-        let make_or_buy = make_or_buy(s, r.bom_type, &r.components);
-        let mut note = |code: BomWarningCode, bodies: Vec<String>| {
-            let (w, named) = found
-                .entry(code)
-                .or_insert_with(|| (BomWarning { code, rows: Vec::new(), components: Vec::new(), bodies: Vec::new() }, HashSet::new()));
-            w.rows.push(item);
-            w.components.extend(&r.components);
-            for b in bodies {
-                if named.insert(b.clone()) {
-                    w.bodies.push(b);
-                }
-            }
-        };
-        let material = made.material();
-        let material_status = made.material_status();
-        match material_status {
-            MaterialStatus::NoMaterial => note(BomWarningCode::MaterialNone, made.names(|b| b.material.is_none())),
-            MaterialStatus::Generic => note(BomWarningCode::MaterialGeneric, made.names(|b| b.material.is_some())),
-            MaterialStatus::Mixed => note(BomWarningCode::MaterialMixed, made.names(|b| b.material.is_none())),
-            MaterialStatus::NotApplicable => {}
-        }
-        // A free property's value, when it has one.
-        let free = |key: &str| r.properties.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
-        // The free property `material` names what the part should be made of: its bodies must be.
-        if let Some(named) = free("material")
-            && !same_text(named, &material)
-        {
-            note(BomWarningCode::MaterialPropertyMismatch, made.names(|b| b.material.as_deref().is_none_or(|m| !same_text(m, named))));
-        }
-        // The part property counts; a free property of that name fills it when it is empty.
-        let [finish, process] = [
-            (&r.finish, FINISH, BomWarningCode::FinishMissing, BomWarningCode::FinishPropertyMismatch),
-            (&r.process, PROCESS, BomWarningCode::ProcessMissing, BomWarningCode::ProcessPropertyMismatch),
-        ]
-        .map(|(fixed, key, missing, mismatch)| {
-            let loose = free(key);
-            let value = if fixed.trim().is_empty() { loose.unwrap_or_default().to_string() } else { fixed.clone() };
-            if make_or_buy == MakeOrBuy::Make && value.trim().is_empty() {
-                note(missing, Vec::new());
-            }
-            if !fixed.trim().is_empty() && loose.is_some_and(|f| !same_text(f, fixed)) {
-                note(mismatch, Vec::new());
-            }
-            value
-        });
-        match made.status {
-            MassStatus::Unknown => note(BomWarningCode::MassUnknown, made.names(|b| b.status == MassStatus::Unknown)),
-            MassStatus::Assumed => note(BomWarningCode::MassAssumed, made.names(|b| b.status == MassStatus::Assumed)),
-            MassStatus::Measured | MassStatus::NotApplicable => {}
-        }
-        rows.push(BomRow {
-            item,
-            part_number: r.part_number,
-            description: r.description,
-            revision: r.revision,
-            count: r.count,
-            definition: r.names.join("; "),
-            unit: UNIT.to_string(),
-            make_or_buy,
-            process,
-            material,
-            grade_source: String::new(),
-            material_status,
-            thickness_mm: made.thickness(),
-            finish,
-            mass_g: made.mass,
-            mass_status: made.status,
-            bom_type: r.bom_type.as_str().to_string(),
-            files: Vec::new(),
-            components: r.components,
-            properties: r.properties,
-            children,
-        });
-    }
-    stopped(cmd)?;
-    // The kits' parts are compared with each other and with the rows.
-    let conflicts = conflicts(&mut parts, &rows, &kit_keys, &kit_parts, &same, cmd)?;
-    stopped(cmd)?;
-    let mut warnings: Vec<BomWarning> = conflicts
-        .iter()
-        .map(|c| BomWarning { code: BomWarningCode::PartNumberConflict, rows: c.rows.clone(), components: c.components.clone(), bodies: Vec::new() })
-        .collect();
-    warnings.extend(found.into_values().map(|(w, _)| w));
-    // Each row's mass times its count: a total only when every row's mass is known.
-    let (mut known, mut unknown_mass_rows) = (0.0, Vec::new());
-    for row in &rows {
-        if row.mass_status == MassStatus::Unknown {
-            unknown_mass_rows.push(row.item);
-        } else if let Some(mass) = row.mass_g {
-            known += mass * row.count as f64;
+        if !warnings.is_empty() {
+            out.insert("warnings".into(), json!(warnings));
         }
     }
-    if !known.is_finite() {
-        return Err(bad(cmd, "the total mass exceeds the supported numeric range"));
-    }
-    let mut out = Bom {
-        component: root,
-        levels: if o.levels == Levels::Top { "top" } else { "flat" }.to_string(),
-        group_by: vec![if o.group == Group::Definition { "definition" } else { "part_number" }.to_string()],
-        group_children: o.fold,
-        path: None,
-        format: None,
-        rows,
-        total_occurrences: total,
-        total_mass_g: unknown_mass_rows.is_empty().then_some(known),
-        known_mass_g: known,
-        unknown_mass_rows,
-        conflicts,
-        warnings,
-        param_warnings: Vec::new(),
-    };
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
             Some(f) => f,
@@ -1517,30 +551,153 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             None if path.to_ascii_lowercase().ends_with(".csv") => "csv".into(),
             None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
         };
-        let rows = out.rows.iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<Value>>>()?;
         let text = match format.as_str() {
-            "csv" => csv(&rows, &out.conflicts),
-            "json" => serde_json::to_string_pretty(&json!({"rows": rows, "total_occurrences": total, "total_mass_g": out.total_mass_g,
-                "known_mass_g": out.known_mass_g, "unknown_mass_rows": out.unknown_mass_rows, "conflicts": out.conflicts,
-                "warnings": out.warnings}))
-            .map_err(|e| bad(cmd, e.to_string()))?,
+            "csv" => csv(&list, request.mass),
+            "json" => {
+                let mut file = json!({"rows": rows, "total_occurrences": list.total.occurrences});
+                if request.mass {
+                    file["total_mass_g"] = grams(list.total.mass);
+                }
+                serde_json::to_string_pretty(&file).map_err(|e| bad(cmd, e.to_string()))?
+            }
             other => return Err(bad(cmd, format!("unknown format `{other}` (csv or json)"))),
         };
-        stopped(cmd)?;
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-        out.path = Some(path.to_string());
-        out.format = Some(format);
+        out.insert("path".into(), json!(path));
+        out.insert("format".into(), json!(format));
     }
-    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+    out.insert("rows".into(), Value::Array(rows));
+    out.insert("total_occurrences".into(), json!(list.total.occurrences));
+    if request.mass {
+        out.insert("total_mass_g".into(), grams(list.total.mass));
+    }
+    out.insert("numbered".into(), json!(list.numbered));
+    Ok(Value::Object(out))
 }
 
-/// Every row counts pieces.
-const UNIT: &str = "EA";
+/// A whole number from 1 to [`MAX_ITEM`] (`default` when not given).
+fn item_number(p: &Value, k: &str, default: Option<u32>, cmd: &str) -> Result<Option<u32>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=MAX_ITEM).contains(n))
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("`{k}` is a whole number from 1 to {MAX_ITEM}"))),
+    }
+}
 
-/// `buy` for a purchased row or one of library standard parts only, else `make`.
-fn make_or_buy(s: &Session, bom_type: BomType, components: &[u64]) -> MakeOrBuy {
-    let standard = !components.is_empty() && components.iter().all(|c| s.doc.parts.contains_key(c));
-    if bom_type == BomType::Purchased || standard { MakeOrBuy::Buy } else { MakeOrBuy::Make }
+/// The view numbered as `how` says, its numbers saved (only a real change touches the design), and
+/// the view as `assembly.bom` gives it.
+fn save_numbers(s: &mut Session, numbers: ItemNumbers) {
+    let saved = &mut s.doc_mut().assembly.item_numbers;
+    match saved.iter_mut().find(|n| n.source == numbers.source && n.view == numbers.view) {
+        Some(old) => *old = numbers,
+        None => saved.push(numbers),
+    }
+}
+
+/// Saves the numbers a view shows, if it hasn't any saved: what placing it on a sheet does, so what
+/// is printed doesn't move. Its rows' positions are the numbers an unnumbered view shows.
+pub(super) fn keep_shown_numbers(s: &mut Session, request: &Request) -> solidcraft_doc::Result<()> {
+    if s.doc.assembly.item_numbers.iter().any(|n| n.source == request.source && n.view == request.view) {
+        return Ok(());
+    }
+    let state = s.model.state();
+    let how = Numbering::Renumber { start: 1, step: 1, order: Order::List };
+    if let Some(numbers) = bom::number(&mut Tree::new(&s.doc, &state), request, how)? {
+        save_numbers(s, numbers);
+    }
+    Ok(())
+}
+
+fn renumbered(s: &mut Session, p: &Value, how: Numbering, cmd: &str) -> Result<(Value, Bom)> {
+    let request = request(s, p, cmd)?;
+    renumber_view(s, &request, how, cmd)
+}
+
+/// The view `request` lists numbered as `how` says, its numbers saved (only a real change touches
+/// the design), and the view as `assembly.bom` lists it: what `assembly.bom.renumber`,
+/// `assembly.bom.item.set` and `drawing.parts_list.renumber` do.
+pub(super) fn renumber_view(s: &mut Session, request: &Request, how: Numbering, cmd: &str) -> Result<(Value, Bom)> {
+    let request = Request { mass: false, ..*request };
+    let state = s.model.state();
+    let numbers = bom::number(&mut Tree::new(&s.doc, &state), &request, how).map_err(|e| bad(cmd, e.to_string()))?;
+    if let Some(numbers) = numbers {
+        save_numbers(s, numbers);
+        // Numbered on purpose: a drawing step's undo puts it back, even to no numbers at all.
+        s.numbered_views.push((request.source, request.view));
+    }
+    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let reply = json!({"component": request.source, "levels": request.view.as_str(), "numbered": list.numbered,
+        "rows": rows_json(&list, request.view, false), "total_occurrences": list.total.occurrences});
+    Ok((reply, list))
+}
+
+/// A renumber as `p`'s `start`, `step` and `order` ask for it, `order` being `default` when not
+/// given: the parameters `assembly.bom.renumber` and `drawing.parts_list.renumber` share.
+pub(super) fn renumbering(p: &Value, default: Order, cmd: &str) -> Result<Numbering> {
+    let start = item_number(p, "start", Some(1), cmd)?.unwrap_or(1);
+    let step = item_number(p, "step", Some(1), cmd)?.unwrap_or(1);
+    let order = match p.get("order") {
+        None | Some(Value::Null) => default,
+        Some(Value::String(o)) if o == "list" => Order::List,
+        Some(Value::String(o)) if o == "item" => Order::Item,
+        Some(_) => return Err(bad(cmd, "`order` is list or item")),
+    };
+    Ok(Numbering::Renumber { start, step, order })
+}
+
+fn renumber(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "assembly.bom.renumber";
+    let how = renumbering(p, Order::List, cmd)?;
+    Ok(renumbered(s, p, how, cmd)?.0)
+}
+
+fn item_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "assembly.bom.item.set";
+    let shown = || bad(cmd, "`row` is the row's item as the view shows it: \"3\", or \"1.2\" under row 1");
+    let row: Vec<u32> = match p.get("row") {
+        Some(Value::Number(n)) => vec![n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(shown)?],
+        Some(Value::String(text)) if text.len() <= 1024 => {
+            text.split('.').map(|n| n.trim().parse::<u32>().map_err(|_| shown())).collect::<Result<_>>()?
+        }
+        _ => return Err(shown()),
+    };
+    let item = item_number(p, "item", None, cmd)?;
+    let locked = match p.get("locked") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`locked` is true or false")),
+    };
+    if item.is_none() && locked.is_none() {
+        return Err(bad(cmd, "give `item`, `locked` or both"));
+    }
+    let (mut reply, list) = renumbered(s, p, Numbering::Set { row: row.clone(), item, locked }, cmd)?;
+    // The rows listed with it: under the row above it (the top level for a row of its own).
+    let above = row.split_last().map_or(&[][..], |(_, above)| above);
+    let mut level: &[Row] = &list.rows;
+    for &i in above {
+        level = level.iter().find(|r| r.item == i).map_or(&[][..], |r| r.children.as_slice());
+    }
+    let mut duplicates: Vec<u32> = level.iter().filter(|r| r.duplicate).map(|r| r.item).collect();
+    duplicates.dedup();
+    reply["duplicates"] = json!(duplicates);
+    Ok(reply)
+}
+
+/// After a change, each numbered view's new rows get their numbers in the design ([`bom::record`]),
+/// so they are saved in the change's undo step. A design with no view numbered lists nothing.
+/// Whether the design changed.
+pub(crate) fn record_item_numbers(s: &mut Session) -> bool {
+    if s.doc.assembly.item_numbers.is_empty() {
+        return false;
+    }
+    let state = s.model.state();
+    let Some(numbers) = bom::record(&mut Tree::new(&s.doc, &state)) else { return false };
+    s.doc_mut().assembly.item_numbers = numbers;
+    true
 }
 
 #[cfg(test)]
