@@ -40,3 +40,10 @@ filter = """
 ))
 """
 priority = 99
+
+# A bound on a thread's CPU time, which the hosted Linux runner misses when its other cores are
+# busy (2.3 s against 2 s in run 51156128506). Alone on the machine it is not slowed by its
+# neighbours. The bound itself is upstream's and is not changed.
+[[profile.ci.overrides]]
+filter = "package(solidcraft-engine) & test(=cmd::motion::tests::a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second)"
+threads-required = "num-cpus"

@@ -114,6 +114,20 @@ jobs:
             "$WORK_DIR/tests.tar.zst" > "$WORK_DIR/tests.tar.zst.sha256"
           ls -l "$WORK_DIR/tests.tar.zst"
           df -h "$CARGO_TARGET_DIR" || true
+      - name: Keep what the build scripts staged
+        run: |
+          # cargo-nextest archives a build script's OUT_DIR one level deep, and the crates' build
+          # scripts stage their inputs below that (out/package-inputs/...). Three engine tests read
+          # a staged font by the path the compiler gave them, so the staged folders go to the
+          # shards beside the archive. A build that cannot make this file still gives its archive.
+          set +e
+          set -uo pipefail
+          if cd "$CARGO_TARGET_DIR" && tar -cf package-inputs.tar ci/build/*/out/package-inputs && mv package-inputs.tar "$WORK_DIR/package-inputs.tar"; then
+            ls -l "$WORK_DIR/package-inputs.tar"
+          else
+            echo "::warning::the staged package inputs were not kept: the tests that read them by path will fail"
+            rm -f package-inputs.tar
+          fi
       - name: List every test in the archive
         run: |
           set -euo pipefail
@@ -138,6 +152,7 @@ jobs:
             ${{ env.WORK_DIR }}/tests.tar.zst
             ${{ env.WORK_DIR }}/tests.tar.zst.sha256
             ${{ env.WORK_DIR }}/tests-list.json
+            ${{ env.WORK_DIR }}/package-inputs.tar
             ${{ env.WORK_DIR }}/*.log
 
   test:
@@ -222,7 +237,15 @@ jobs:
           fi
           # Unpacked below the root, the tests' target directory is where the build job had it
           # ($ROOT_DIR/target), so a path a build script gave a test at compile time (OUT_DIR)
-          # still names a file here.
+          # still names a file here. The archive holds an OUT_DIR one level deep: what the build
+          # scripts staged below that comes from the build job's package-inputs.tar.
+          if [ -f "$WORK_DIR/package-inputs.tar" ]; then
+            mkdir -p "$ROOT_DIR/target"
+            cp "$WORK_DIR/package-inputs.tar" "$ROOT_DIR/target/package-inputs.tar"
+            ( cd "$ROOT_DIR/target" && tar -xf package-inputs.tar && rm -f package-inputs.tar ) || echo "::warning::the staged package inputs did not unpack"
+          else
+            echo "::warning::no staged package inputs came with the archive"
+          fi
           cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --extract-to "$ROOT_DIR" --extract-overwrite \
             --workspace-remap "$GITHUB_WORKSPACE" \
             --profile ci --no-fail-fast --partition "count:$SHARD/$SHARDS" 2>&1 | tee "$WORK_DIR/shard.log"
