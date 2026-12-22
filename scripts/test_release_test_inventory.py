@@ -53,8 +53,8 @@ class ReleaseTestInventoryTests(unittest.TestCase):
                     inventory.check_scope(self.env | {key: value}, self.control)
 
     def test_source_exact_pin_is_required(self):
-        pin = ("02b4f5166895589d9044d491fc6679d352a60ac9",
-               "c941eb69e2d29f4df23c9f6e63a5996aa7289f4b",
+        pin = ("a8afbe1e4edaeecb3e6331c102b0e58996a3737a",
+               "05dda9e73b4cab6fb45feba8b3f1246df496e6b1",
                "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1")
         inventory.check_source(*pin, "")
         for i, value in enumerate(pin):
