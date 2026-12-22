@@ -246,11 +246,17 @@ jobs:
           else
             echo "::warning::no staged package inputs came with the archive"
           fi
+          # The output goes to a file and is printed when nextest has ended, not through a pipe. A
+          # test that leaves a process behind (nextest calls it leaky) leaves the pipe open too, and
+          # the step then waits for that process: a Windows shard whose tests had ended after 18
+          # minutes waited four hours more (run 51087752503, the engine's
+          # cmd::drawing::tests::hostile_drawing_params_never_panic). Nothing waits on a file.
           cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --extract-to "$ROOT_DIR" --extract-overwrite \
             --workspace-remap "$GITHUB_WORKSPACE" \
-            --profile ci --no-fail-fast --partition "count:$SHARD/$SHARDS" 2>&1 | tee "$WORK_DIR/shard.log"
-          status=${PIPESTATUS[0]}
-          echo "nextest exit $status" | tee -a "$WORK_DIR/shard.log"
+            --profile ci --no-fail-fast --partition "count:$SHARD/$SHARDS" < /dev/null > "$WORK_DIR/shard.log" 2>&1
+          status=$?
+          echo "nextest exit $status" >> "$WORK_DIR/shard.log"
+          cat "$WORK_DIR/shard.log"
           mkdir -p "$WORK_DIR/report"
           cp target/nextest/ci/junit.xml "$WORK_DIR/report/junit.xml" || { echo "::error::no JUnit report"; exit 1; }
           # 0: every test passed. 100: some failed, which the judge compares with the ledger.

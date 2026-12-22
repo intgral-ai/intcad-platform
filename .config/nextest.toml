@@ -47,3 +47,10 @@ priority = 99
 [[profile.ci.overrides]]
 filter = "package(solidcraft-engine) & test(=cmd::motion::tests::a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second)"
 threads-required = "num-cpus"
+
+# It passes only when a helper thread takes one of twelve decodes within fifty tries, which the
+# hosted Windows runner did not manage with its other cores busy (failed in run 51087752503,
+# passed in run 51156128506). Alone on the machine its helpers have cores to run on.
+[[profile.ci.overrides]]
+filter = "package(solidcraft-kernel-solidcore) & test(=step_in::tests::kept_decode_on_threads::a_kept_import_decoded_on_threads_is_the_serial_decode_to_the_bit)"
+threads-required = "num-cpus"
