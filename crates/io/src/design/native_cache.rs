@@ -334,6 +334,47 @@ struct Manifest<'a> {
     slices: Vec<Value>,
 }
 
+/// Why the model a design file keeps was not read. Never a document error: the design opens, and
+/// its timeline is evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelCacheMiss {
+    /// The file keeps no model: saved without one, or as JSON.
+    NotSaved,
+    /// This build was made from a source tree it cannot name (no git), so it reads no model.
+    UnknownSource,
+    /// Saved in a model cache format this build does not read.
+    OtherFormat,
+    /// Computed by another evaluation source, or on another platform.
+    OtherSource,
+    /// Computed by another geometry kernel.
+    OtherKernel,
+    /// Saved for another document: the design was changed after its model was saved.
+    DocumentChanged,
+    /// Damaged, cut short or over a limit.
+    Unreadable,
+}
+
+impl ModelCacheMiss {
+    /// The miss in words, as `doc.open` reports it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            ModelCacheMiss::NotSaved => "not saved with the design",
+            ModelCacheMiss::UnknownSource => "this build's source is unknown",
+            ModelCacheMiss::OtherFormat => "saved in another cache format",
+            ModelCacheMiss::OtherSource => "built from another source",
+            ModelCacheMiss::OtherKernel => "built by another kernel",
+            ModelCacheMiss::DocumentChanged => "document changed",
+            ModelCacheMiss::Unreadable => "unreadable",
+        }
+    }
+}
+
+impl std::fmt::Display for ModelCacheMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
 /// The final state of the model a design keeps, when this build's evaluation source computed it
 /// for exactly this document. Any failure is a miss, never a document error.
 pub fn read_design_geometry(bytes: &[u8]) -> Option<std::sync::Arc<ModelState>> {
@@ -343,17 +384,35 @@ pub fn read_design_geometry(bytes: &[u8]) -> Option<std::sync::Arc<ModelState>> 
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.geometry()?.final_state().ok()
 }
 
-/// Whether `manifest` is a model cache of this build's evaluation source and kernel for `document`.
-/// The application version and commit that wrote it are not asked: another version of the same
-/// evaluation source computed the same model.
-fn current(manifest: &Value, document: &[u8]) -> bool {
+/// Why `manifest` is not a model cache of this build's evaluation source and kernel for
+/// `document`, or `None` when it is. The application version and commit that wrote it are not
+/// asked: another version of the same evaluation source computed the same model.
+fn miss(manifest: &Value, document: &[u8]) -> Option<ModelCacheMiss> {
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    is("format", FORMAT)
-        && is("producer", PRODUCER)
-        && is("evaluation", &evaluation())
-        && is("kernel", KERNEL)
-        && is("document", &digest(document))
-        && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")))
+    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+        Some(ModelCacheMiss::UnknownSource)
+    } else if !is("format", FORMAT) || !is("producer", PRODUCER) {
+        Some(ModelCacheMiss::OtherFormat)
+    } else if !is("evaluation", &evaluation()) {
+        Some(ModelCacheMiss::OtherSource)
+    } else if !is("kernel", KERNEL) {
+        Some(ModelCacheMiss::OtherKernel)
+    } else if !is("document", &digest(document)) {
+        Some(ModelCacheMiss::DocumentChanged)
+    } else {
+        None
+    }
+}
+
+/// Whether the file holds a model cache at all.
+pub(super) fn kept<R: Read + Seek>(reader: &PackageReader<R>) -> bool {
+    reader.has_part(MANIFEST)
+}
+
+/// A model cache that cannot be read is a miss, never a document error: why is logged.
+pub(super) fn unreadable(error: impl std::fmt::Display) -> ModelCacheMiss {
+    log::debug!("the saved model is unreadable: {error}");
+    ModelCacheMiss::Unreadable
 }
 
 #[cfg(test)]
@@ -369,26 +428,37 @@ pub(super) fn source_trusted(commit: &str, in_tests: bool) -> bool {
     commit != "unknown" || in_tests
 }
 
-pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
+pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> std::result::Result<SavedModel, ModelCacheMiss> {
     read_geometry(reader, document, true)
 }
 
 /// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
 /// migrations and validation and fails the open when they fail, so validating it here as well
 /// parsed and validated a large design twice (the model is dropped with the failed open).
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
+pub(super) fn read_geometry_before_document<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    document: &[u8],
+) -> std::result::Result<SavedModel, ModelCacheMiss> {
     read_geometry(reader, document, false)
 }
 
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<SavedModel> {
-    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> std::result::Result<SavedModel, ModelCacheMiss> {
+    if !kept(reader) {
+        return Err(ModelCacheMiss::NotSaved);
+    }
+    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096).map_err(unreadable)?).map_err(unreadable)?;
     if container.get("format").and_then(Value::as_str) != Some(VERSION) {
-        return Err(invalid("container version"));
+        return Err(ModelCacheMiss::OtherFormat);
     }
-    let mut manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, MAX_MANIFEST)?).map_err(invalid)?;
-    if !current(&manifest, document) {
-        return Err(invalid("model cache key"));
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, MAX_MANIFEST).map_err(unreadable)?).map_err(unreadable)?;
+    if let Some(miss) = miss(&manifest, document) {
+        return Err(miss);
     }
+    decode_model(reader, document, manifest, validate).map_err(unreadable)
+}
+
+/// The model a current manifest describes, decoded from its payload.
+fn decode_model<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], mut manifest: Value, validate: bool) -> Result<SavedModel> {
     // Validate the small parametric metadata before decoding any geometry.
     if validate {
         #[cfg(test)]
