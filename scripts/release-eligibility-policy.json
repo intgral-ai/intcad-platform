@@ -12,13 +12,13 @@
     {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir"}
   ],
   "inventoryRun": {
-    "id": 50964929731,
+    "id": 51086909404,
     "attempt": 1,
-    "controller": "6b6f0289863630698d148fd9b6287e981cd6d1f9",
+    "controller": "85d70c7e4feec1674bdc3783d901551a1f0ac732",
     "artifacts": {
-      "aarch64-apple-darwin": 17509773843,
-      "x86_64-pc-windows-msvc": 17510641348,
-      "x86_64-unknown-linux-gnu": 17509132895
+      "aarch64-apple-darwin": 17563016351,
+      "x86_64-pc-windows-msvc": 17562886131,
+      "x86_64-unknown-linux-gnu": 17560821706
     }
   },
   "dependencyContexts": {
