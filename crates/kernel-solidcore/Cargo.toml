@@ -37,9 +37,6 @@ log = { workspace = true }
 spade = { workspace = true }
 web-time = { workspace = true }
 
-# Open CASCADE behind its C ABI module, linked dynamically; only with `backend-occt`
-# (vendor/occt-capi/README.md has the licence terms).
-occt-capi = { path = "../../vendor/occt-capi", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { workspace = true }
@@ -63,7 +60,9 @@ solidcore-attempts = ["solidcraft-smlib/solidcore-attempts"]
 # Open CASCADE (OCCT) as a second kernel beside solidcore, for measurement only
 # (docs/kernel-support.md): the operations it takes go to it, the rest stay on solidcore.
 # Off by default; no build we ship, no release and no CI job turns it on.
-backend-occt = ["dep:occt-capi"]
+# Intcad does not vendor Open CASCADE (LGPL): the feature stays declared so the code behind it
+# is still named, and it does not build when turned on.
+backend-occt = []
 # solidcore held as if it were another kernel, for measurement only (docs/design/kernel-layer.md
 # §12): with SOLIDCRAFT_KERNEL=loopback every solid body solidcore makes is held behind the
 # held-body handle, its record made only when read, and every read counted. Without the

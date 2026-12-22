@@ -13,7 +13,7 @@ autotests = false
 workspace = true
 
 [features]
-default = ["plugins", "solidcore", "mesh-convert", "cadir"]
+default = ["solidcore", "mesh-convert", "cadir"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
 solidcore = ["solidcraft-kernel/solidcore", "solidcraft-doc/solidcore"]
@@ -27,6 +27,10 @@ mesh-convert = ["solidcraft-doc/mesh-convert"]
 # roots turn it on, the kernel stub build leaves it out.
 cadir = ["solidcraft-io/cadir"]
 plugins = ["dep:craft-plugin-wasm"]
+# The embedded script runtime (Rhai and QuickJS) for generator packages and code-mode scripts.
+# Off by default: this repository does not carry a script runtime. Without it a generator
+# package that has a script is refused when it is loaded.
+scripts = ["dep:craft-script"]
 # Optional authored texture/HDR bytes; the command registry and metadata remain available.
 bundled-render-library = []
 raytrace-cpu = ["solidcraft-render/raytrace-cpu"]
@@ -119,7 +123,7 @@ sha2 = { workspace = true }
 toml_edit = "0.25"
 # the generator package file (generator.toml) and its scripts
 toml = { workspace = true }
-craft-script = { workspace = true }
+craft-script = { workspace = true, optional = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde_path_to_error = { workspace = true }
@@ -164,7 +168,8 @@ required-features = ["raytrace-cpu"]
 
 [[example]]
 name = "wood_texture_workflow"
-required-features = ["raytrace-cpu"]
+# It embeds the texture and HDR pack, which this repository does not carry.
+required-features = ["raytrace-cpu", "bundled-render-library"]
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # Component-model sandbox; no WASI, cache deserialization, network or process imports.
@@ -182,8 +187,9 @@ rustc-demangle = "0.1"
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
-craft-plugin-wasm = { workspace = true, features = ["test-support"] }
+# Upstream also names the plugin runtime here, so every test build has it. This repository does
+# not carry the runtime: the tests that need it are behind `plugins`, which brings it in with
+# `test-support`.
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
