@@ -20,6 +20,12 @@ solidcraft-kernel-solidcore::blend_corner::tests::issue2422_vertical_after_separ
 solidcraft-kernel-solidcore::corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box at set backs 11 to 15 the G2 corner patch bulges past the box, by 3.4e-6 (set back 13) to 1.28e-3 (set back 12), as on C++
 solidcraft-kernel-solidcore::corner_g2::tests::the_box_corner_g2_patch_is_a_closed_solid_curvature_continuous_to_its_neighbours the fitted G2 corner patch bulges 6.9e-6 past the box (top at z 20.0000069), as on C++
 
+# A failure of upstream's own at the imported commit, which its ledger does not list because the
+# test runs only in its nightly tier. All 76 digests in the test's table are stale there: upstream
+# regenerated every row in its commit 198986e51, which is not in fce2fded ("all 76 rows of the
+# table were stale on main").
+solidcraft-kernel-solidcore::step_export_bytes::step_export_keeps_its_bytes_and_reads_back the digest table is stale at fce2fded: #30509 writes the part number into PRODUCT.id, and #32683 and #33979 changed what the importer reads; upstream re-pinned all 76 rows later, in 198986e51
+
 # Intcad: the render library without its payloads. This repository carries the catalogue and the
 # manifests, not the texture and HDR pack or the SELENE payloads (owner's decision, 21 December
 # 2026), and upstream's tests count what the payloads hold. The changes that fit the library to
