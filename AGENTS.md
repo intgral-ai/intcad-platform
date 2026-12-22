@@ -115,7 +115,9 @@ for concurrent builds.
 The [full-workspace gate](.github/workflows/workspace-full.yml) is separate
 from manual save/reopen qualification. It runs by manual dispatch, or when a
 same-repository pull request carrying `full-workspace` is labeled, updated,
-or reopened. It runs on Linux x86_64, Windows x86_64, and macOS arm64. Each
+or reopened. It runs on Linux x86_64, Windows x86_64, and macOS arm64, each
+through [one call](.github/workflows/workspace-target.yml) of its own, so a
+target's shards start when its own archive is ready. Each
 target builds one cargo-nextest archive of every test
 (`cargo nextest archive --workspace --lib --bins --tests --cargo-profile ci --locked`),
 runs it in eight shards (`--partition count:i/8`, profile `ci` of

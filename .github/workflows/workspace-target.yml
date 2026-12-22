@@ -1,0 +1,228 @@
+name: Platform full workspace suite, one target
+
+# One target of the full-workspace gate (workspace-full.yml calls this once per target): build one
+# cargo-nextest archive of every test, then run it in shards. A target's shards start when its own
+# archive is ready, so Linux and Windows do not wait for the macOS build, which takes a hosted
+# runner four and a half hours.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The hosted runner image of this target.
+        required: true
+        type: string
+      target:
+        description: The Rust target triple, which names this target's artifacts.
+        required: true
+        type: string
+      head_sha:
+        description: The candidate commit, which every job checks out and checks.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: '1.99.1'
+  CARGO_TERM_COLOR: never
+  HEAD_SHA: ${{ inputs.head_sha }}
+  # As many as the `shard` list of the test job below and SHARDS in workspace-full.yml.
+  SHARDS: '8'
+  # The gate replays the committed regression seeds and the fixed cases only.
+  # Random property inputs are not drawn here (maintainer decision).
+  PROPTEST_CASES: '0'
+
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    steps:
+      - name: Enable long Windows paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.146
+      - name: Choose the build directories
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "::error::checked out $(git rev-parse HEAD), expected $HEAD_SHA"; exit 1; }
+          # The test targets and their archive need tens of gigabytes, and a runner whose system
+          # disk fills stops answering (run 51087752503 lost its Linux build that way, or to
+          # memory: its log was lost with it). Hosted Windows runners have about 25 GB free on C:
+          # and 220 GB on D:, and hosted Linux runners have their spare disk at /mnt. Everything
+          # this job writes goes there.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if [ -d 'D:/' ]; then root='D:/ci'; else root='C:/ci'; fi
+            mkdir -p "$root"
+          elif [ "$RUNNER_OS" = "Linux" ] && [ -d /mnt ] && sudo -n true 2>/dev/null; then
+            root=/mnt/ci
+            sudo mkdir -p "$root"
+            sudo chown "$(id -u):$(id -g)" "$root"
+            # More swap, for the links of the large test executables side by side.
+            sudo fallocate -l 16G /mnt/ci-swap && sudo chmod 600 /mnt/ci-swap && sudo mkswap /mnt/ci-swap >/dev/null && sudo swapon /mnt/ci-swap || echo "no extra swap"
+            free -m || true
+          else
+            root="${RUNNER_TEMP//\\//}"
+          fi
+          work_dir="$root/workspace-full"
+          target_dir="$root/target"
+          mkdir -p "$work_dir" "$target_dir"
+          {
+            echo "WORK_DIR=$work_dir"
+            echo "CARGO_TARGET_DIR=$target_dir"
+          } >> "$GITHUB_ENV"
+          { rustc -Vv; cargo -V; cargo nextest --version; df -h "$work_dir" "$target_dir" || true; } | tee "$work_dir/context.log"
+      - name: Fetch locked dependencies
+        env:
+          # The repository's Cargo settings are offline: only this step may reach the network.
+          CARGO_NET_OFFLINE: 'false'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked 2>&1 | tee "$WORK_DIR/fetch.log"
+      - name: Build the test archive
+        run: |
+          set -euo pipefail
+          # Disk and memory every five minutes, for a build that stops without a word.
+          ( while sleep 300; do date -u '+%H:%M:%S'; df -h "$WORK_DIR" / 2>/dev/null | tail -n +2; free -m 2>/dev/null | tail -n +2; done ) &
+          watch=$!
+          trap 'kill "$watch" 2>/dev/null || true' EXIT
+          cargo nextest archive --workspace --lib --bins --tests --cargo-profile ci --locked \
+            --archive-file "$WORK_DIR/tests.tar.zst" 2>&1 | tee "$WORK_DIR/build.log"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -c 'import hashlib,sys;h=hashlib.sha256();f=open(sys.argv[1],"rb");[h.update(b) for b in iter(lambda:f.read(1<<20),b"")];print(h.hexdigest())' \
+            "$WORK_DIR/tests.tar.zst" > "$WORK_DIR/tests.tar.zst.sha256"
+          ls -l "$WORK_DIR/tests.tar.zst"
+          df -h "$CARGO_TARGET_DIR" || true
+      - name: List every test in the archive
+        run: |
+          set -euo pipefail
+          cargo nextest list --archive-file "$WORK_DIR/tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" \
+            --profile ci --message-format json > "$WORK_DIR/tests-list.json" 2> "$WORK_DIR/list.log"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          "$python_bin" -B scripts/workspace_shards.py expected --tests-list "$WORK_DIR/tests-list.json"
+      - name: Run the documentation tests
+        run: |
+          set -euo pipefail
+          cargo test --doc --workspace --profile ci --locked 2>&1 | tee "$WORK_DIR/doctests.log"
+      - name: Upload the test archive and its list
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-archive-${{ inputs.target }}
+          retention-days: 3
+          if-no-files-found: warn
+          compression-level: 0
+          path: |
+            ${{ env.WORK_DIR }}/tests.tar.zst
+            ${{ env.WORK_DIR }}/tests.tar.zst.sha256
+            ${{ env.WORK_DIR }}/tests-list.json
+            ${{ env.WORK_DIR }}/*.log
+
+  test:
+    name: Test ${{ matrix.shard }}/8
+    needs: build
+    # A target whose build failed still runs its shards: they fail at the download and say so.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # As many as SHARDS above.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    steps:
+      - name: Enable long Windows paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+      - name: Check out the candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.146
+      - name: Download the test archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA" || { echo "::error::checked out $(git rev-parse HEAD), expected $HEAD_SHA"; exit 1; }
+          # The archive and what it unpacks to go on the large disk, as in the build job.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if [ -d 'D:/' ]; then root='D:/ci'; else root='C:/ci'; fi
+            mkdir -p "$root"
+          elif [ "$RUNNER_OS" = "Linux" ] && [ -d /mnt ] && sudo -n true 2>/dev/null; then
+            root=/mnt/ci
+            sudo mkdir -p "$root"
+            sudo chown "$(id -u):$(id -g)" "$root"
+          else
+            root="${RUNNER_TEMP//\\//}"
+          fi
+          work_dir="$root/workspace-full"
+          mkdir -p "$work_dir"
+          echo "WORK_DIR=$work_dir" >> "$GITHUB_ENV"
+          gh run download "$GITHUB_RUN_ID" -n "workspace-archive-$TARGET" -D "$work_dir"
+          python_bin=python3
+          command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
+          actual=$("$python_bin" -c 'import hashlib,sys;h=hashlib.sha256();f=open(sys.argv[1],"rb");[h.update(b) for b in iter(lambda:f.read(1<<20),b"")];print(h.hexdigest())' "$work_dir/tests.tar.zst")
+          test "$actual" = "$(tr -d '[:space:]' < "$work_dir/tests.tar.zst.sha256")" || { echo "::error::the archive is not the one the build job made"; exit 1; }
+      - name: Run this shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -uo pipefail
+          cargo nextest run --archive-file "$WORK_DIR/tests.tar.zst" --extract-to "$WORK_DIR/unpacked" \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --profile ci --no-fail-fast --partition "count:$SHARD/$SHARDS" 2>&1 | tee "$WORK_DIR/shard.log"
+          status=${PIPESTATUS[0]}
+          echo "nextest exit $status" | tee -a "$WORK_DIR/shard.log"
+          mkdir -p "$WORK_DIR/report"
+          cp target/nextest/ci/junit.xml "$WORK_DIR/report/junit.xml" || { echo "::error::no JUnit report"; exit 1; }
+          # 0: every test passed. 100: some failed, which the judge compares with the ledger.
+          # Anything else is nextest's own failure.
+          if [ "$status" != 0 ] && [ "$status" != 100 ]; then echo "::error::nextest exited with $status"; exit 1; fi
+      - name: Upload this shard's report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-junit-${{ inputs.target }}-${{ matrix.shard }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ${{ env.WORK_DIR }}/report/junit.xml
+            ${{ env.WORK_DIR }}/shard.log
