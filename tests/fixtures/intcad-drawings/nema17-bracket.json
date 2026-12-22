@@ -1,0 +1,195 @@
+{
+ "description": "A sheet-metal bracket for a NEMA 17 stepper motor, 2 mm thick: a 50 x 40 mm base with two M4 threaded holes, and a 50 mm wide motor face bent down along one long edge with a 22 mm pilot hole and four 3.4 mm holes on the motor's 31 mm square. Written for Intcad's drawing acceptance (INT-1556) from the NEMA ICS 16 frame size 17 mounting dimensions; it copies no existing design.",
+ "commands": [
+  {
+   "command": "sheet.manage_rules",
+   "params": {
+    "name": "T2",
+    "thickness": "2 mm",
+    "k_factor": 0.44,
+    "bend_radius": "2 mm",
+    "gap": "0.5 mm",
+    "active": true
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Base"
+   }
+  },
+  {
+   "command": "sketch.rectangle.two_point",
+   "params": {
+    "p0": [
+     0,
+     0
+    ],
+    "p1": [
+     50,
+     40
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "sheet.flange",
+   "params": {
+    "type": "base",
+    "sketch": "Base",
+    "body_name": "Bracket"
+   }
+  },
+  {
+   "command": "sheet.flange",
+   "params": {
+    "type": "edge",
+    "edges": [
+     [
+      25,
+      40,
+      0
+     ]
+    ],
+    "height": "52 mm"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Pilot",
+    "position": [
+     25,
+     40,
+     -26
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "22 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor1",
+    "position": [
+     9.5,
+     40,
+     -10.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor2",
+    "position": [
+     40.5,
+     40,
+     -10.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor3",
+    "position": [
+     9.5,
+     40,
+     -41.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor4",
+    "position": [
+     40.5,
+     40,
+     -41.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Mount1",
+    "position": [
+     12.5,
+     15,
+     2
+    ],
+    "direction": [
+     0,
+     0,
+     -1
+    ],
+    "thread": "M4",
+    "depth": "2 mm",
+    "thread_depth": "2 mm"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Mount2",
+    "position": [
+     37.5,
+     15,
+     2
+    ],
+    "direction": [
+     0,
+     0,
+     -1
+    ],
+    "thread": "M4",
+    "depth": "2 mm",
+    "thread_depth": "2 mm"
+   }
+  }
+ ]
+}

@@ -2894,3 +2894,50 @@ fn the_sheet_metal_bracket_exports_its_base_view_as_a_pdf() {
         std::fs::write(std::path::Path::new(&folder).join("sheet-metal-bracket-base-view.pdf"), &stamped).unwrap();
     }
 }
+
+/// Intcad (INT-1556, D1): the NEMA 17 motor bracket of `tests/fixtures/intcad-drawings` builds
+/// with its seven holes and unfolds, gets a drawing with three base views by commands alone, and
+/// the sheet exports as a PDF that a second session gives again, byte for byte, without the
+/// provenance stamp.
+#[test]
+fn the_nema_17_bracket_builds_unfolds_and_exports_its_views_as_a_pdf() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/nema17-bracket.json")).unwrap();
+    let drawn = || {
+        let mut s = Session::default();
+        for command in script["commands"].as_array().unwrap() {
+            run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+        }
+        run(&mut s, "drawing.create", json!({}));
+        for (view, at) in [("front", [120, 180]), ("top", [120, 90]), ("back", [260, 180])] {
+            run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}));
+        }
+        s
+    };
+    let mut s = drawn();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    // One body: the pilot hole, four motor holes and two threaded holes, and the bend's two faces.
+    let measured = in_the_model(&mut s, "inspect.measure", json!({"body": "Bracket"}));
+    let body = &measured["bodies"][0];
+    assert_eq!((&body["closed"], &body["sheet_metal"], &body["face_types"]["cylinder"]), (&json!(true), &json!(true), &json!(9)), "{body}");
+    let (low, high) = (body["bbox"]["min"].clone(), body["bbox"]["max"].clone());
+    for (got, want) in low.as_array().unwrap().iter().chain(high.as_array().unwrap()).zip([0.0, 0.0, -50.0, 50.0, 40.0, 2.0]) {
+        assert!((got.as_f64().unwrap() - want).abs() < 1e-6, "{low} {high}");
+    }
+    // 40 mm of base, less the 4 mm the bend's outside takes of it, the bend allowance and 48 mm of
+    // face: 36 + (2 + 0.44 * 2) * pi / 2 + 48 = 88.5239.
+    let flat = in_the_model(&mut s, "sheet.flat_pattern", json!({}));
+    let blank = flat["blank_size_mm"].as_array().unwrap();
+    assert!((blank[0].as_f64().unwrap() - 88.523_893).abs() < 1e-5 && (blank[1].as_f64().unwrap() - 50.0).abs() < 1e-9, "{flat}");
+    assert_eq!(flat["bends"].as_array().map(Vec::len), Some(1), "{flat}");
+
+    let (reply, stamped) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    let views = reply["views"].as_array().unwrap();
+    assert_eq!(views.len(), 3, "{reply}");
+    assert!(views.iter().all(|view| view["status"] == "drawn"), "{reply}");
+    assert!(stamped.starts_with(b"%PDF-"), "not a PDF");
+    let unstamped = json!({"sheet": "Sheet 1", "format": "pdf", "stamp": false});
+    assert!(exported(&mut s, unstamped.clone()) == exported(&mut drawn(), unstamped), "the same commands give the same unstamped PDF");
+    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        std::fs::write(std::path::Path::new(&folder).join("nema17-bracket-views.pdf"), &stamped).unwrap();
+    }
+}
