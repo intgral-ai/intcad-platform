@@ -12,13 +12,13 @@
     {"suite": "solidcraft_engine [src/lib.rs]", "case": "recovery_host::tests::explicit_override_bypasses_adoption_and_keeps_data_dir"}
   ],
   "inventoryRun": {
-    "id": 48630557862,
+    "id": 50964929731,
     "attempt": 1,
-    "controller": "16283df159c857a1def40b26ceadc5e5c0d9a7c9",
+    "controller": "6b6f0289863630698d148fd9b6287e981cd6d1f9",
     "artifacts": {
-      "aarch64-apple-darwin": 16453421451,
-      "x86_64-pc-windows-msvc": 16452379112,
-      "x86_64-unknown-linux-gnu": 16450374196
+      "aarch64-apple-darwin": 17509773843,
+      "x86_64-pc-windows-msvc": 17510641348,
+      "x86_64-unknown-linux-gnu": 17509132895
     }
   },
   "dependencyContexts": {
@@ -28,19 +28,19 @@
   },
   "targets": {
     "aarch64-apple-darwin": {
-      "native-all": {"cases": 6855, "suites": 31, "sha256": "74937f4aaba9b97e13feceb9b76a5e74407c10ac7deee75ed69c6d3624e1c830"},
+      "native-all": {"cases": 6996, "suites": 31, "sha256": "ab278424376f8bc9d033dd55e26d6ef17a5361e87e54c469ac36cf60605d3790"},
       "native-ignored": {"cases": 30, "suites": 31, "sha256": "bacc35fe2bf9dc3b463d67e2319643dcc5f45a9e09c342c7f65080539f638807"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
     },
     "x86_64-pc-windows-msvc": {
-      "native-all": {"cases": 6804, "suites": 31, "sha256": "ff7172cd954db2c3f1fce2a4bfa2779aaffb676d436212b4a8df70851d74ea15"},
+      "native-all": {"cases": 6945, "suites": 31, "sha256": "4673d333556c1b9f3a97bd4a8fa890b273f1292294a3916da62d915d191b609e"},
       "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "fe99a655075928d197571b8eafcb30f27a1fda38fdb4ecbaf673382891c4f645"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "fe99a655075928d197571b8eafcb30f27a1fda38fdb4ecbaf673382891c4f645"}
     },
     "x86_64-unknown-linux-gnu": {
-      "native-all": {"cases": 6865, "suites": 31, "sha256": "984af3df47ef58f78269ccb6f659b07ee596b23ff31146ee765355a7a675afc2"},
+      "native-all": {"cases": 7006, "suites": 31, "sha256": "69547fc7ac9aa9bd580abd4ebd7bdb15c6c44c403b1b54359936ec7191e7f9c5"},
       "native-ignored": {"cases": 29, "suites": 31, "sha256": "2f93b3ccf74bb03593fa8f9b59cc0ea495c74dcc7cc2bdaaa580f80393264ad7"},
       "doc-all": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"},
       "doc-ignored": {"cases": 1, "suites": 12, "sha256": "dfeb801554682c3a4f0472e59a896d6e21db3291715c434ccfcff81e239e89e8"}
