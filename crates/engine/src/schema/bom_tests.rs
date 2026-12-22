@@ -161,3 +161,36 @@ fn the_declared_mass_command_takes_its_keys_and_replies_with_its_schema() {
     replies(&mut s, json!({"component": "Plate", "mass_g": null}), false);
     replies(&mut s, json!({"component": "Plate", "mass_g": 3.5, "source": "datasheet", "sorce": "x"}), true);
 }
+
+/// `file.export_release` publishes its one key, gives the same refusals in strict as at the
+/// default level, and replies as its output schema says: a package written into a new folder,
+/// then over itself.
+#[test]
+fn a_release_package_takes_its_key_and_replies_with_its_schema() {
+    let id = "file.export_release";
+    let spec = crate::find_command(id).unwrap_or_else(|| panic!("no command {id}"));
+    assert_keys(spec.contract.unwrap_or_else(|| panic!("{id} has no contract")).input_schema(), &["path"]);
+    let dir = std::env::temp_dir().join(format!("intcad-release-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, b"x").unwrap();
+    assert_strict_keeps_todays_errors(&[
+        (id, json!({})),
+        (id, json!({"path": ""})),
+        (id, json!({"path": 5})),
+        (id, json!({"path": file})),
+        (id, json!({"path": dir.join("missing").join("release")})),
+        (id, json!({"path": dir.join("release"), "folder": "x"})),
+    ]);
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    assembly(&mut s);
+    let output = spec.output.unwrap_or_else(|| panic!("{id} has no output schema"))();
+    let schema = output.as_value();
+    for _ in 0..2 {
+        let r = run(&mut s, id, json!({"path": dir.join("release")}));
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!((r["ready"].as_bool(), r.get("param_warnings").is_some()), (Some(false), false), "{r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
