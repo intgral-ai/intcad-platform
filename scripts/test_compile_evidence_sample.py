@@ -97,12 +97,12 @@ class SampleContextFixtureTests(unittest.TestCase):
             "lockSha256": "194a99fa3929a15b8bad1bd14f38192df0d9954fdaeba5d174c720e88263e0e1",
         })
         self.assertEqual({target: p["native-all"]["cases"] for target, p in policy["targets"].items()}, {
-            "x86_64-unknown-linux-gnu": 6865, "x86_64-pc-windows-msvc": 6804, "aarch64-apple-darwin": 6855,
+            "x86_64-unknown-linux-gnu": 7006, "x86_64-pc-windows-msvc": 6945, "aarch64-apple-darwin": 6996,
         })
         # Independent pin of the 12 identity digests and cardinalities derived
         # from the three verified native inventories, not from a future run.
         self.assertEqual(inventory_digest(policy["targets"]),
-                         "dabc28076fdc0ab9b5d3345d6ff2ec76b75ebb5b6ed0464d554fed676585f554")
+                         "4415e21213774c9c5d1c53b81ca879fcf3202d52229cf6a5f719c521bce2e110")
 
 
 NATIVE_FIXTURE_NAMES = """
