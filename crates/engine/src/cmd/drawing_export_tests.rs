@@ -2941,3 +2941,64 @@ fn the_nema_17_bracket_builds_unfolds_and_exports_its_views_as_a_pdf() {
         std::fs::write(std::path::Path::new(&folder).join("nema17-bracket-views.pdf"), &stamped).unwrap();
     }
 }
+
+/// Intcad (INT-1556, D1): the motor mount of `tests/fixtures/intcad-drawings` has three parts with
+/// part numbers, one of them placed four times. Its bill of materials and the parts list of its
+/// drawing give the same rows in the same order, and the sheet prints them.
+#[test]
+fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/motor-mount-assembly.json")).unwrap();
+    let mut s = Session::default();
+    for command in script["commands"].as_array().unwrap() {
+        run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let rows = bom["rows"].as_array().unwrap();
+    let listed: Vec<_> =
+        rows.iter().map(|r| (r["item"].as_u64().unwrap(), r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+    assert_eq!(listed, [(1, "IC-1001", 1), (2, "IC-2001", 1), (3, "IC-3001", 4)], "{bom}");
+    assert_eq!(bom["total_occurrences"], json!(6), "{bom}");
+
+    run(&mut s, "drawing.create", json!({}));
+    for (view, at) in [("front", [120, 180]), ("right", [240, 180])] {
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}));
+    }
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}));
+    let table = run(&mut s, "drawing.table.inspect", json!({"table": list["record"]["id"]}));
+    assert_eq!((table["status"].as_str(), table["listed"].as_u64()), (Some("ok"), Some(3)), "{table}");
+    // A row's key starts with its component, and the rows come in the bill's order.
+    let components = |key: &Value| solidcraft_geom::ids::decode(key.as_str().unwrap().split(':').next().unwrap());
+    let of_rows: Vec<_> = table["rows"].as_array().unwrap().iter().map(|row| components(&row["key"])).collect();
+    let of_bom: Vec<_> = rows.iter().map(|r| r["components"][0].as_u64()).collect();
+    assert_eq!(of_rows, of_bom, "{table} {bom}");
+
+    // What the list prints, row by row, is what the bill gives.
+    let d = s.drawing("test").unwrap().clone();
+    let record = d.tables.by_id(solidcraft_geom::ids::decode(list["record"]["id"].as_str().unwrap()).unwrap()).unwrap();
+    let fonts = solidcraft_sketch::PaperFonts::new(&d.font, &d.language, true);
+    let placed = crate::drawing_table_paper::place(&s, &d, record, crate::drawing_table_paper::drawing_space(&d.sheets[0]), &fonts).ok().unwrap();
+    let printed: Vec<_> = placed
+        .rows
+        .iter()
+        .map(|row| ["item", "part_number", "quantity", "description"].map(|name| row.fields.get(name).cloned().unwrap_or_default()))
+        .collect();
+    let given: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            [
+                r["item"].to_string(),
+                r["part_number"].as_str().unwrap().to_string(),
+                r["count"].to_string(),
+                r["description"].as_str().unwrap().to_string(),
+            ]
+        })
+        .collect();
+    assert_eq!(printed, given, "{:?}", placed.rows.iter().map(|row| &row.fields).collect::<Vec<_>>());
+    let (reply, pdf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert_eq!(reply["tables"][0]["status"], json!("ok"), "{reply}");
+    assert!(reply["views"].as_array().unwrap().iter().all(|view| view["status"] == "drawn"), "{reply}");
+    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        std::fs::write(std::path::Path::new(&folder).join("motor-mount-parts-list.pdf"), &pdf).unwrap();
+    }
+}

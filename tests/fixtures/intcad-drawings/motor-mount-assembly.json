@@ -1,0 +1,278 @@
+{
+ "description": "A motor mount of three parts with part numbers: the NEMA 17 bracket of nema17-bracket.json without its base holes (IC-1001), a 42.3 mm square block 40 mm long that stands for the stepper motor (IC-2001), and a 3 mm cylinder 8 mm long that stands for an M3 screw, placed four times on the motor's 31 mm square (IC-3001). Written for Intcad's drawing acceptance (INT-1556) from the NEMA ICS 16 frame size 17 mounting dimensions; it copies no existing design.",
+ "commands": [
+  {
+   "command": "component.create",
+   "params": {
+    "name": "Bracket"
+   }
+  },
+  {
+   "command": "sheet.manage_rules",
+   "params": {
+    "name": "T2",
+    "thickness": "2 mm",
+    "k_factor": 0.44,
+    "bend_radius": "2 mm",
+    "gap": "0.5 mm",
+    "active": true
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "Base"
+   }
+  },
+  {
+   "command": "sketch.rectangle.two_point",
+   "params": {
+    "p0": [
+     0,
+     0
+    ],
+    "p1": [
+     50,
+     40
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "sheet.flange",
+   "params": {
+    "type": "base",
+    "sketch": "Base",
+    "body_name": "Bracket"
+   }
+  },
+  {
+   "command": "sheet.flange",
+   "params": {
+    "type": "edge",
+    "edges": [
+     [
+      25,
+      40,
+      0
+     ]
+    ],
+    "height": "52 mm"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Pilot",
+    "position": [
+     25,
+     40,
+     -26
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "22 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor1",
+    "position": [
+     9.5,
+     40,
+     -10.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor2",
+    "position": [
+     40.5,
+     40,
+     -10.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor3",
+    "position": [
+     9.5,
+     40,
+     -41.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "name": "Motor4",
+    "position": [
+     40.5,
+     40,
+     -41.5
+    ],
+    "direction": [
+     0,
+     -1,
+     0
+    ],
+    "diameter": "3.4 mm",
+    "depth": "2 mm",
+    "type": "simple"
+   }
+  },
+  {
+   "command": "component.activate",
+   "params": {
+    "component": "root"
+   }
+  },
+  {
+   "command": "component.metadata.set",
+   "params": {
+    "component": "Bracket",
+    "part_number": "IC-1001",
+    "description": "Motor bracket, 2 mm sheet"
+   }
+  },
+  {
+   "command": "component.create",
+   "params": {
+    "name": "Motor"
+   }
+  },
+  {
+   "command": "solid.box",
+   "params": {
+    "length": 42.3,
+    "width": 40,
+    "height": 42.3,
+    "corner": [
+     3.85,
+     40,
+     -47.15
+    ],
+    "body_name": "Motor"
+   }
+  },
+  {
+   "command": "component.activate",
+   "params": {
+    "component": "root"
+   }
+  },
+  {
+   "command": "component.metadata.set",
+   "params": {
+    "component": "Motor",
+    "part_number": "IC-2001",
+    "description": "Stepper motor, NEMA 17"
+   }
+  },
+  {
+   "command": "component.create",
+   "params": {
+    "name": "Screw"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "diameter": 3,
+    "height": 8,
+    "base": [
+     9.5,
+     32,
+     -10.5
+    ],
+    "axis": "Y",
+    "body_name": "Screw"
+   }
+  },
+  {
+   "command": "component.activate",
+   "params": {
+    "component": "root"
+   }
+  },
+  {
+   "command": "component.metadata.set",
+   "params": {
+    "component": "Screw",
+    "part_number": "IC-3001",
+    "description": "Screw M3 x 8"
+   }
+  },
+  {
+   "command": "occurrence.copy",
+   "params": {
+    "component": "Screw",
+    "translate": [
+     31,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "command": "occurrence.copy",
+   "params": {
+    "component": "Screw",
+    "translate": [
+     0,
+     0,
+     -31
+    ]
+   }
+  },
+  {
+   "command": "occurrence.copy",
+   "params": {
+    "component": "Screw",
+    "translate": [
+     31,
+     0,
+     -31
+    ]
+   }
+  }
+ ]
+}
