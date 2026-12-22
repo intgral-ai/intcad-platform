@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::joints::{Coupling, JointOrigin, Size, Snap};
 use crate::{DocError, Document, FeatureKind, Result};
 
 /// What [`Document::remove_component_tree`] removed.
@@ -16,7 +17,8 @@ pub struct RemovedTree {
     pub deleted: Vec<u64>,
     /// The removed occurrences: placements of the components and placements inside them.
     pub occurrences: Vec<u64>,
-    /// The removed joints: those with either side on a removed occurrence.
+    /// The removed joints: those with either side on a removed occurrence or on a face picked
+    /// through one.
     pub joints: Vec<u64>,
 }
 
@@ -72,22 +74,24 @@ impl Document {
 
     /// Remove these occurrences and every assembly record that refers to them: the joints with
     /// either side on one (with those joints' motion links and motion keys), the joint origins
-    /// on them, their places in contact sets and their exploded moves. Returns the joints removed.
+    /// on them, their places in contact sets and their exploded moves. A face picked through a
+    /// sub-assembly is on every placement along its path: the joint, joint origin, or the motion
+    /// link whose round face or cam tip it is, goes with any of them. Returns the joints removed.
     pub fn remove_occurrences(&mut self, occurrences: &BTreeSet<u64>) -> BTreeSet<u64> {
-        let joints: BTreeSet<u64> = self
-            .assembly
-            .joints
-            .iter()
-            .filter(|j| occurrences.contains(&j.a.occurrence) || occurrences.contains(&j.b.occurrence))
-            .map(|j| j.id)
-            .collect();
+        let through = |o: &JointOrigin| matches!(&o.snap, Snap::FaceCenter { path, .. } if path.iter().any(|x| occurrences.contains(x)));
+        let on = |o: &JointOrigin| occurrences.contains(&o.occurrence) || through(o);
+        let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| on(&j.a) || on(&j.b)).map(|j| j.id).collect();
         for group in &mut self.timeline_groups {
             group.joints.retain(|id| !joints.contains(id));
         }
+        let picked_through = |c: &Coupling| {
+            c.sizes().into_iter().any(|size| matches!(size, Size::Circle(o) if through(o)))
+                || matches!(c, Coupling::Cam(cam) if cam.tip.as_ref().is_some_and(through))
+        };
         let assembly = &mut self.assembly;
         assembly.joints.retain(|j| !joints.contains(&j.id));
-        assembly.links.retain(|l| !joints.contains(&l.a) && !joints.contains(&l.b));
-        assembly.origins.retain(|o| !occurrences.contains(&o.origin.occurrence));
+        assembly.links.retain(|l| !joints.contains(&l.a) && !joints.contains(&l.b) && !l.coupling.as_ref().is_some_and(picked_through));
+        assembly.origins.retain(|o| !on(&o.origin));
         for set in &mut assembly.contact_sets {
             set.occurrences.retain(|o| !occurrences.contains(o));
         }

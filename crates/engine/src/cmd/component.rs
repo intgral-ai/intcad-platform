@@ -589,9 +589,6 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     let src = s.doc.components.iter().find(|c| c.id == comp).cloned().ok_or_else(|| bad(cmd, "component"))?;
     let occ = if p.get("occurrence").is_some() {
         let id = occurrence(s, p, cmd)?;
-        if p.get("path").is_some() {
-            occurrence_path(s, p, id, cmd)?;
-        }
         let occurrence = s.doc.occurrences.iter().find(|o| o.id == id).cloned().ok_or_else(|| bad(cmd, "no occurrence"))?;
         if occurrence.component != comp {
             return Err(bad(cmd, "occurrence belongs to another component"));
@@ -600,14 +597,45 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.doc.occurrence_of(comp).cloned()
     };
+    if let Some(o) = &occ
+        && p.get("path").is_some()
+    {
+        occurrence_path(s, p, o.id, cmd)?;
+    }
     let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { occ.as_ref().map(|o| o.parent).unwrap_or(src.parent) };
     // A copy of a component holds what the component holds: not a place for it to go.
     if s.doc.inside_component(parent, comp) {
         return Err(bad(cmd, format!("can't paste a copy of {} inside itself", src.name)));
     }
-    let transform = match occ.as_ref().filter(|_| bool_(p, "in_place") == Some(true)) {
-        Some(o) => placing::in_place(s, &occurrence_path(s, p, o.id, cmd)?, parent, placing::parent_path(p, cmd)?.as_deref(), t, cmd)?,
+    let in_place = bool_(p, "in_place") == Some(true);
+    let requested_parent_path = placing::parent_path(p, cmd)?;
+    let parent_path = if requested_parent_path.is_none()
+        && !in_place
+        && let Some(o) = occ.as_ref().filter(|o| o.parent == parent)
+    {
+        let mut path = occurrence_path(s, p, o.id, cmd)?;
+        path.pop();
+        path
+    } else {
+        match placing::placement_of(s, &s.doc, parent, requested_parent_path.as_deref(), "parent_path", cmd) {
+            Ok((path, _)) => path,
+            // A parent placed more than once holds the copy in every placement, so the first will
+            // do. A face picked through the copy's sub-assembly is saved from one placement of the
+            // parent down, though, so then which one has to be given.
+            Err(_)
+                if requested_parent_path.is_none()
+                    && !in_place
+                    && s.doc.placements().iter().filter(|(c, ..)| *c == parent).count() > 1
+                    && occ.as_ref().is_none_or(|o| !face_path_on(&s.doc, o.id)) =>
+            {
+                s.doc.first_path(parent)
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let transform = match occ.as_ref().filter(|_| in_place) {
+        Some(o) => placing::in_place(s, &occurrence_path(s, p, o.id, cmd)?, parent, Some(&parent_path), t, cmd)?,
         None => {
             let base = occ.as_ref().map(|o| s.uncaptured_moves().get(&o.id).copied().unwrap_or(o.transform)).unwrap_or(solidcraft_doc::IDENTITY);
             solidcraft_doc::mat_mul(&translation(t), &base)
@@ -616,7 +644,21 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
-    super::component_clone::paste(s, comp, occ, transform, parent, p)
+    super::component_clone::paste(s, comp, occ, transform, parent, parent_path)
+}
+
+/// Whether a named origin, a joint, a gear's round face or a cam's tip is on a face picked
+/// through the sub-assembly that `occurrence` places.
+fn face_path_on(doc: &solidcraft_doc::Document, occurrence: u64) -> bool {
+    use solidcraft_doc::joints::{Coupling, JointOrigin, Size, Snap};
+    let on = |o: &JointOrigin| o.occurrence == occurrence && matches!(&o.snap, Snap::FaceCenter { path, .. } if !path.is_empty());
+    let a = &doc.assembly;
+    a.origins.iter().any(|n| on(&n.origin))
+        || a.joints.iter().any(|j| on(&j.a) || on(&j.b))
+        || a.links.iter().filter_map(|l| l.coupling.as_ref()).any(|c| {
+            c.sizes().into_iter().any(|size| matches!(size, Size::Circle(o) if on(o)))
+                || matches!(c, Coupling::Cam(cam) if cam.tip.as_ref().is_some_and(on))
+        })
 }
 
 pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Result<Vec<u64>> {

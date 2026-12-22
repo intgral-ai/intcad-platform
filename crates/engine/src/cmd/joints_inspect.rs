@@ -89,6 +89,13 @@ fn side_json(s: &Session, st: &ModelState, o: &JointOrigin) -> Value {
         "snap": o.snap,
         "references": references(&s.doc, &o.snap),
     });
+    if let Snap::FaceCenter { path, .. } = &o.snap
+        && !path.is_empty()
+    {
+        v["occurrence_path"] = json!(path);
+        v["path"] =
+            json!(path.iter().filter_map(|id| s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.as_str())).collect::<Vec<_>>().join("/"));
+    }
     match s.doc.origin_world(st, o) {
         Ok(m) => {
             v["resolves"] = json!(true);
