@@ -393,6 +393,9 @@ const BREAK_TRIES: f64 = 32.0;
 /// from its top, at the largest cap height that fits from the cell's own down to [`least_cap`] of
 /// it (in steps of at least 0.25 mm): its lines, that cap height and where the first starts. `None`
 /// when no size fits, as for one word wider than the box or a box too short for a second line.
+///
+/// Intcad (INT-1636): in a cell whose text is centred, the lines stand in the middle of the box's
+/// height ([`middle`]).
 fn broken_to_fit(
     text: &TextCell,
     value_box: Aabb2,
@@ -410,6 +413,7 @@ fn broken_to_fit(
             let (at, height) =
                 place_lines(value_box, lines.lines.len(), cap, lines.pitch, text.align, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
             if height.is_none() {
+                let at = middle(text, value_box, &lines, cap).unwrap_or(at);
                 return Ok(Some((lines, cap, at)));
             }
         }
@@ -418,6 +422,29 @@ fn broken_to_fit(
             return Ok(None);
         }
         cap = (cap - step).max(least);
+    }
+}
+
+/// Intcad (INT-1636): where the first of `lines` starts for them to stand in the middle of
+/// `value_box`'s height, in a cell whose text is centred across it too. A name broken onto two
+/// lines otherwise hangs from the top of its cell with empty room under it, as a GB title block's
+/// name of an organisation of more than nine characters did. None for a cell whose text is aligned
+/// to a side: its lines run down from the box's top, as the cell text rule has them. None too where
+/// the lines lowered by half the room under them would no longer clear the box's bottom
+/// ([`place_lines`] says so of a box whose top is that much lower).
+fn middle(text: &TextCell, value_box: Aabb2, lines: &PaperLines, cap: f64) -> Option<Vec2> {
+    if text.align != HAlign::Centre {
+        return None;
+    }
+    let count = lines.lines.len();
+    let room = value_box.size().y - cap - count.saturating_sub(1) as f64 * lines.pitch;
+    if room.is_nan() || room <= EPS {
+        return None;
+    }
+    let lowered = Aabb2 { min: value_box.min, max: Vec2::new(value_box.max.x, value_box.max.y - room * 0.5) };
+    match place_lines(lowered, count, cap, lines.pitch, text.align, true) {
+        Ok((at, None)) => Some(at),
+        _ => None,
     }
 }
 

@@ -612,6 +612,116 @@ fn a_word_too_wide_at_2_5_mm_is_clipped_not_shrunk_further() {
     assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 60, "max": 25}, {"fit": "width"}, {"fit": "clipped"}]));
 }
 
+/// Intcad (INT-1636): a name written with no spaces, as Chinese and Japanese are, too long for
+/// the Title cell on one line at 2.5 mm breaks between its characters onto lines that fit the
+/// cell, as a name of several words breaks between them. Every character is set, nothing is
+/// clipped, and no line starts with a comma. As many Latin letters with no space are one word
+/// still, and clipped as before. The fonts are the repository's own, whose Japanese font has the
+/// Han, so every machine sets the same lines: `drawing.inspect` measures a cell by this `lay`.
+#[test]
+fn a_long_name_with_no_spaces_breaks_between_its_characters() {
+    let (s, _) = drawing();
+    let sheet = &s.drawing("test").unwrap().sheets[0];
+    let (block, layout) = (sheet.title_block.as_ref().unwrap(), sheet.title_block_layout().unwrap().unwrap());
+    let fonts = PaperFonts::in_dirs(vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")], "", "ja", true);
+    let width = placed(&s, "title").value_box.size().x;
+    // The Title cell's lines, each with its width, and what is noted of the cell.
+    let set = |name: &str| {
+        let laid = lay(block, &layout, &fonts, &[CellText { name: "title".into(), text: name.into(), replaced: None }]);
+        // The name is longer than any label of the block.
+        let lines = laid
+            .texts
+            .iter()
+            .map(|(lines, _)| lines.lines.clone())
+            .max_by_key(|lines| lines.iter().map(|(line, _)| line.chars().count()).sum::<usize>());
+        let notes: Vec<Note> = laid.notes.into_iter().filter(|(cell, _)| cell == "title").map(|(_, note)| note).collect();
+        (lines.unwrap(), notes)
+    };
+    let text = |lines: &[(String, f64)]| lines.iter().map(|(line, _)| line.as_str()).collect::<String>();
+    let on_one_line = |name: &str| fonts.lines(name, 2.5, None, &TextStyle::default()).unwrap().lines[0].1;
+
+    // A few characters more than a line holds at 2.5 mm.
+    let fit = (width / on_one_line("\u{6771}")).floor() as usize;
+    let name: String = "\u{6771}\u{4eac}\u{7cbe}\u{5bc6}\u{6a5f}\u{68b0}\u{88fd}\u{9020}\u{682a}\u{5f0f}\u{4f1a}\u{793e}\u{958b}\u{767a}\u{90e8}"
+        .chars()
+        .cycle()
+        .take(fit + 3)
+        .collect();
+    assert!(on_one_line(&name) > width, "the name is too wide on one line at 2.5 mm");
+    let (lines, notes) = set(&name);
+    assert!(lines.len() >= 2, "{lines:?}");
+    assert_eq!(text(&lines), name, "every character is set, with no ellipsis");
+    assert!(lines.iter().all(|(_, line_width)| *line_width <= width + 1e-6), "{lines:?}");
+    assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped) | Note::Refused(_))), "{notes:?}");
+
+    // A comma where the second line would start doesn't start it.
+    let first = lines[0].0.chars().count();
+    let with_comma: String = name.chars().take(first).chain(['\u{3001}']).chain(name.chars().skip(first)).collect();
+    let (lines, notes) = set(&with_comma);
+    assert_eq!(text(&lines), with_comma);
+    assert!(lines.len() >= 2 && lines.iter().all(|(line, _)| !line.starts_with('\u{3001}')), "{lines:?}");
+    assert!(!notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
+
+    // Latin letters with no space between them can't break: clipped at 2.5 mm, as before.
+    let (lines, notes) = set(&"W".repeat(2 * name.chars().count()));
+    assert!(lines.len() == 1 && lines[0].0.ends_with(ELLIPSIS), "{lines:?}");
+    assert!(notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
+}
+
+/// Intcad (INT-1636): in a cell whose text is centred across it, as a GB title block's cells are,
+/// a name broken onto lines stands in the middle of the cell's height too: as much room above its
+/// first line's capitals as under its last line. In a cell aligned to the left, as the built-in
+/// block's are, the same lines run down from the box's top, as before. The cell is the built-in
+/// Title cell without its label and at 3.5 mm, so that two lines leave room in it; the fonts are
+/// the repository's own.
+#[test]
+fn a_broken_name_stands_in_the_middle_of_a_centred_cell() {
+    let (mut s, _) = drawing();
+    let fonts = PaperFonts::in_dirs(vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")], "", "ja", true);
+    // The Title cell's value box, the lines of `name` in it and where the first starts, with the
+    // cell's text aligned as `align` says.
+    let mut set = |align: &str, name: &str| {
+        let mut block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+        let title = block["cells"].as_array_mut().unwrap().iter_mut().find(|cell| cell["name"] == "title").unwrap();
+        title["label"] = Value::Null;
+        title["kind"]["text"]["cap_mm"] = json!(3.5);
+        title["kind"]["text"]["align"] = json!(align);
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+        let value_box = placed(&s, "title").value_box;
+        let sheet = &s.drawing("test").unwrap().sheets[0];
+        let layout = sheet.title_block_layout().unwrap().unwrap();
+        let laid = lay(sheet.title_block.as_ref().unwrap(), &layout, &fonts, &[CellText { name: "title".into(), text: name.into(), replaced: None }]);
+        // The name is longer than any label of the block.
+        let (lines, at) =
+            laid.texts.into_iter().max_by_key(|(lines, _)| lines.lines.iter().map(|(line, _)| line.chars().count()).sum::<usize>()).unwrap();
+        (value_box, lines, at)
+    };
+    // A few characters more than the cell holds on one line at 2.5 mm.
+    let one = fonts.lines("\u{6771}", 2.5, None, &TextStyle::default()).unwrap().lines[0].1;
+    let (value_box, _, _) = set("left", "\u{6771}");
+    let fit = (value_box.size().x / one).floor() as usize;
+    let name: String = "\u{6771}\u{4eac}\u{7cbe}\u{5bc6}\u{6a5f}\u{68b0}\u{88fd}\u{9020}\u{682a}\u{5f0f}\u{4f1a}\u{793e}\u{958b}\u{767a}\u{90e8}"
+        .chars()
+        .cycle()
+        .take(fit + 3)
+        .collect();
+
+    let (_, left, left_at) = set("left", &name);
+    let (_, centred, at) = set("centre", &name);
+    let count = left.lines.len();
+    assert!(count >= 2, "{left:?}");
+    assert_eq!(centred.lines, left.lines, "the same lines either way");
+    // Aligned left, the lines run down from the box's top: its first line's capitals reach it.
+    let cap = value_box.max.y - left_at.y;
+    assert!((2.5 - 1e-9..=3.5 + 1e-9).contains(&cap), "set {cap} mm high");
+    assert!((left_at.x - value_box.min.x).abs() < 1e-9, "{left_at:?}");
+    // Centred, they stand in the middle of the box's height.
+    let above = value_box.max.y - at.y - cap;
+    let under = at.y - (count - 1) as f64 * centred.pitch - value_box.min.y;
+    assert!(above > 0.2 && (above - under).abs() < 1e-9, "{above} mm above the first line, {under} mm under the last");
+    assert!((at.x - value_box.center().x).abs() < 1e-9, "{at:?}");
+}
+
 /// The least size a value shrinks to: 2.5 mm, or the cell's own size when smaller, and never under
 /// 40% of it (#25953).
 #[test]
