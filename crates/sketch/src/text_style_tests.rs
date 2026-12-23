@@ -501,3 +501,54 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         assert_eq!(missing_glyph_warning(None, &missing), None);
     }
 }
+
+/// IBM Plex Sans Variable, and the same font with its weight axis's default moved from 400 to 100, as
+/// Noto Sans CJK VF has it, each written as a file in a folder of its own: the two files and their folders.
+fn plex_and_plex_defaulting_to_thin() -> [(std::path::PathBuf, std::path::PathBuf); 2] {
+    let plex = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../look/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+    let regular = std::fs::read(&plex).unwrap();
+    let mut thin = regular.clone();
+    let be16 = |b: &[u8], at: usize| usize::from(u16::from_be_bytes([b[at], b[at + 1]]));
+    let be32 = |b: &[u8], at: usize| usize::try_from(u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])).unwrap();
+    let fvar = (0..be16(&thin, 4)).map(|i| 12 + 16 * i).find(|&r| &thin[r..r + 4] == b"fvar").map(|r| be32(&thin, r + 8)).unwrap();
+    let (axes, count, size) = (fvar + be16(&thin, fvar + 4), be16(&thin, fvar + 8), be16(&thin, fvar + 10));
+    let wght = (0..count).map(|i| axes + i * size).find(|&a| &thin[a..a + 4] == b"wght").unwrap();
+    // The axis record: its tag, then its least, default and greatest values as 16.16 numbers.
+    assert_eq!(&thin[wght + 8..wght + 12], &(400_i32 << 16).to_be_bytes(), "Plex's default is Regular");
+    thin[wght + 8..wght + 12].copy_from_slice(&(100_i32 << 16).to_be_bytes());
+    let root = std::env::temp_dir().join(format!("solidcraft-variable-regular-{}", std::process::id()));
+    [("regular", regular), ("thin", thin)].map(|(name, bytes)| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("IBMPlexSans-Variable.ttf");
+        std::fs::write(&file, bytes).unwrap();
+        (file, dir)
+    })
+}
+
+/// Intcad (INT-1645): a variable font whose weight axis defaults to Thin, as Noto Sans CJK VF does, is
+/// set at Regular (400), however it is found: named by its file, by its family in a folder of fonts,
+/// or as a font to fall back to. Its strokes are then wider than at its default. Bold still sets it at
+/// 700, and a variable font whose default is Regular already is set as before.
+#[test]
+fn a_variable_font_made_thin_by_default_is_set_at_regular() {
+    let [(regular, regular_dir), (thin, thin_dir)] = plex_and_plex_defaulting_to_thin();
+    let named = |file: &std::path::Path| font_data(Some(&file.to_string_lossy())).unwrap().weight;
+    assert_eq!((named(&regular), named(&thin)), (None, Some(400.0)));
+    let family = crate::fonts::face_family(&font_data(Some(&thin.to_string_lossy())).unwrap()).unwrap();
+    let in_folder = |dir: &std::path::Path| crate::fonts::find_family_in(&[dir.to_path_buf()], &family).unwrap().unwrap().weight;
+    assert_eq!((in_folder(&regular_dir), in_folder(&thin_dir)), (None, Some(400.0)), "{family}");
+    let fallen_back = |file: &std::path::Path| crate::fonts::face_at(file, 0).unwrap().weight;
+    assert_eq!((fallen_back(&regular), fallen_back(&thin)), (None, Some(400.0)));
+    let (bold, _) = crate::font_data_styled(Some(&thin.to_string_lossy()), true, false).unwrap();
+    assert_eq!(bold.weight, Some(700.0));
+
+    // The letter l set at Regular is wider than the same font's default instance, its 400 outlines
+    // taken for 100: Regular stands halfway to Bold on the moved axis.
+    let width = |file: &std::path::Path| {
+        let (lo, hi) = extent(&text_geometry_styled(Some(&file.to_string_lossy()), "l", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap());
+        hi.x - lo.x
+    };
+    let (at_default, at_regular) = (width(&regular), width(&thin));
+    assert!(at_regular > 1.05 * at_default, "{at_default} {at_regular}");
+}

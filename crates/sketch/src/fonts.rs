@@ -61,6 +61,14 @@ enum FontBytes {
 }
 
 impl FontData {
+    /// Intcad (INT-1645): face `index` of a font file read from `path`, set at Regular on its
+    /// weight axis where its default stands elsewhere ([`variable_regular`]).
+    fn found(path: PathBuf, bytes: Arc<Vec<u8>>, index: u32) -> FontData {
+        let mut data = FontData { bytes: FontBytes::File(path, bytes), index, weight: None };
+        data.weight = variable_regular(&data);
+        data
+    }
+
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
             FontBytes::Builtin(bytes) => bytes,
@@ -103,7 +111,7 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
         let index = 0;
         ttf_parser::Face::parse(&bytes, index)
             .map_err(|e| SketchError::Invalid(format!("font file `{name}` is not a TrueType/OpenType font: {e}")))?;
-        return Ok(FontData { bytes: FontBytes::File(path, bytes), index, weight: None });
+        return Ok(FontData::found(path, bytes, index));
     }
     find_family_in(&font_dirs(), name)?
         .ok_or_else(|| SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path")))
@@ -227,6 +235,22 @@ pub(crate) fn variable_bold(data: &FontData) -> Option<f32> {
     (axis.def_value < 600.0 && axis.max_value >= 600.0).then(|| 700_f32.clamp(axis.min_value, axis.max_value))
 }
 
+/// The weight fonts name Regular.
+const REGULAR_WEIGHT: f32 = 400.0;
+
+/// Intcad (INT-1645): Regular on a variable face's weight axis, 400, when the face's default stands
+/// elsewhere on an axis that reaches 400. A variable face is set at its default unless told
+/// otherwise, and some are made with a default far from Regular: Noto Sans CJK VF, as some Linux
+/// systems install it, defaults to 100 (Thin), so Chinese set in it came out hairline thin. None
+/// for a face with no weight axis, one whose default is Regular already, and one whose axis
+/// doesn't reach 400. Bold ([`variable_bold`]) sets the axis over this.
+pub(crate) fn variable_regular(data: &FontData) -> Option<f32> {
+    let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
+    let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
+    let reaches = axis.min_value <= REGULAR_WEIGHT && REGULAR_WEIGHT <= axis.max_value;
+    (reaches && (axis.def_value - REGULAR_WEIGHT).abs() > 0.5).then_some(REGULAR_WEIGHT)
+}
+
 /// An installed face whose family, full or PostScript name is `name`, searched in `dirs`.
 pub fn find_family_in(dirs: &[PathBuf], name: &str) -> Result<Option<FontData>> {
     Ok(find_style_in(dirs, name, false, false)?.map(|(data, _, _)| data))
@@ -242,7 +266,7 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
     let key = lookup_key(dirs, &want, bold, italic);
     let open = |(path, index, face_bold, face_italic): FoundFace, stamp: Option<FileStamp>| {
         let bytes = read_font_stamped(&path, stamp).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
-        Ok::<_, SketchError>((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic))
+        Ok::<_, SketchError>((FontData::found(path, bytes, index), face_bold, face_italic))
     };
     if let Some((kept, stamp)) = kept_lookup(&key) {
         let Some(face) = kept else { return Ok(None) };
@@ -536,7 +560,7 @@ fn face_tables(path: &Path, tag: &[u8; 4], largest: u32) -> Vec<FaceTable> {
 /// The face `index` of the font file at `path`, for a font found by searching.
 pub(crate) fn face_at(path: &Path, index: u32) -> Option<FontData> {
     let bytes = fallback::web_font_at(path).map_or_else(|| read_font(path).ok(), Some)?;
-    Some(FontData { bytes: FontBytes::File(path.to_path_buf(), bytes), index, weight: None })
+    Some(FontData::found(path.to_path_buf(), bytes, index))
 }
 
 /// The family name of a face.
