@@ -246,6 +246,14 @@ jobs:
           else
             echo "::warning::no staged package inputs came with the archive"
           fi
+          # The drawings the acceptance tests export are kept for a person to read: a test writes
+          # its sheet where INTCAD_DRAWING_SAMPLES names a folder, and the next step but one uploads
+          # what this shard's tests wrote there. Which fonts a sheet's Chinese is set in depends on
+          # the machine, so each target's sheets are kept.
+          mkdir -p "$WORK_DIR/drawing-samples"
+          INTCAD_DRAWING_SAMPLES="$WORK_DIR/drawing-samples"
+          if [ "$RUNNER_OS" = "Windows" ]; then INTCAD_DRAWING_SAMPLES=$(cygpath -w "$INTCAD_DRAWING_SAMPLES"); fi
+          export INTCAD_DRAWING_SAMPLES
           # The output goes to a file and is printed when nextest has ended, not through a pipe. A
           # test that leaves a process behind (nextest calls it leaky) leaves the pipe open too, and
           # the step then waits for that process: a Windows shard whose tests had ended after 18
@@ -272,3 +280,12 @@ jobs:
           path: |
             ${{ env.WORK_DIR }}/report/junit.xml
             ${{ env.WORK_DIR }}/shard.log
+      - name: Upload the drawings this shard's tests exported
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workspace-drawing-samples-${{ inputs.target }}-${{ matrix.shard }}
+          retention-days: 14
+          # Most shards run none of the tests that write one.
+          if-no-files-found: ignore
+          path: ${{ env.WORK_DIR }}/drawing-samples

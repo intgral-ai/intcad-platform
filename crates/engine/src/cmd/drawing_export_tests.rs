@@ -3370,6 +3370,15 @@ fn the_nema_17_bracket_gets_a_gb_drawing_in_chinese() {
     let findings = check["findings"].as_array().unwrap();
     let (reply, pdf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
+    // Kept for a person to read, where `INTCAD_DRAWING_SAMPLES` names a folder: the sheet, and what
+    // the drawing says of the fonts it took and of each cell of its title block. Written before
+    // the checks that depend on the machine's fonts, so a machine they fail on still shows why.
+    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        let folder = std::path::Path::new(&folder);
+        std::fs::write(folder.join("nema17-bracket-gb-drawing.pdf"), &pdf).unwrap();
+        let said = json!({"font_fallbacks": drawing["font_fallbacks"], "title_block_cells": sheet["title_block_cells"], "check": check["findings"], "export": reply["notes"]});
+        std::fs::write(folder.join("nema17-bracket-gb-drawing.json"), serde_json::to_vec_pretty(&said).unwrap()).unwrap();
+    }
     let all = |what: &str, status: &str| {
         let listed = reply[what].as_array().unwrap();
         assert!(listed.iter().all(|one| one["status"] == status), "{what}: {reply}");
@@ -3410,8 +3419,4 @@ fn the_nema_17_bracket_gets_a_gb_drawing_in_chinese() {
     let (mut again, _) = nema_17_gb_drawing();
     let unstamped = json!({"sheet": "Sheet 1", "format": "pdf", "stamp": false});
     assert!(exported(&mut s, unstamped.clone()) == exported(&mut again, unstamped), "the same commands give the same unstamped PDF");
-
-    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
-        std::fs::write(std::path::Path::new(&folder).join("nema17-bracket-gb-drawing.pdf"), &pdf).unwrap();
-    }
 }
