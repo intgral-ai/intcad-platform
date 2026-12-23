@@ -478,17 +478,20 @@ fn parse(name: &str) -> Option<(PaperSize, String, bool)> {
 
 /// The title of the built-in template `name` ("ISO A3"), without making it; none for another name.
 pub fn title(name: &str) -> Option<String> {
-    parse(name).map(|(_, title, _)| title)
+    parse(name).map(|(_, title, _)| title).or_else(|| super::template_intcad::title(name))
 }
 
 /// Whether the built-in template `name` is an assembly's; none for another name.
 pub fn assembly(name: &str) -> Option<bool> {
-    parse(name).map(|(.., assembly)| assembly)
+    parse(name).map(|(.., assembly)| assembly).or_else(|| super::template_intcad::assembly(name))
 }
 
-/// The built-in template `name` ([`BUILT_INS`]), made now; none for another name.
+/// The built-in template `name` ([`BUILT_INS`], then Intcad's own:
+/// [`super::template_intcad::BUILT_INS`]), made now; none for another name.
 pub fn built_in(name: &str) -> Option<Result<Drawing>> {
-    let (size, title, assembly) = parse(name)?;
+    let Some((size, title, assembly)) = parse(name) else {
+        return super::template_intcad::built_in(name);
+    };
     let (note, kind) = if assembly { (ASSEMBLY_NOTE, ASSEMBLY_TYPE) } else { (PART_NOTE, PART_TYPE) };
     // Every size lies flat, A4 too: a sheet stands upright only when Portrait is chosen (#21676).
     Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note, kind))

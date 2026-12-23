@@ -256,7 +256,9 @@ fn a_drawing_starts_from_a_template() {
     };
     let (listed, marked) = default(&mut s);
     let names: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, template::BUILT_INS);
+    // Upstream's built-ins, then Intcad's own.
+    let built_ins: Vec<&str> = template::BUILT_INS.iter().chain(solidcraft_doc::drawing::template_intcad::BUILT_INS).copied().collect();
+    assert_eq!(names, built_ins);
     assert_eq!(marked, [json!({"name": "iso-a3-part", "title": "ISO A3", "assembly": false, "default": true})]);
     let made = run(&mut s, "drawing.create", json!({}));
     assert_eq!((&made["sheets"][0]["size_mm"], &made["projection"]), (&json!([420.0, 297.0]), &json!("third")));
@@ -5810,4 +5812,86 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+}
+
+/// Intcad (INT-1597): a drawing from a GB template is in simplified Chinese and in first angle on
+/// an upright A4 sheet, its title block the one of GB/T 10609.1 reading the part. A sheet metal
+/// part's templates show the sheet's thickness: the GB one after the material, upstream's sheet
+/// in a cell of its own. A projection asked for still wins over a template's.
+#[test]
+fn a_drawing_starts_from_a_gb_template() {
+    use solidcraft_doc::drawing::template_intcad;
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/nema17-bracket.json")).unwrap();
+    let mut s = Session::default();
+    for command in script["commands"].as_array().unwrap() {
+        run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+    }
+    // What each cell of the first sheet's title block shows.
+    let shown = |made: &Value| -> std::collections::BTreeMap<String, String> {
+        let cells = made["sheets"][0]["title_block_cells"].as_array().unwrap();
+        cells.iter().map(|cell| (cell["name"].as_str().unwrap().to_string(), cell["text"].as_str().unwrap().to_string())).collect()
+    };
+
+    let made = run(&mut s, "drawing.create", json!({"template": "gb-a4-part"}));
+    let sheet = &made["sheets"][0];
+    assert_eq!(
+        (&made["language"], &made["projection"], &sheet["size_mm"], &sheet["orientation"]),
+        (&json!("zh-CN"), &json!("first"), &json!([210.0, 297.0]), &json!("portrait")),
+        "{made}"
+    );
+    assert_eq!(open_one(&s).sheets[0].title_block, Some(template_intcad::gb_block(false)), "the GB block");
+    let cells = shown(&made);
+    for (name, text) in [
+        ("change_document_label", "更改文件号"),
+        ("change_date_label", "年、月、日"),
+        ("design_label", "设计"),
+        ("standardization_label", "标准化"),
+        ("review_label", "审核"),
+        ("process_label", "工艺"),
+        ("approval_label", "批准"),
+        ("stage_label", "阶段标记"),
+        ("mass_label", "重量"),
+        ("scale_label", "比例"),
+        ("sheets", "共 1 张   第 1 张"),
+        ("material", "Aluminum 5052-H32"),
+        ("organization", "Intcad"),
+        ("title", "NEMA 17 motor bracket"),
+        ("drawing_number", "IC-1001"),
+    ] {
+        assert_eq!(cells.get(name).map(String::as_str), Some(text), "{name}: {cells:?}");
+    }
+    assert_eq!(cells.len(), 62, "every cell but the projection symbol's shows text: {cells:?}");
+    run(&mut s, "drawing.close", json!({}));
+
+    let made = run(&mut s, "drawing.create", json!({"name": "On A3", "template": "gb-a3-sheet-metal"}));
+    let sheet = &made["sheets"][0];
+    assert_eq!(
+        (&sheet["size_mm"], &sheet["orientation"], &made["projection"]),
+        (&json!([420.0, 297.0]), &json!("landscape"), &json!("first")),
+        "{made}"
+    );
+    assert_eq!(shown(&made).get("material").map(String::as_str), Some("Aluminum 5052-H32  δ 2.00 mm"), "{made}");
+    run(&mut s, "drawing.close", json!({}));
+
+    let made = run(&mut s, "drawing.create", json!({"name": "ISO", "template": "iso-a4-sheet-metal"}));
+    assert_eq!(
+        (&made["language"], &made["projection"], &made["sheets"][0]["size_mm"]),
+        (&json!("en"), &json!("first"), &json!([297.0, 210.0])),
+        "{made}"
+    );
+    assert_eq!(open_one(&s).sheets[0].title_block, Some(template_intcad::iso_sheet_metal_block()));
+    let cells = shown(&made);
+    let cell = |name: &str| cells.get(name).map(String::as_str);
+    assert_eq!(
+        (cell("material"), cell("thickness"), cell("general_tolerances")),
+        (Some("Aluminum 5052-H32"), Some("2.00 mm"), Some(template::PART_NOTE)),
+        "{cells:?}"
+    );
+    // Every label and every value of this part fits its cell at the cell's own size.
+    let unfit: Vec<&Value> = made["sheets"][0]["title_block_cells"].as_array().unwrap().iter().filter(|cell| cell.get("notes").is_some()).collect();
+    assert!(unfit.is_empty(), "{unfit:?}");
+    run(&mut s, "drawing.close", json!({}));
+
+    let made = run(&mut s, "drawing.create", json!({"name": "Third angle", "template": "gb-a4-part", "projection": "third"}));
+    assert_eq!(made["projection"], json!("third"), "{made}");
 }

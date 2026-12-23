@@ -173,7 +173,8 @@ fn the_template_list_matches_its_output_schema() {
     let schema = schema.as_value();
     let r = s.execute("drawing.template.list", &json!({})).unwrap();
     assert!(conforms(schema, schema, &r) && r.get("param_warnings").is_none(), "{r} doesn't match {schema}");
-    assert_eq!(r["templates"].as_array().map(Vec::len), Some(10));
+    // Upstream's ten built-ins and Intcad's twenty.
+    assert_eq!(r["templates"].as_array().map(Vec::len), Some(30));
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("drawing.template.list", &json!({"kind": "part"})).is_err());
 }

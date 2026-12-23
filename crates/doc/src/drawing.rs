@@ -102,6 +102,7 @@ mod sketch;
 pub mod symbol;
 pub mod table;
 pub mod template;
+pub mod template_intcad;
 pub mod thread_lines;
 pub mod view;
 
