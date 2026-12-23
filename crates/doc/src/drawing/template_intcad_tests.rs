@@ -10,8 +10,8 @@ fn made(name: &str) -> Drawing {
 /// Every one of Intcad's built-ins is a template on its paper, in first angle, the same bytes
 /// each time. A GB one is in Chinese with the GB block, upright on A4 and with 20 mm margins on A1
 /// and A0; a sheet metal one of upstream's sheet has upstream's part note and the block with a
-/// Thickness cell. Upstream's lookups find them, upstream's own names are none of them, and a
-/// name of neither is none.
+/// Thickness cell. No two are the same sheet for the same kind of design. Upstream's lookups find
+/// them, upstream's own names are none of them, and a name of neither is none.
 #[test]
 fn every_built_in_is_a_template_in_first_angle() {
     let mut seen = BTreeSet::new();
@@ -46,7 +46,9 @@ fn every_built_in_is_a_template_in_first_angle() {
         assert_eq!(template::built_in(name).unwrap().unwrap().to_json().unwrap(), d.to_json().unwrap(), "{name}");
         assert_eq!((template::title(name), template::assembly(name)), (title(name), assembly(name)), "{name}");
         assert_eq!(d.to_json().unwrap(), made(name).to_json().unwrap(), "{name}: the same bytes");
-        assert!(seen.insert(d.to_json().unwrap()), "{name}: a built-in of its own");
+        // A part's GB template and an assembly's of one size are the same sheet: GB/T 10609.1 has
+        // one title block for both, and what tells them apart is whose template it is.
+        assert!(seen.insert((d.to_json().unwrap(), assembly(name))), "{name}: a built-in of its own");
     }
     for &name in template::BUILT_INS {
         assert!(built_in(name).is_none() && title(name).is_none() && assembly(name).is_none(), "{name}");
