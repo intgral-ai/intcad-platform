@@ -85,7 +85,7 @@ impl JsonSchema for CrashReport {
                 "notes": {"description": "What the report could not record, and why."},
                 "path": {"description": "The report's folder on this computer.", "type": "string"},
                 "design_path": path("design"),
-                "replay_path": path("replay (`solidcraft-cli run <replay_path> --in <design_path>`)"),
+                "replay_path": path("replay (`intcad-cli run <replay_path> --in <design_path>`)"),
                 "minidump_path": path("minidump"),
                 "param_warnings": {"description": "In the warn parameter-check mode: what the call's parameters got wrong.", "type": "array", "items": {"type": "string"}}
             }
@@ -405,7 +405,7 @@ pub(crate) static PROFILE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(()
 #[path = "diagnostics_tests.rs"]
 mod tests;
 
-/// File a problem report on tickets.solidcraft.io for the person using SolidCraft, as the report
+/// File a problem report on tickets.solidcraft.io for the person using Intcad, as the report
 /// dialog would: the app gathers system info, the failed operation, the log and a screenshot,
 /// sends them as a draft and opens it in the person's browser to review and file. Ask the person
 /// first. Their design and crash dumps are never sent on an agent's word: asking for them shows

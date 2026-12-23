@@ -65,7 +65,7 @@ fn failing(events: &[Event]) -> Option<usize> {
 /// # Errors
 /// Why there is none: the failure is no kernel call's, or a body it needs came from nothing traced.
 pub(crate) fn of_failure(events: &[Event], command: &str, error: &str, commit: &str) -> Result<KernelCase, String> {
-    let at = failing(events).ok_or_else(|| format!("the failure is SolidCraft's, not a kernel operation's: {error}"))?;
+    let at = failing(events).ok_or_else(|| format!("the failure is Intcad's, not a kernel operation's: {error}"))?;
     // the calls that made each body, and the records bodies came in as
     let mut maker: HashMap<u64, usize> = HashMap::new();
     let mut imported: HashMap<u64, (&solidcore_record::brep::Brep, bool, bool)> = HashMap::new();

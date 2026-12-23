@@ -1621,7 +1621,7 @@ impl Reader {
             }
             let is_field = matches!(key.as_str(), "part_number" | "description" | "revision" | "material" | "finish");
             if !is_field && METADATA_KNOWN.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
-                self.warn(format!("property `{name}` is a SolidCraft property name; skipped"));
+                self.warn(format!("property `{name}` is an Intcad property name; skipped"));
                 continue;
             }
             props.insert(key, value);

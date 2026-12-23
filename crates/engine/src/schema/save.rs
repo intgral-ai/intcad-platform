@@ -208,7 +208,7 @@ pub struct SaveResult {
     pub bytes: usize,
     /// The design's name once saved (a design with no name of its own takes the file's).
     pub name: String,
-    /// A file a newer SolidCraft saved: the format number it keeps.
+    /// A file a newer Intcad saved: the format number it keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_format: Option<String>,
     /// A requested model cache was omitted and the next open will rebuild the design (#18815).

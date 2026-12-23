@@ -120,7 +120,7 @@ pub struct FileTrashResult {
     /// The design file that was moved to the system Trash.
     pub path: String,
     /// Always true: the file is in the system Trash, where the operating system can put it back.
-    /// SolidCraft never deletes a design file for good.
+    /// Intcad never deletes a design file for good.
     pub trashed: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

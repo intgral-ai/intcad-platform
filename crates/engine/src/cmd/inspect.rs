@@ -149,7 +149,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              unsaved (changes its file does not hold, as document.inspect's dirty), disk ({len, modified_ns}: size in bytes and \
              modification time in nanoseconds since the Unix epoch as a decimal string, when it was opened or last saved; \
              null without a file, in the browser, or when they could not be read), \
-             document_id (as document.revision), version (the SolidCraft version that answers this, \
+             document_id (as document.revision), version (the Intcad version that answers this, \
              from its running build). In a plugin run: the design the run started on, as it was before the run. Read-only",
         ),
     CommandSpec::new("sketch.inspect", "Inspect Sketch", crate::checked!("sketch.inspect", sketch_inspect))

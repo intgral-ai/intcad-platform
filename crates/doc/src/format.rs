@@ -293,7 +293,7 @@ const DESIGN_ALIASES: [Alias; 1] = [Alias { format: 29, name: "physical-material
 /// Designs (`solidcraft/N`): the upgrade steps written out up to format 22, then the change files
 /// in `src/format/`.
 pub const DESIGN: Family<'static> = Family {
-    app: "SolidCraft",
+    app: "Intcad",
     noun: "design",
     prefix: "solidcraft/",
     legacy_prefix: Some(LEGACY_FORMAT_PREFIX),
@@ -305,7 +305,7 @@ pub const DESIGN: Family<'static> = Family {
 /// Drawings (`solidcraft-drawing/N`, #3890): format 1 is the first drawing record, and every later
 /// change is a file in `src/drawing/format/`.
 pub const DRAWING: Family<'static> = Family {
-    app: "SolidCraft",
+    app: "Intcad",
     noun: "drawing",
     prefix: "solidcraft-drawing/",
     legacy_prefix: None,
@@ -677,7 +677,7 @@ pub fn read(s: &str) -> Result<Document> {
     };
     if let Some(newer) = DESIGN.newer(header.version, header.applied.as_deref()) {
         let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
-            .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+            .map_err(|e| DocError::Invalid(format!("not a design: {e}")))?;
         let (version, applied) = DESIGN.take_version(&mut v)?;
         return crate::newer_file::read(v, version, applied, newer, raw_drawings);
     }
@@ -704,10 +704,10 @@ pub fn read(s: &str) -> Result<Document> {
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
-        .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+        .map_err(|e| DocError::Invalid(format!("not a design: {e}")))?;
     // Another program's `.json` has none of a design's marks; say that, not which field is missing.
     if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
-        return Err(DocError::Invalid("not a SolidCraft design".into()));
+        return Err(DocError::Invalid("not a design".into()));
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     decode(v, version, applied.as_deref(), raw_drawings)
@@ -1992,9 +1992,9 @@ mod tests {
         // The number reads as Rust reads a `u32`, a leading `+` included, as in a design's tag.
         assert_eq!(DRAWING.version_of("solidcraft-drawing/+1"), Some(1));
         let error = DRAWING.take_version(&mut serde_json::json!({"format": format_string(FORMAT)})).unwrap_err().to_string();
-        assert_eq!(error, format!("not a SolidCraft drawing (format `solidcraft/{FORMAT}`)"));
+        assert_eq!(error, format!("not a drawing (format `solidcraft/{FORMAT}`)"));
         let error = read(&serde_json::json!({"format": DRAWING.format_string(1)}).to_string()).unwrap_err().to_string();
-        assert_eq!(error, "not a SolidCraft design (format `solidcraft-drawing/1`)");
+        assert_eq!(error, "not a design (format `solidcraft-drawing/1`)");
     }
 
     /// Every refusal names its family: a design's read exactly as they did before drawings had one
@@ -2022,10 +2022,10 @@ mod tests {
             assert_eq!(says(&DRAWING, tagged(&DRAWING, n)), Some(Newer { format: n, reads_up_to: current, unknown_changes: vec![] }));
         }
         for (family, noun) in [(&DESIGN, "design"), (&DRAWING, "drawing")] {
-            assert_eq!(refusal(family, tagged(family, 0)), format!("not a SolidCraft {noun} (format 0)"));
-            assert_eq!(refusal(family, json!([])), format!("not a SolidCraft {noun} (expected a JSON object)"));
-            assert_eq!(refusal(family, json!({"format": 1})), format!("not a SolidCraft {noun} (format is not a string)"));
-            assert_eq!(refusal(family, json!({"format": ""})), format!("not a SolidCraft {noun} (format ``)"));
+            assert_eq!(refusal(family, tagged(family, 0)), format!("not a {noun} (format 0)"));
+            assert_eq!(refusal(family, json!([])), format!("not a {noun} (expected a JSON object)"));
+            assert_eq!(refusal(family, json!({"format": 1})), format!("not a {noun} (format is not a string)"));
+            assert_eq!(refusal(family, json!({"format": ""})), format!("not a {noun} (format ``)"));
             // `format_pending`'s caps, on both sides of each.
             let mut file = tagged(family, 1);
             file["format_pending"] = vec!["x".repeat(128); 1000].into();
@@ -2043,7 +2043,7 @@ mod tests {
         let file = json!({"format": format_string(next), "format_pending": ["c-later"]});
         assert_eq!(says(&design, file), Some(Newer { format: next, reads_up_to: next, unknown_changes: vec!["c-later".into()] }));
         assert!(matches!(DESIGN.take_version(&mut json!({})), Ok((1, None))));
-        assert_eq!(refusal(&DRAWING, json!({})), "not a SolidCraft drawing (no format)");
+        assert_eq!(refusal(&DRAWING, json!({})), "not a drawing (no format)");
     }
 
     /// One drawing change pending, as a drawing's first change will be: the build writes format 2
@@ -2075,7 +2075,7 @@ mod tests {
         assert_eq!(drawing.newer(3, None).unwrap(), Newer { format: 3, reads_up_to: 2, unknown_changes: vec![] });
         assert_eq!(open(json!({"format": "solidcraft-drawing/3"})).unwrap(), Vec::<String>::new());
         // An upgrade called without `take_version` still says format 0 isn't one.
-        assert_eq!(drawing.upgrade(&mut json!({}), 0, None).unwrap_err().to_string(), "not a SolidCraft drawing (format 0)");
+        assert_eq!(drawing.upgrade(&mut json!({}), 0, None).unwrap_err().to_string(), "not a drawing (format 0)");
     }
 
     /// `format_pending` is read and checked: a damaged list is refused, a list of changes this
@@ -4192,17 +4192,17 @@ mod tests {
         assert!(why.starts_with("damaged design: the number ") && why.ends_with(" is out of range"), "{why}");
 
         // Header errors match Family::take_version exactly.
-        assert_eq!(read("[]").unwrap_err().to_string(), "not a SolidCraft design (expected a JSON object)");
+        assert_eq!(read("[]").unwrap_err().to_string(), "not a design (expected a JSON object)");
         for other in ["{}", r#"{"hello":1}"#, r#"{"mcpServers":{"demo":{"command":"x"}}}"#] {
-            assert_eq!(read(other).unwrap_err().to_string(), "not a SolidCraft design", "{other}");
+            assert_eq!(read(other).unwrap_err().to_string(), "not a design", "{other}");
         }
-        assert_eq!(read(r#"{"format":123}"#).unwrap_err().to_string(), "not a SolidCraft design (format is not a string)");
-        assert_eq!(read(r#"{"format":"solidcraft/0"}"#).unwrap_err().to_string(), "not a SolidCraft design (format 0)");
+        assert_eq!(read(r#"{"format":123}"#).unwrap_err().to_string(), "not a design (format is not a string)");
+        assert_eq!(read(r#"{"format":"solidcraft/0"}"#).unwrap_err().to_string(), "not a design (format 0)");
         assert_eq!(
             read(&format!(r#"{{"format":"{}","format_pending":42}}"#, format_string(FORMAT))).unwrap_err().to_string(),
             "damaged design: `format_pending` is not a short list of names"
         );
-        assert!(read("{bad json").unwrap_err().to_string().starts_with("not a SolidCraft design: "));
+        assert!(read("{bad json").unwrap_err().to_string().starts_with("not a design: "));
 
         // Legacy format 1 still upgrades through Value-level migrations identically.
         let legacy = r#"{"format":"solidcraft/1","name":"Old","params":[],"features":[],"appearances":{"Body1":[51,102,153]}}"#;
@@ -4252,7 +4252,7 @@ mod tests {
             newer[key] = Value::Array((1..=max + 1).map(record).collect());
             let why = read(&newer.to_string()).unwrap_err().to_string();
             assert!(
-                why.contains("saved by a newer SolidCraft") && why.contains("document too large") && why.ends_with("Update SolidCraft to open it"),
+                why.contains("saved by a newer Intcad") && why.contains("document too large") && why.ends_with("Update Intcad to open it"),
                 "{key}: {why}"
             );
         }

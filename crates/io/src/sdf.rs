@@ -92,7 +92,7 @@ fn distinct_files(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Has
 pub(crate) fn decal_obj(name: &str, corners: &[Vec3; 4]) -> Option<String> {
     let (normal, front, back) = solidcraft_kernel::affine::offset_quad(corners.map(|p| [p.x, p.y, p.z]), DECAL_LIFT_MM)?;
     let normal = Vec3::new(normal[0], normal[1], normal[2]);
-    let mut obj = format!("# Exported by SolidCraft: decal {name}; units: m, Z up\no {name}\n");
+    let mut obj = format!("# Exported by Intcad: decal {name}; units: m, Z up\no {name}\n");
     for [x, y, z] in front.into_iter().chain(back) {
         obj += &format!("v {}\n", triple(Vec3::new(x, y, z) * 1e-3));
     }
@@ -286,7 +286,7 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
     );
     let gravity = gravity_text(options.gravity);
     let sdf = format!(
-        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n    <link name=\"link\">\n{gravity}{inertial_xml}{visuals}    </link>\n  </model>\n</sdf>\n",
+        "<?xml version=\"1.0\"?>\n<!-- Exported by Intcad; units: m, kg -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n    <link name=\"link\">\n{gravity}{inertial_xml}{visuals}    </link>\n  </model>\n</sdf>\n",
         options.is_static
     );
     out.files.push(("model.config".into(), config.into_bytes()));
@@ -590,7 +590,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
         attr(&options.description)
     );
     let sdf = format!(
-        "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n{links}{joints}  </model>\n</sdf>\n",
+        "<?xml version=\"1.0\"?>\n<!-- Exported by Intcad; units: m, kg, rad -->\n<sdf version=\"{version}\">\n  <model name=\"{name_xml}\">\n    <static>{}</static>\n{links}{joints}  </model>\n</sdf>\n",
         options.is_static
     );
     let files = files.into_iter().map(|(file, bytes)| (in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file), bytes)).collect();

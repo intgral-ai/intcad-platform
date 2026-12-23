@@ -274,10 +274,8 @@ struct Node {
 /// one of `only` (all of them when `only` is empty), with its input schema as the parameter type
 /// and its output schema as the result type. The text depends only on the build.
 pub fn declarations(only: &[&str]) -> String {
-    let mut out = format!(
-        "// SolidCraft {} code mode: the globals of a run_script script. Generated from the command registry.\n\n",
-        env!("CARGO_PKG_VERSION")
-    );
+    let mut out =
+        format!("// Intcad {} code mode: the globals of a run_script script. Generated from the command registry.\n\n", env!("CARGO_PKG_VERSION"));
     for (_, alias, ty) in ALIASES {
         let _ = writeln!(out, "type {alias} = {ty};");
     }

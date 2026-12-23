@@ -81,7 +81,7 @@ fn an_a3_sheet_is_its_size_in_points() {
     let file = text(&bytes);
     assert!(file.starts_with("%PDF-"), "{}", &file[..20]);
     assert!(file.contains("/MediaBox [0 0 1190.5511 841.8898]"), "{file}");
-    assert!(file.contains(&format!("/Producer (SolidCraft {})", env!("CARGO_PKG_VERSION"))), "{file}");
+    assert!(file.contains(&format!("/Producer (Intcad {})", env!("CARGO_PKG_VERSION"))), "{file}");
     assert!(!file.contains("/Title"), "no title asked for: {file}");
 }
 
@@ -725,7 +725,7 @@ fn flat_pdf_omits_optional_content_and_preserves_vector_paint() {
             .map(|value| value.trim_ascii().to_vec())
             .collect::<Vec<_>>()
     };
-    let producer = format!("(SolidCraft {})", env!("CARGO_PKG_VERSION"));
+    let producer = format!("(Intcad {})", env!("CARGO_PKG_VERSION"));
     for (key, expected) in [
         ("/MediaBox", "[0 0 595.2756 841.8898]"),
         ("/Producer", producer.as_str()),
@@ -813,7 +813,7 @@ fn flat_pdf_reproduces_the_original_p1_a3_sample_bytes() {
     let info = bytes.windows(7).position(|w| w == b"5 0 obj").unwrap();
     assert_eq!(info, 726);
     assert_eq!(format!("{:x}", sha2::Sha256::digest(&bytes[..info])), "244c7249a610d749171ba3b4c1ca00bcdbd5fd7bbc773b460b209b6c96bcf5c8");
-    assert!(text(&bytes[info..]).contains(concat!("/Producer (SolidCraft ", env!("CARGO_PKG_VERSION"), ")")));
+    assert!(text(&bytes[info..]).contains(concat!("/Producer (Intcad ", env!("CARGO_PKG_VERSION"), ")")));
     assert_eq!(pdf(&sheet, &options), bytes);
     assert!(check_xref(&bytes).is_ok());
 }

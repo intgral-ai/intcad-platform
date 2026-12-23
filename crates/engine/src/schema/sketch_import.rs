@@ -650,7 +650,7 @@ pub struct DrawingInserted {
     /// and points it holds. Left out otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<InsertedLayer>,
-    /// What the reading kept as drawn but warns about: each SVG curve SolidCraft's curve check
+    /// What the reading kept as drawn but warns about: each SVG curve Intcad's curve check
     /// refuses, by its number in the drawing and its ends, so a body made from it would fail.
     /// Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -949,7 +949,7 @@ fn drawing_format_schema(_: &mut SchemaGenerator) -> Schema {
 /// A box around drawn geometry, in millimetres: what `sketch.insert_dxf` and `sketch.insert_svg`
 /// size against when the caller gives a `width`. A DXF's coordinates are taken as they are; an
 /// SVG's user units are scaled by what its `width` and `viewBox` say, and a file that names no
-/// size is read at 96 dpi. The box is in SolidCraft's y-up coordinates, so a file whose y axis
+/// size is read at 96 dpi. The box is in Intcad's y-up coordinates, so a file whose y axis
 /// points down (an SVG) comes back turned over: a viewBox `0 0 20 10` at 1 mm per unit is
 /// `min: [0, -10]`, `max: [20, 0]`.
 #[derive(Debug, Serialize, JsonSchema)]

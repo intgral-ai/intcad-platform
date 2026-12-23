@@ -1382,7 +1382,7 @@ fn hash_plain_json_content(bytes: &[u8]) -> Result<String> {
     // Plain designs have no cache entries. Ignore layout of JSON text and object order.
     let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
     if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
-        return Err(invalid("this JSON is not a SolidCraft design"));
+        return Err(invalid("this JSON is not a design"));
     }
     let mut hash = Sha256::new();
     hash.update(b"json\0");
@@ -1398,7 +1398,7 @@ pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
     if is_design_container(bytes) {
         let mut reader = PackageReader::new(Cursor::new(bytes))?;
         if drawing::container_kind(&mut reader)? == FileKind::Drawing {
-            return Err(invalid("this file is a SolidCraft drawing, not a design"));
+            return Err(invalid("this file is a drawing, not a design"));
         }
         let document = reader.document(max_design())?;
         hash_container_content(&mut reader, &document)
@@ -1429,7 +1429,7 @@ impl ComponentLinks {
     fn paths(self) -> Result<Vec<String>> {
         // The design reader also accepts untagged format 1 documents.
         if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
-            return Err(invalid("this file is not a SolidCraft design"));
+            return Err(invalid("this file is not a design"));
         }
         Ok(self.links.into_values().map(|link| link.path).collect())
     }
@@ -1477,7 +1477,7 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
         };
         let content_sha256 = (|| -> Result<String> {
             if drawing::container_kind(&mut reader)? == FileKind::Drawing {
-                return Err(invalid("this file is a SolidCraft drawing, not a design"));
+                return Err(invalid("this file is a drawing, not a design"));
             }
             let doc = document?;
             hash_container_content(&mut reader, &doc)
@@ -2096,7 +2096,7 @@ fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Docume
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
 fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
-        return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+        return Err(IoError::Invalid("this file is a drawing, not a design: open it as a drawing".into()));
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;

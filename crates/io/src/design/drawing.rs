@@ -67,7 +67,7 @@ pub(super) fn container_kind<R: Read + Seek>(reader: &mut PackageReader<R>) -> R
         Some(Value::String(content)) if content == DRAWING_CONTENT => Ok(FileKind::Drawing),
         // A later kind of content that still holds a design opens as one.
         Some(_) if reader.has_part("document.json") => Ok(FileKind::Design),
-        Some(other) => Err(invalid(format!("it holds {other}, which this version doesn't know: update SolidCraft to open it"))),
+        Some(other) => Err(invalid(format!("it holds {other}, which this version doesn't know: update Intcad to open it"))),
     }
 }
 
@@ -90,7 +90,7 @@ pub fn read_drawing(bytes: &[u8]) -> Result<Drawing> {
         return read_container(Cursor::new(bytes));
     }
     if file_kind(bytes)? == FileKind::Design {
-        return Err(IoError::Invalid("this file is a SolidCraft design, not a drawing: open it as a design".into()));
+        return Err(IoError::Invalid("this file is a design, not a drawing: open it as a design".into()));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| IoError::Invalid("drawing file is not UTF-8 JSON".into()))?;
     Ok(Drawing::from_json(text)?)
@@ -110,7 +110,7 @@ pub fn read_drawing_file(path: &str) -> Result<Drawing> {
 fn read_container<R: Read + Seek>(source: R) -> Result<Drawing> {
     let mut reader = PackageReader::new(source)?;
     if container_kind(&mut reader)? == FileKind::Design {
-        return Err(IoError::Invalid("this file is a SolidCraft design, not a drawing: open it as a design".into()));
+        return Err(IoError::Invalid("this file is a design, not a drawing: open it as a design".into()));
     }
     if reader.has_part("document.json") {
         return Err(invalid("a drawing container also holds a design's document.json"));
@@ -139,7 +139,7 @@ fn open_record<R: Read + Seek>(reader: &mut PackageReader<R>, bytes: &[u8]) -> R
     if bytes.len() > MAX_DRAWING_BYTES {
         return Err(invalid(format!("drawing too large (at most {} MiB)", MAX_DRAWING_BYTES >> 20)));
     }
-    let meta = extract_drawing_meta(bytes).map_err(|e| invalid(format!("not a SolidCraft drawing: {e}")))?;
+    let meta = extract_drawing_meta(bytes).map_err(|e| invalid(format!("not a drawing: {e}")))?;
     let mut parts = std::collections::BTreeMap::new();
     // Set aside where a release that can't read them looks past them (`image_files`), or, as nightly
     // builds saved them for a while, in `images`.
@@ -589,7 +589,7 @@ fn keep<R: Read + Seek>(reader: &mut PackageReader<R>, name: &str, bytes: &[u8],
         let bytes = reader.limited_part(&part, super::part_limit(&part))?;
         parts.push((part, bytes.into()));
     }
-    let note = format!("drawing `{label}` (saved by a newer SolidCraft, drawing format {format}, which this version can't read: {why})");
+    let note = format!("drawing `{label}` (saved by a newer Intcad, drawing format {format}, which this version can't read: {why})");
     Ok(KeptDrawing { parts, note })
 }
 

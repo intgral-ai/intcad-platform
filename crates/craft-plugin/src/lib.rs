@@ -1774,7 +1774,7 @@ pub fn parse_manifest_with_layouts(
         if newer && !manifest.capabilities.iter().any(|capability| capability == "shaders@0.2") {
             return Err(invalid(
                 "capabilities",
-                "tints, shader settings, chosen pictures and state grids need \"shaders@0.2\"; update SolidCraft or the plugin",
+                "tints, shader settings, chosen pictures and state grids need \"shaders@0.2\"; update Intcad or the plugin",
             ));
         }
         shader::validate(&manifest.shaders)?;

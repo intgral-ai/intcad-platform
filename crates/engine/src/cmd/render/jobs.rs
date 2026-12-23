@@ -746,7 +746,7 @@ pub(crate) fn prepare_with_metadata(
     let host = s.render_job_host().ok_or_else(|| {
         crate::EngineError::Disabled(
             command.into(),
-            "no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+            "no image host is installed; this command requires an image host, which intcad-cli run and exec do not install; use a headless MCP session or intcad-cli render"
                 .into(),
         )
     })?;

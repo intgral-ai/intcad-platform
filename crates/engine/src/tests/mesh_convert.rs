@@ -1629,7 +1629,7 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     held.host = "workshop-pc".into();
     design_lock::write(&design, &held).unwrap();
     let error = open();
-    assert!(error.contains("open in SolidCraft on workshop-pc"), "{error}");
+    assert!(error.contains("open in Intcad on workshop-pc"), "{error}");
     // Outside the folders the caller may use, the lock is not read to say who holds it.
     let refused = solidcraft_io::vfs::scoped(Some(Default::default()), open_any);
     assert!(!refused.contains("workshop-pc"), "{refused}");

@@ -131,7 +131,7 @@ pub struct LockOwner {
     pub host: String,
     /// The user's name.
     pub user: String,
-    /// The SolidCraft version.
+    /// The Intcad version.
     pub app: String,
     /// The process id.
     pub pid: u32,

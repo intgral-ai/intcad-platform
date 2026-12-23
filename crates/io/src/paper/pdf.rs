@@ -354,7 +354,7 @@ pub fn paper_pdf_pages_with_metadata(
         reports.push(on.report);
     }
     let mut doc = pdf.document_info(info);
-    doc.producer(TextStr(concat!("SolidCraft ", env!("CARGO_PKG_VERSION"))));
+    doc.producer(TextStr(concat!("Intcad ", env!("CARGO_PKG_VERSION"))));
     if let Some(title) = title {
         doc.title(TextStr(title));
     }

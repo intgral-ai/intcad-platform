@@ -670,7 +670,7 @@ pub(super) fn verify_with_contents<R: Read + Seek>(reader: &mut PackageReader<R>
         Err(why) => return invalid_report(format!("the entry is not a version {VERSION} provenance log: {why}")),
     };
     if envelope.kind != KIND {
-        return invalid_report("the entry is not a SolidCraft provenance log".to_owned());
+        return invalid_report("the entry is not an Intcad provenance log".to_owned());
     }
     let content = match read_content(reader) {
         Ok(content) => content,

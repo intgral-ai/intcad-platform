@@ -137,7 +137,7 @@ fn fix_for(field: &str) -> String {
         "name" => "Give \"name\" 1 to 80 printable characters on one line.",
         "version" => "Use a version such as \"1.0.0\": at most 32 letters, digits, dots, dashes and plus signs.",
         "min_host_version" => {
-            "Set \"min_host_version\" to the oldest supported SolidCraft version, such as \"0.1.0\". Update SolidCraft when the plugin needs a newer host."
+            "Set \"min_host_version\" to the oldest supported Intcad version, such as \"0.1.0\". Update Intcad when the plugin needs a newer host."
         }
         "optional_capabilities" => {
             "List capabilities the plugin can do without as name@major.minor; query the granted capabilities before using one. Required capabilities belong in \"capabilities\"."
@@ -151,7 +151,7 @@ fn fix_for(field: &str) -> String {
             "Name the component in \"runtime.module\": one lowercase file name ending in .wasm, such as \"gear-maker.wasm\", beside plugin.json."
         }
         "runtime.commands" => {
-            "List exact command ids from `solidcraft-cli commands`; a command that reaches past the open design also needs its group in runtime.permissions.command_groups. An importer lists none."
+            "List exact command ids from `intcad-cli commands`; a command that reaches past the open design also needs its group in runtime.permissions.command_groups. An importer lists none."
         }
         "runtime.entries" => {
             "Declare 1 to 32 entries, all commands, all importers or all exporters, each with its own name of lowercase letters, digits and dashes, such as \"make-gear\" (no underscores)."
@@ -168,7 +168,7 @@ fn fix_for(field: &str) -> String {
         }
         "runtime.permissions.input_folder" => "Remove \"input_folder\": only an importer reads the folder of the file it opens.",
         "runtime.permissions.net" => {
-            "Remove \"net\": SolidCraft gives plugins no network access. Read and write files through named folder grants instead."
+            "Remove \"net\": Intcad gives plugins no network access. Read and write files through named folder grants instead."
         }
         "runtime.limits.fuel" => {
             "Set \"fuel\" to a positive number up to 10000000000000. Above Max plugin fuel, Install asks the user to approve it."
@@ -177,10 +177,10 @@ fn fix_for(field: &str) -> String {
             "Set \"memory_mib\" to 1..4096. Above the user's ceiling (128 unless raised), Install asks the user to approve it."
         }
         "runtime.limits.deadline_ms" => {
-            "Set \"deadline_ms\" to a positive number within Max plugin guest time (ms) in Preferences › Plugins (in solidcraft-cli, max_deadline_ms in the --plugin-limits file). Importers keep their existing 600000 ms ceiling unless the user raises it further."
+            "Set \"deadline_ms\" to a positive number within Max plugin guest time (ms) in Preferences › Plugins (in intcad-cli, max_deadline_ms in the --plugin-limits file). Importers keep their existing 600000 ms ceiling unless the user raises it further."
         }
         "runtime.limits.host_calls" => {
-            "Set \"host_calls\" to a positive number within Max plugin host calls in Preferences › Plugins (in solidcraft-cli, max_host_calls in the --plugin-limits file)."
+            "Set \"host_calls\" to a positive number within Max plugin host calls in Preferences › Plugins (in intcad-cli, max_host_calls in the --plugin-limits file)."
         }
         "runtime.limits.stack_kib" => "Set \"stack_kib\" to 64..65536; a command may ask for at most 1024.",
         "capabilities" => "",
@@ -192,7 +192,7 @@ fn fix_for(field: &str) -> String {
     };
     if field == "capabilities" {
         return format!(
-            "List the capabilities the plugin uses: \"commands@0.2\" for a command plugin, \"formats@0.2\" for an importer (with \"evaluate@0.2\" to check its result) or an exporter. This SolidCraft serves {}, and still runs plugins built for 0.1.",
+            "List the capabilities the plugin uses: \"commands@0.2\" for a command plugin, \"formats@0.2\" for an importer (with \"evaluate@0.2\" to check its result) or an exporter. This Intcad serves {}, and still runs plugins built for 0.1.",
             served()
         );
     }
@@ -231,7 +231,7 @@ fn host_problem(e: &HostError) -> CheckProblem {
             "capabilities",
             reason.clone(),
             format!(
-                "Rebuild the plugin against this SolidCraft's {API} WIT (crates/craft-plugin/wit/plugin.wit) and list the capabilities it serves: {}.",
+                "Rebuild the plugin against this Intcad's {API} WIT (crates/craft-plugin/wit/plugin.wit) and list the capabilities it serves: {}.",
                 served()
             ),
         ),
@@ -241,7 +241,7 @@ fn host_problem(e: &HostError) -> CheckProblem {
         HostError::PermissionDenied { permission } if permission.starts_with("network import") => error_problem(
             "component",
             permission.clone(),
-            "Remove the network import: SolidCraft gives plugins no network access, so build without HTTP or socket crates.",
+            "Remove the network import: Intcad gives plugins no network access, so build without HTTP or socket crates.",
         ),
         HostError::LimitExceeded { limit } if limit.contains("manifest") => {
             error_problem("plugin.json", limit.clone(), "Keep plugin.json under 16 KiB: move long text into a README in the package.")
@@ -280,7 +280,7 @@ fn component_fix(reason: &str) -> String {
     }
     if reason.contains("import") {
         return format!(
-            "Import only the interfaces of the plugin's world, from {API}: world command-plugin for a command plugin, world importer-plugin for an importer, world exporter-plugin for an exporter. Generate the bindings from this SolidCraft's crates/craft-plugin/wit/plugin.wit."
+            "Import only the interfaces of the plugin's world, from {API}: world command-plugin for a command plugin, world importer-plugin for an importer, world exporter-plugin for an exporter. Generate the bindings from this Intcad's crates/craft-plugin/wit/plugin.wit."
         );
     }
     "Export the world's interface: `entry` for a command plugin (world command-plugin), `importer` for an importer (world importer-plugin), `formats-provider` for an exporter (world exporter-plugin), generated from crates/craft-plugin/wit/plugin.wit.".into()
@@ -473,7 +473,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
             Severity::Warning,
             "runtime.limits.memory_mib",
             format!("asks for {} MiB of memory, over the app's ceiling of {} MiB", runtime.limits.memory_mib, ceilings.max_memory_mib),
-            "Install asks the user to allow the extra memory; a plugin copied in by hand runs only once the user raises Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file).",
+            "Install asks the user to allow the extra memory; a plugin copied in by hand runs only once the user raises Max plugin memory (MiB) in Preferences › Plugins (in intcad-cli, max_memory_mib in the --plugin-limits file).",
         ));
     }
     if !runtime.is_importer() && runtime.limits.host_calls > ceilings.max_host_calls {
@@ -503,7 +503,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
         Severity::Warning,
         "component",
         "this build runs no plugins, so the component was not checked",
-        "Run the check with the desktop command line, solidcraft-cli.",
+        "Run the check with the desktop command line, intcad-cli.",
     ));
     result.problems.sort_by_key(|p| p.severity != Severity::Error);
     result.ok = !result.problems.iter().any(|p| p.severity == Severity::Error);
@@ -515,7 +515,7 @@ mod tests {
     /// #23498: the multi-memory refusal says what to build instead, not to export the world.
     #[test]
     fn a_multi_memory_refusal_has_its_own_fix() {
-        let fix = super::component_fix("this component needs WebAssembly multi-memory, which SolidCraft does not enable");
+        let fix = super::component_fix("this component needs WebAssembly multi-memory, which Intcad does not enable");
         assert!(fix.contains("one linear memory"), "{fix}");
     }
 }

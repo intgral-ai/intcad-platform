@@ -97,7 +97,7 @@ pub struct Summary {
     pub command: Option<String>,
     /// Times it happened.
     pub count: u64,
-    /// The version of SolidCraft it happened in.
+    /// The version of Intcad it happened in.
     pub version: String,
     /// The report's folder.
     pub path: String,
@@ -534,7 +534,7 @@ fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
     let said = if reason.is_empty() { "no reason given".to_string() } else { reason.clone() };
     let (message, location, kind) = if recovered {
         (
-            format!("The graphics device was lost and SolidCraft made a new one; the session went on: {said}"),
+            format!("The graphics device was lost and Intcad made a new one; the session went on: {said}"),
             "graphics device lost, replaced",
             "device_lost_recovered",
         )
@@ -571,9 +571,9 @@ fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
     }
     if let Some(id) = &written {
         if recovered {
-            solidcraft_geom::note!("SolidCraft graphics: device lost and replaced; recorded in {}", state.dir.join(id).display());
+            solidcraft_geom::note!("Intcad graphics: device lost and replaced; recorded in {}", state.dir.join(id).display());
         } else {
-            solidcraft_geom::note!("SolidCraft graphics: device lost; crash report {}", state.dir.join(id).display());
+            solidcraft_geom::note!("Intcad graphics: device lost; crash report {}", state.dir.join(id).display());
         }
     }
     written
@@ -738,7 +738,7 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
     if graphics_device_lost(&message, &location, std::thread::current().name()) {
         // What met the loss survives it (the window's painter, a command), and the app starts
         // again as for any lost device: not a crash to report.
-        solidcraft_geom::note!("SolidCraft graphics: the device was lost during GPU work ({location}); starting again");
+        solidcraft_geom::note!("Intcad graphics: the device was lost during GPU work ({location}); starting again");
         IN_HOOK.store(false, Ordering::SeqCst);
         return true;
     }
@@ -788,12 +788,12 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
                 q.push(p);
             }
         });
-        solidcraft_geom::note!("SolidCraft: internal error caught in a command; a crash report will be written");
+        solidcraft_geom::note!("Intcad: internal error caught in a command; a crash report will be written");
         true
     } else if on_pool {
         match hold_pool_panic(p) {
             PoolHold::Kept => {
-                solidcraft_geom::note!("SolidCraft: internal error caught in a command; a crash report will be written");
+                solidcraft_geom::note!("Intcad: internal error caught in a command; a crash report will be written");
                 true
             }
             PoolHold::Now(p) => {
@@ -837,7 +837,7 @@ enum PoolHold {
 fn write_panic_now(state: &State, p: &Panic) {
     let kind = if p.recovered { "kernel_panic_recovered" } else { "panic" };
     if let Some(id) = write_from_journal(state, kind, Some(p)) {
-        solidcraft_geom::note!("SolidCraft: internal error; crash report {}", state.dir.join(&id).display());
+        solidcraft_geom::note!("Intcad: internal error; crash report {}", state.dir.join(&id).display());
         if !p.recovered
             && let Ok(mut j) = state.journal.try_lock()
         {
@@ -1611,7 +1611,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
     let up = j.phase.as_ref().is_some_and(|(p, _)| p == RUNNING);
     if up && j.complete && native.is_none() && doing.is_none() && j.stuck.is_none() && was != "?" && was != build.version {
         solidcraft_geom::note!(
-            "SolidCraft: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
+            "Intcad: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
             build.version
         );
         return;
@@ -1638,14 +1638,14 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
                 frames.extend(walk.iter().filter_map(Value::as_str).take(MAX_FRAMES).map(|f| limited(f, 300)));
             }
             (
-                format!("SolidCraft {was} (started {when}) crashed with {name} ({code}) in {at} {during}"),
+                format!("Intcad {was} (started {when}) crashed with {name} ({code}) in {at} {during}"),
                 format!("native exception in {at}"),
                 format!("{code} {short} {}", startup_signature.map_or(signature_command.as_deref().unwrap_or("idle"), |(p, _)| p.as_str())),
                 frames,
             )
         }
         None => (
-            format!("SolidCraft {was} (started {when}) ended without a clean exit {during}"),
+            format!("Intcad {was} (started {when}) ended without a clean exit {during}"),
             match (&starting, doing) {
                 (Some((p, _)), _) => format!("unclean exit during startup: {p}"),
                 (None, c) => format!("unclean exit in {}", c.unwrap_or("(between commands)")),
@@ -1855,8 +1855,8 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             }
         }
         let reproduce = match (files.contains_key("replay"), files.contains_key("design")) {
-            (true, true) => Some(format!("solidcraft-cli crashes replay {id}")),
-            (true, false) => Some(format!("solidcraft-cli crashes replay {id}  (starts from a new design)")),
+            (true, true) => Some(format!("intcad-cli crashes replay {id}")),
+            (true, false) => Some(format!("intcad-cli crashes replay {id}  (starts from a new design)")),
             _ => None,
         };
         let environment = state.environment.lock().map(|e| e.clone()).unwrap_or_default();

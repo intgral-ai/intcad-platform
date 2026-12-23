@@ -276,7 +276,7 @@ pub struct SizeFamilyInfo {
     pub additional: Vec<String>,
 }
 
-/// What `frame.profile.list` returns: the built-in profiles, each SolidCraft's own parametric
+/// What `frame.profile.list` returns: the built-in profiles, each Intcad's own parametric
 /// definition, and the standard steel sizes by name.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProfileListResult {

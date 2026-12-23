@@ -205,7 +205,7 @@ pub struct InsertStepKeys {
     #[serde(default, deserialize_with = "folder_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub folder: Option<bool>,
-    /// For a FreeCAD file: its sketches and features rebuilt as SolidCraft features (the
+    /// For a FreeCAD file: its sketches and features rebuilt as Intcad features (the
     /// default), or only its solids as one Import feature.
     #[serde(default)]
     pub history: Option<HistoryParam>,
@@ -222,13 +222,13 @@ pub struct InsertStepKeys {
     /// other files): which reader reads it, `solidcraft` (the default) or `cadmpeg`.
     #[serde(default)]
     pub reader: Option<ReaderParam>,
-    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader: import only the body
+    /// For a STEP file (`.step`, `.stp`) read by Intcad's own reader: import only the body
     /// occurrence with this zero-based index, in the reader's order. A body that cannot be read
     /// keeps its index, and each placement of a repeated part has an index of its own. An index
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
-    /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
+    /// For a STEP file read by Intcad's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
     /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
@@ -462,7 +462,7 @@ pub struct StepInserted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
-    /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
+    /// `step.import`. Only for a STEP file read by Intcad's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_import: Option<StepImportHeader>,
     /// With `pmi: true`: what of the file's semantic PMI came in.

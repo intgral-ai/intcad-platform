@@ -256,7 +256,7 @@ impl DxfExportProfile {
             None | Some(Value::Null) => {}
             Some(v) if v.as_u64() == Some(DXF_PROFILE_VERSION) => {}
             Some(v) if v.as_u64().is_some_and(|n| n > DXF_PROFILE_VERSION) => {
-                return Err(refused(format!("the profile is version {v}; this SolidCraft reads version {DXF_PROFILE_VERSION}")));
+                return Err(refused(format!("the profile is version {v}; this Intcad reads version {DXF_PROFILE_VERSION}")));
             }
             Some(v) => return Err(refused(format!("`version` must be {DXF_PROFILE_VERSION}, not {v}"))),
         }

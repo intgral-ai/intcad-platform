@@ -365,8 +365,8 @@ fn a_set_from_a_newer_solidcraft_is_refused_and_kept() {
     let set = dir.join("part.sc.markups.json");
     let newer = r#"{"format":2,"next_id":1,"markups":[],"areas":[]}"#;
     std::fs::write(&set, newer).unwrap();
-    assert!(refusal(&mut s, "markup.list", json!({})).contains("newer SolidCraft"));
-    assert!(refusal(&mut s, "markup.add", json!({"at": [0.0, 0.0, 0.0], "text": "x"})).contains("newer SolidCraft"));
+    assert!(refusal(&mut s, "markup.list", json!({})).contains("newer Intcad"));
+    assert!(refusal(&mut s, "markup.add", json!({"at": [0.0, 0.0, 0.0], "text": "x"})).contains("newer Intcad"));
     assert_eq!(std::fs::read_to_string(&set).unwrap(), newer);
 }
 

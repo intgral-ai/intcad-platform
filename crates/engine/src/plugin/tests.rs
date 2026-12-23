@@ -418,7 +418,7 @@ fn manifest_checks_the_host_version_before_unknown_fields_and_capabilities() {
     let refused = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err();
     assert!(matches!(refused.host_error(), Some(HostError::InvalidManifest { field, .. }) if field == "min_host_version"), "{refused}");
     let text = refused.to_string();
-    assert!(text.contains("SolidCraft") && text.contains("999999.0.0") && text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    assert!(text.contains("Intcad") && text.contains("999999.0.0") && text.contains(env!("CARGO_PKG_VERSION")), "{text}");
 }
 
 #[test]
@@ -1078,8 +1078,8 @@ fn capability_refusals_are_plain_and_name_solidcraft() {
         m["capabilities"] = capabilities;
         parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string()
     };
-    assert_eq!(refusal(json!(["commands@0.3"])), "plugin: needs commands 0.3; update SolidCraft or the plugin");
-    assert!(refusal(json!(["commands@0.1", "viewport@0.1"])).contains("needs viewport 0.1, which this version of SolidCraft does not have"));
+    assert_eq!(refusal(json!(["commands@0.3"])), "plugin: needs commands 0.3; update Intcad or the plugin");
+    assert!(refusal(json!(["commands@0.1", "viewport@0.1"])).contains("needs viewport 0.1, which this version of Intcad does not have"));
     let mut old = manifest();
     old["runtime"]["api"] = json!("solidcraft:plugin@1.0.0");
     let old = parse_manifest(&serde_json::to_vec(&old).unwrap(), "sample").unwrap_err().to_string();
@@ -2591,7 +2591,7 @@ mod native {
         let inspection = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap();
         assert_eq!(inspection["within_host_limits"], false);
         assert_eq!(inspection["host_limits"]["max_memory_mib"], 128);
-        let refusal = "Sample: it asks for 200000000000 fuel, and plugins may use 100000000000. Install the plugin again and allow its fuel request, or raise Max plugin fuel in Preferences › Plugins (in solidcraft-cli, max_fuel in the --plugin-limits file).";
+        let refusal = "Sample: it asks for 200000000000 fuel, and plugins may use 100000000000. Install the plugin again and allow its fuel request, or raise Max plugin fuel in Preferences › Plugins (in intcad-cli, max_fuel in the --plugin-limits file).";
         assert_eq!(inspection["limits_error"], refusal);
         let before = s.doc.to_json();
         let error = f.run(&mut s).unwrap_err();
@@ -5729,7 +5729,7 @@ mod importers {
             let error = s.execute("doc.open", &json!({"path": put(&root, "work.smp", &work)})).unwrap_err();
             // It ran to the end: what it wrote (a W before the design) is what SolidCraft refuses.
             assert!(error.host_error().is_none_or(|e| !matches!(e, HostError::Exhausted { .. })), "{stopped}: {error}");
-            assert!(error.to_string().contains("a design SolidCraft can't read"), "{stopped}: {error}");
+            assert!(error.to_string().contains("a design Intcad can't read"), "{stopped}: {error}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6698,7 +6698,7 @@ mod importers {
         let error = s.execute("doc.open", &json!({"path": put(&root, "big.smp", &design())})).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file)."
+            "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in intcad-cli, max_memory_mib in the --plugin-limits file)."
         );
         // Opening a file has no time limit (Cancel stops it), so there is no time-limit message to
         // check here: see an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits.
@@ -7092,10 +7092,10 @@ mod exporters {
         }
         // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
         let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
-        assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        assert!(e.contains("`flat_faces` is for Intcad's own formats"), "{e}");
         // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
         let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
-        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
+        assert!(e.contains("`curved_faces` is for Intcad's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());
@@ -7264,7 +7264,7 @@ mod install_zip {
         std::fs::File::create(&data).unwrap().set_len(limit as u64 + 1).unwrap();
         for (path, says) in [(&app, "the .zip has no plugin.json"), (&data, "it is not a .zip file")] {
             let path = path.to_string_lossy();
-            let expected = format!("{path} is not a SolidCraft plugin package: {says}");
+            let expected = format!("{path} is not an Intcad plugin package: {says}");
             let installed = s.execute("plugin.install", &json!({"path": path})).unwrap_err().to_string();
             assert!(installed.contains(&expected), "{installed}");
             assert!(!installed.contains("too large"), "{installed}");
@@ -7886,7 +7886,7 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
             let refused = s.execute("plugin.install", &json!({"path":path,"dry_run":dry_run})).unwrap_err();
             assert!(matches!(refused.host_error(), Some(HostError::InvalidManifest { field, .. }) if field == "min_host_version"), "{refused}");
             let text = refused.to_string();
-            assert!(text.contains("SolidCraft") && text.contains("999999.0.0") && text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+            assert!(text.contains("Intcad") && text.contains("999999.0.0") && text.contains(env!("CARGO_PKG_VERSION")), "{text}");
             assert!(!root.join("plugins").exists() && s.plugin_state.grants.is_empty());
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -8310,7 +8310,7 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         assert_eq!(unpack(&deep).unwrap_err(), InstallError::NotOnePlugin);
         let newer = unpack(&zip(&[("plugin.json", &manifest_bytes("gears", json!(["commands@0.3"]))[..]), ("plugin.wasm", b"x")])).unwrap_err();
         assert!(matches!(&newer, InstallError::Manifest(HostError::UnsupportedCapability { .. })), "{newer}");
-        assert_eq!(newer.to_string(), "needs commands 0.3; update SolidCraft or the plugin");
+        assert_eq!(newer.to_string(), "needs commands 0.3; update Intcad or the plugin");
         // Through the command: refused, and the plugins folder is never created.
         let (mut s, root) = session("refused");
         let path = put(&root, "slip.zip", &zip(&[("plugin.json", good), ("plugin.wasm", b"x"), ("../evil", b"x")]));

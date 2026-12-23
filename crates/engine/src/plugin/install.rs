@@ -30,8 +30,8 @@ pub fn read_zip(path: &str) -> Result<Vec<u8>, String> {
 pub fn oversized(path: &str, len: u64) -> String {
     let manifest = |name: &String| name == "plugin.json" || name.ends_with("/plugin.json");
     match solidcraft_io::vfs::with_reader(path, safe_zip::entry_names) {
-        Ok(Err(safe_zip::Error::NotAZip(_))) => format!("{path} is not a SolidCraft plugin package: it is not a .zip file"),
-        Ok(Ok(names)) if !names.iter().any(manifest) => format!("{path} is not a SolidCraft plugin package: the .zip has no plugin.json"),
+        Ok(Err(safe_zip::Error::NotAZip(_))) => format!("{path} is not an Intcad plugin package: it is not a .zip file"),
+        Ok(Ok(names)) if !names.iter().any(manifest) => format!("{path} is not an Intcad plugin package: the .zip has no plugin.json"),
         _ => format!(
             "{path} is too large for a plugin package: {} MiB, where a package may be at most {} MiB",
             len.div_ceil(1 << 20),
@@ -159,7 +159,7 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
         .ok()
         .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
         .unwrap_or_default();
-    let manifest = craft_plugin::parse_manifest_with_layouts(text, &id, "SolidCraft", env!("CARGO_PKG_VERSION"), |file| {
+    let manifest = craft_plugin::parse_manifest_with_layouts(text, &id, "Intcad", env!("CARGO_PKG_VERSION"), |file| {
         files.iter().find(|f| f.path == file).map(|f| f.bytes.clone()).ok_or_else(|| super::layout_file_error(file, "file not found in the package"))
     })
     .map_err(crate::EngineError::from)

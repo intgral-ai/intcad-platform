@@ -107,8 +107,8 @@ pub fn design_text(bytes: &[u8]) -> String {
     }
     match std::str::from_utf8(bytes) {
         Ok(text) if serde_json::from_str::<IgnoredAny>(text).is_ok() => laid_out(text, budget(text.len())).0,
-        Ok(_) => summary("not JSON and not a SolidCraft container", bytes),
-        Err(_) => summary("not text and not a SolidCraft container", bytes),
+        Ok(_) => summary("not JSON and not an Intcad container", bytes),
+        Err(_) => summary("not text and not an Intcad container", bytes),
     }
 }
 
@@ -134,7 +134,7 @@ pub fn large_file_text(what: &str, mut source: impl Read) -> std::io::Result<Str
 fn container_text(bytes: &[u8]) -> String {
     let mut reader = match PackageReader::new(Cursor::new(bytes)) {
         Ok(reader) => reader,
-        Err(e) => return summary(&format!("a SolidCraft container that does not open ({})", one_line(&e)), bytes),
+        Err(e) => return summary(&format!("an Intcad container that does not open ({})", one_line(&e)), bytes),
     };
     // Each part is read by its place, not looked up by name, so names stored without the UTF-8
     // flag do not make reading every part quadratic.
@@ -159,7 +159,7 @@ fn container_text(bytes: &[u8]) -> String {
         let json = std::str::from_utf8(&part).ok().filter(|text| serde_json::from_str::<IgnoredAny>(text).is_ok());
         match json {
             Some(text) if name == "container.json" && depth(text) <= MAX_DEPTH => {
-                let _ = writeln!(out, "# SolidCraft container {}", compact(text));
+                let _ = writeln!(out, "# Intcad container {}", compact(text));
             }
             Some(text) if is_text_part(name) => {
                 let _ = writeln!(out, "# {}", shown(name));

@@ -302,7 +302,7 @@ pub struct ListedPlace {
     pub kind: String,
     /// Its folder; none for the built-in library.
     pub path: Option<String>,
-    /// Whether SolidCraft may not change the libraries there.
+    /// Whether Intcad may not change the libraries there.
     pub read_only: bool,
     /// Whether it is My Library, where new libraries are saved.
     pub my_library: bool,
@@ -340,7 +340,7 @@ pub struct LibraryPlacesAddParams {
     /// `library`: the folder is one library folder. `folder`: its subfolders are library folders.
     #[schemars(schema_with = "place_kind_schema")]
     pub kind: String,
-    /// Whether SolidCraft may not change the libraries there. Default: a network folder is
+    /// Whether Intcad may not change the libraries there. Default: a network folder is
     /// read-only, any other is not.
     pub read_only: Option<bool>,
     /// Where in the list it goes, from 0. Default: the end.

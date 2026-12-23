@@ -234,7 +234,7 @@ impl std::fmt::Display for Reason {
             Self::NoManifest => write!(f, "not a library folder: no *{MANIFEST_SUFFIX} file"),
             Self::TwoManifests => write!(f, "more than one *{MANIFEST_SUFFIX} file"),
             Self::Invalid(why) => write!(f, "damaged: {why}"),
-            Self::NewerFormat => f.write_str("made by a newer SolidCraft"),
+            Self::NewerFormat => f.write_str("made by a newer Intcad"),
             Self::OverLimit { cap, limit } => match cap {
                 Cap::ManifestBytes => write!(f, "the manifest is larger than {limit} bytes"),
                 Cap::EntryBytes => write!(f, "the entry file is larger than {limit} bytes"),
@@ -609,7 +609,7 @@ fn read_header(bytes: &[u8]) -> Result<Header, Reason> {
     }
     // A folder can't stand in for SolidCraft's own libraries, wherever it sits in the list.
     if header.id.starts_with("solidcraft.") {
-        return Err(Reason::Invalid("library ids starting with `solidcraft.` are kept for SolidCraft's own libraries".into()));
+        return Err(Reason::Invalid("library ids starting with `solidcraft.` are kept for Intcad's own libraries".into()));
     }
     header.provenance.validate().map_err(|e| Reason::Invalid(e.to_string()))?;
     Ok(header)
@@ -984,7 +984,7 @@ fn built_in() -> Library {
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };
     Library {
         folder: None,
-        header: Some(Header { format: FORMAT.into(), id: BUILT_IN_ID.into(), name: "SolidCraft".into(), provenance }),
+        header: Some(Header { format: FORMAT.into(), id: BUILT_IN_ID.into(), name: "Intcad".into(), provenance }),
         status: Status::Available,
         read_only: Some(Reason::BuiltIn),
         entries,

@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("view.pick", "Pick by R
 fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "view.pick";
     if p.get("pixels").is_some() {
-        return Err(bad(ID, "`pixels` need the running SolidCraft app (its camera and window); give world `rays` [{origin, dir}] here"));
+        return Err(bad(ID, "`pixels` need the running Intcad app (its camera and window); give world `rays` [{origin, dir}] here"));
     }
     let rays = p.get("rays").and_then(Value::as_array).ok_or_else(|| bad(ID, "give `rays`: [{origin: [x, y, z], dir: [x, y, z]}]"))?;
     if rays.is_empty() || rays.len() > MAX_RAYS {
@@ -455,7 +455,7 @@ pub(crate) mod tests {
     fn pixels_and_bad_rays_are_refused_by_name() {
         let mut s = Session::default();
         let refused = |s: &mut Session, p: Value| s.execute("view.pick", &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(refused(&mut s, json!({"pixels": [[1, 1]]})).contains("running SolidCraft app"));
+        assert!(refused(&mut s, json!({"pixels": [[1, 1]]})).contains("running Intcad app"));
         assert!(refused(&mut s, json!({})).contains("rays"));
         assert!(refused(&mut s, json!({"rays": [{"origin": [0, 0, 0], "dir": [0, 0, 0]}]})).contains("non-zero"));
         assert!(refused(&mut s, json!({"rays": [{"origin": [0, 0], "dir": [0, 0, 1]}]})).contains("origin"));

@@ -121,7 +121,7 @@ pub fn mjcf_with(doc: &Document, st: &ModelState, stem: &str, options: &MjcfOpti
                 .to_string(),
         );
     }
-    w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n";
+    w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by Intcad; units: m, kg, rad -->\n";
     w.xml += &format!("<mujoco model=\"{}\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n", attr(&sanitise(stem, false)));
     for (file, _) in &walked.meshes {
         w.xml += &format!("    <mesh name=\"{}\" file=\"{}\"/>\n", attr(mesh_name(file)), attr(file));

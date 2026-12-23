@@ -15,7 +15,7 @@ pub struct SendToAppParams {
     /// The app, by its id or name from `file.apps`. A program path is refused: only an app the
     /// user added can be started.
     pub target: String,
-    /// The format to send, in any case: `3mf`, `3mf-tagged`, `step`, `stl` or `sc` (the SolidCraft
+    /// The format to send, in any case: `3mf`, `3mf-tagged`, `step`, `stl` or `sc` (the Intcad
     /// design file, the whole design as a copy, never the file you have open). It must be one the
     /// app takes. Default: the app's default format.
     #[serde(default, skip_serializing_if = "Option::is_none")]

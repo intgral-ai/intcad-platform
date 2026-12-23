@@ -113,9 +113,9 @@ fn an_unread_future_profile_is_reported_and_cannot_be_replaced() {
     s.doc_mut().put_drawing(Arc::new(future));
     let read = run(&mut s, "drawing.inspect", json!({}));
     assert_eq!(read["profile"], Value::Null);
-    assert!(read["profile_note"].as_str().unwrap().contains("newer SolidCraft"));
+    assert!(read["profile_note"].as_str().unwrap().contains("newer Intcad"));
     let (before, steps) = (s.doc.clone(), s.undo.len());
-    assert!(refused(&mut s, "drawing.set", json!({"profile":"iso_decimal_point"})).contains("newer SolidCraft"));
+    assert!(refused(&mut s, "drawing.set", json!({"profile":"iso_decimal_point"})).contains("newer Intcad"));
     assert!(Arc::ptr_eq(&s.doc, &before));
     assert_eq!(s.undo.len(), steps);
     run(&mut s, "drawing.set", json!({"name":"An unrelated edit"}));

@@ -153,7 +153,7 @@ fn an_iges_box_reads_as_one_solid() {
     let bytes = box_iges();
     let imported = import(&bytes, Format::Iges, &ImportOptions::new("box.igs")).unwrap();
     assert_one_box(&imported, 6000.0, "box.igs");
-    assert_eq!(imported.records.system, "SolidCraft");
+    assert_eq!(imported.records.system, "Intcad");
     // A caller's own reading of the global section names the writer.
     let options = ImportOptions { iges_system: |_| "named by the caller".into(), ..ImportOptions::new("box.iges") };
     assert_eq!(import(&bytes, Format::Iges, &options).unwrap().records.system, "named by the caller");
@@ -168,7 +168,7 @@ fn an_iges_file_name_that_is_not_utf8_keeps_the_program() {
     bytes[start..start + 7].copy_from_slice(&[0xa5, 0x44, 0xb6, 0x62, b'.', b'i', b'g']);
     let imported = import(&bytes, Format::Iges, &ImportOptions::new("box.igs")).unwrap();
     assert_one_box(&imported, 6000.0, "box.igs");
-    assert_eq!(imported.records.system, "SolidCraft");
+    assert_eq!(imported.records.system, "Intcad");
 }
 
 /// An OpenUSD layer's cube: one solid of 1000 mm³, up the way the layer says.
