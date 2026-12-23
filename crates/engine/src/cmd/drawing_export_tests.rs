@@ -2951,9 +2951,11 @@ fn the_nema_17_bracket_builds_unfolds_and_exports_its_views_as_a_pdf() {
     }
 }
 
-/// Intcad (INT-1556, D1): the motor mount of `tests/fixtures/intcad-drawings` has three parts with
-/// part numbers, one of them placed four times. Its bill of materials and the parts list of its
-/// drawing give the same rows in the same order, and the sheet prints them.
+/// Intcad (INT-1556, D1; INT-1599, engineering drawings PRD A5): the motor mount of
+/// `tests/fixtures/intcad-drawings` has three parts with part numbers, one of them placed four
+/// times. Its bill of materials and the parts list of its drawing give the same rows in the same
+/// order, and the sheet prints them. `drawing.check` asks for a balloon on every row until each
+/// has one, and a balloon shows the item number of its part's row.
 #[test]
 fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
     let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/motor-mount-assembly.json")).unwrap();
@@ -2968,11 +2970,13 @@ fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
         rows.iter().map(|r| (r["item"].as_u64().unwrap(), r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
     assert_eq!(listed, [(1, "IC-1001", 1), (2, "IC-2001", 1), (3, "IC-3001", 4)], "{bom}");
     assert_eq!(bom["total_occurrences"], json!(6), "{bom}");
+    // Where the design places each part: a balloon names its part by a placement of it.
+    let placed_in_design = run(&mut s, "component.list", json!({}));
 
     run(&mut s, "drawing.create", json!({}));
-    for (view, at) in [("front", [120, 180]), ("right", [240, 180])] {
-        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}));
-    }
+    let [front, right] = [("front", [120, 180]), ("right", [240, 180])].map(|(view, at)| {
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}))["view"].clone()
+    });
     let list = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}));
     let table = run(&mut s, "drawing.table.inspect", json!({"table": list["record"]["id"]}));
     assert_eq!((table["status"].as_str(), table["listed"].as_u64()), (Some("ok"), Some(3)), "{table}");
@@ -3004,6 +3008,29 @@ fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
         })
         .collect();
     assert_eq!(printed, given, "{:?}", placed.rows.iter().map(|row| &row.fields).collect::<Vec<_>>());
+
+    // A balloon on an edge of each row's part: the bracket's and a screw's in the front view, the
+    // motor's in the side view, behind the bracket's face.
+    let unballooned = |s: &mut Session| {
+        let check = run(s, "drawing.check", json!({}));
+        check["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "not_ballooned").count()
+    };
+    assert_eq!(unballooned(&mut s), rows.len());
+    let placements = placed_in_design["components"][0]["children"].as_array().unwrap();
+    for (row, view, point, at) in
+        [(0, &front, [25.0, 0.0, 2.0], [-10, 40]), (1, &right, [46.15, 60.0, -4.85], [-20, 40]), (2, &front, [9.5, 32.0, -9.0], [-40, 10])]
+    {
+        let part = &rows[row]["components"][0];
+        let placement = &placements.iter().find(|placement| &placement["component"] == part).unwrap()["id"];
+        let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": {"point": point, "path": [placement]}, "at": at}));
+        assert_eq!(
+            (balloon["status"].as_str(), balloon["row_status"].as_str(), balloon["item"].as_str()),
+            (Some("ok"), Some("ok"), Some(rows[row]["item"].to_string().as_str())),
+            "{balloon}"
+        );
+    }
+    assert_eq!(unballooned(&mut s), 0);
+
     let (reply, pdf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert_eq!(reply["tables"][0]["status"], json!("ok"), "{reply}");
     assert!(reply["views"].as_array().unwrap().iter().all(|view| view["status"] == "drawn"), "{reply}");
