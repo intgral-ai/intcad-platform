@@ -334,8 +334,10 @@ fn view_finding(sheet: u64, view: &ViewState) -> Option<Finding> {
 /// lines would take the sheet past a paper scene's limits. An export still writes the sheet without it.
 fn table_finding(sheet: u64, table: &TableState) -> Option<Finding> {
     let why = || table.why.clone().unwrap_or_else(|| "the sheet doesn't draw it".into());
-    // Intcad (INT-1601): a table that is drawn and says why is drawn without the words it names.
-    (!table.drawn || table.why.is_some()).then(|| finding(FindingKind::Failed, sheet, object(CheckedKind::Table, table.table), why()))
+    // Intcad (INT-1601): a table that is drawn without some of its words, which its reason names. A
+    // table drawn with any other remark is no finding.
+    let unset = table.why.as_deref().is_some_and(|why| why.starts_with(crate::drawing_table_paper::UNSET_WORDS));
+    (!table.drawn || unset).then(|| finding(FindingKind::Failed, sheet, object(CheckedKind::Table, table.table), why()))
 }
 
 fn status_finding(sheet: u64, object: CheckedObject, status: Status) -> Option<Finding> {
