@@ -52,7 +52,7 @@ pub fn host_attached() -> bool {
 /// Queue a request; its id.
 pub(crate) fn submit(session: u64, params: Value) -> String {
     let id = format!("r{}", NEXT.fetch_add(1, Ordering::SeqCst));
-    let status = serde_json::json!({"report": id, "status": "pending", "message": "Waiting for SolidCraft to gather the report."});
+    let status = serde_json::json!({"report": id, "status": "pending", "message": "Waiting for Intcad to gather the report."});
     with(|m| {
         m.requests.push(Request { id: id.clone(), session, params });
         m.statuses.insert(id.clone(), status);

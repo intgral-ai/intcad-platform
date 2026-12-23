@@ -347,7 +347,7 @@ impl Set {
     /// The one validation: a set that fails it is refused, never repaired or written.
     pub fn check(&self) -> Result<(), String> {
         if self.format != FORMAT {
-            return Err(format!("a markup set of format {} (this SolidCraft reads format {FORMAT})", self.format));
+            return Err(format!("a markup set of format {} (this Intcad reads format {FORMAT})", self.format));
         }
         if self.markups.len() > MAX_MARKUPS {
             return Err(format!("a set holds at most {MAX_MARKUPS} markups"));
@@ -482,7 +482,7 @@ pub fn parse(text: &str) -> Result<Set, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not a markup set: {e}"))?;
     let format = v.get("format").and_then(Value::as_u64).ok_or("not a markup set: it has no `format`")?;
     if format > u64::from(FORMAT) {
-        return Err(format!("this markup set was made by a newer SolidCraft (format {format}; this one reads format {FORMAT}): open it there"));
+        return Err(format!("this markup set was made by a newer Intcad (format {format}; this one reads format {FORMAT}): open it there"));
     }
     let set: Set = serde_json::from_value(v).map_err(|e| format!("not a markup set: {e}"))?;
     set.check()?;

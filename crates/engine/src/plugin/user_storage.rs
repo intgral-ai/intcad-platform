@@ -22,15 +22,15 @@ pub fn settings_dir() -> Option<PathBuf> {
         return path.is_absolute().then_some(path);
     }
     if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("SolidCraft/data"))
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Intcad/data"))
     } else if cfg!(target_os = "macos") {
-        std::env::home_dir().map(|p| p.join("Library/Application Support/SolidCraft"))
+        std::env::home_dir().map(|p| p.join("Library/Application Support/Intcad"))
     } else {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")))
-            .map(|p| p.join("solidcraft"))
+            .map(|p| p.join("intcad"))
     }
 }
 

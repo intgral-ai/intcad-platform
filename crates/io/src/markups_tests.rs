@@ -49,13 +49,13 @@ fn a_newer_set_is_refused_and_left_as_it_was() {
     let newer = FORMAT_1.replacen("\"format\":1", "\"format\":2", 1);
     std::fs::write(&set, &newer).unwrap();
     let e = read(&set).unwrap_err();
-    assert!(e.contains("newer SolidCraft"), "{e}");
+    assert!(e.contains("newer Intcad"), "{e}");
     let e = update(&set, |s| {
         s.next_id += 1;
         Ok(())
     })
     .unwrap_err();
-    assert!(e.contains("newer SolidCraft"), "{e}");
+    assert!(e.contains("newer Intcad"), "{e}");
     assert_eq!(std::fs::read_to_string(&set).unwrap(), newer);
 }
 

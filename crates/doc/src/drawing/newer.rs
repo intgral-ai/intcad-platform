@@ -140,10 +140,7 @@ impl NewerDrawing {
 
     /// What to tell the user.
     pub fn notice(&self) -> String {
-        format!(
-            "Saved by a newer SolidCraft (format {}, this version reads up to {}). If something's missing, update.",
-            self.format, self.reads_up_to
-        )
+        format!("Saved by a newer Intcad (format {}, this version reads up to {}). If something's missing, update.", self.format, self.reads_up_to)
     }
 
     pub(super) fn salvage(&mut self, value: &mut Value, text: Option<&str>) -> Result<()> {
@@ -284,24 +281,24 @@ impl NewerDrawing {
     pub(super) fn check_edits(&self, drawing: &Drawing, visible: &BTreeSet<u64>) -> Result<()> {
         if let Some(id) = self.protected.difference(visible).next() {
             return Err(DocError::Invalid(format!(
-                "object {} is referenced by data saved by a newer SolidCraft. Update SolidCraft to remove it",
+                "object {} is referenced by data saved by a newer Intcad. Update Intcad to remove it",
                 ids::encode(*id)
             )));
         }
         if let Some(id) = self.reserved.intersection(visible).next() {
-            return Err(DocError::Invalid(format!("object {} is already used by data saved by a newer SolidCraft", ids::encode(*id))));
+            return Err(DocError::Invalid(format!("object {} is already used by data saved by a newer Intcad", ids::encode(*id))));
         }
         if self.fields.iter().any(|(field, _)| field == "revisions") && !super::no_revisions(&drawing.revisions) {
-            return Err(DocError::Invalid("the revision record was saved by a newer SolidCraft. Update SolidCraft to edit it".into()));
+            return Err(DocError::Invalid("the revision record was saved by a newer Intcad. Update Intcad to edit it".into()));
         }
         if self.has_unread_profile() && drawing.drafting_profile.is_some() {
-            return Err(DocError::Invalid("the drafting profile was saved by a newer SolidCraft; update SolidCraft to edit it".into()));
+            return Err(DocError::Invalid("the drafting profile was saved by a newer Intcad; update Intcad to edit it".into()));
         }
         for (&path, list) in &self.elements {
             let count = editable_count(drawing, path) + list.held.len();
             if count > list.limit {
                 return Err(DocError::Invalid(format!(
-                    "{path} must be a list of at most {} records, including those from a newer SolidCraft",
+                    "{path} must be a list of at most {} records, including those from a newer Intcad",
                     list.limit
                 )));
             }

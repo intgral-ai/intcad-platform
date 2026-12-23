@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          design above `path` is opened on its own, its links \
          updated as component.update_links does (so a design is read after the designs it links were saved), and saved; the design open in this \
          session is not replaced or changed, and is skipped (status skipped) when it is one of them, as is a design another tab or app has open \
-         or one a newer SolidCraft saved, or one with a link an importer plugin reads (its code runs only with the user's go: use \
+         or one a newer Intcad saved, or one with a link an importer plugin reads (its code runs only with the user's go: use \
          component.update_links in the app). A dry run opens each design in a session of its own and shows its steps as a real run would find them \
          (status planned, or failed or skipped with the reason; warnings carry joint conflicts and features that would fail), each design read as \
          it is on disk. A design with a link it cannot read, or whose update makes a feature fail that did not fail before, is not saved and is \
@@ -472,7 +472,7 @@ fn update_parent(session: &Session, file: &str, step: &mut PropagateStep, write:
         }
     };
     if opened.get("newer_file").is_some_and(|newer| !newer.is_null()) {
-        skipped(step, "saved by a newer SolidCraft: open and update it there");
+        skipped(step, "saved by a newer Intcad: open and update it there");
         return;
     }
     // An importer plugin's code runs only with the user's go, and the app asks for the top-level

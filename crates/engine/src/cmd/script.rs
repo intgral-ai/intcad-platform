@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXPORT_SCRIPT_CONTRACT)
         .output(output_schema_for::<ExportScriptResult>)
         .params(
-        "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
+        "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (intcad-cli eval/run), \
          steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments, cable routes). \
          Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
          occurrence path; bodies moved between components; a Cable body; a model parameter outside a sketch dimension; a timeline reordered \
@@ -378,7 +378,7 @@ fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
         about: ScriptAbout {
             design: s.doc.name.clone(),
             format: solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT),
-            replay: "solidcraft-cli eval script.json (timeline.add steps need a build that reads this design format)".into(),
+            replay: "intcad-cli eval script.json (timeline.add steps need a build that reads this design format)".into(),
             version: env!("CARGO_PKG_VERSION").into(),
         },
         commands,

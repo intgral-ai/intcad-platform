@@ -3670,7 +3670,7 @@ mod tests {
             (json!([]), "a profile is a JSON object"),
             (json!({}), "`format` must be \"solidcraft-dxf-profile\""),
             (json!({"format": "solidcraft-sheet-rules"}), "`format` must be"),
-            (json!({"format": "solidcraft-dxf-profile", "version": 2}), "the profile is version 2; this SolidCraft reads version 1"),
+            (json!({"format": "solidcraft-dxf-profile", "version": 2}), "the profile is version 2; this Intcad reads version 1"),
             (json!({"format": "solidcraft-dxf-profile", "version": "1"}), "`version` must be 1"),
             (json!({"format": "solidcraft-dxf-profile", "units": "inch"}), "`units` is not known"),
             (json!({"format": "solidcraft-dxf-profile", "name": "a\nb"}), "`name` must be text of at most 128 characters on one line"),

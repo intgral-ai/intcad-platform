@@ -740,7 +740,7 @@ fn the_cadmpeg_iges_reader_refuses_what_is_not_iges() {
 fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
     let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
-    let (described, named) = ("FILE_DESCRIPTION(('SolidCraft model')", "'SolidCraft','SolidCraft'");
+    let (described, named) = ("FILE_DESCRIPTION(('Intcad model')", "'Intcad','Intcad'");
     assert!(text.contains(described) && text.contains(named), "{text}");
     text.replacen(described, &format!("FILE_DESCRIPTION(('{description}')"), 1).replacen(named, &format!("'{preprocessor}','{system}'"), 1)
 }
@@ -760,10 +760,10 @@ fn box_iges(native: &str) -> String {
     let section = |l: &str| l.get(72..73).unwrap_or("").to_string();
     let global: String = text.lines().filter(|l| section(l) == "G").map(|l| l[..72].trim_end()).collect();
     // Field 4 (the file name) then field 5 (the native system ID) then 6 (the preprocessor).
-    let field = "7Hbox.igs,10HSolidCraft,19H";
+    let field = "7Hbox.igs,6HIntcad,15H";
     assert!(global.contains(field), "{global}");
     let holl = if native.is_empty() { String::new() } else { format!("{}H{native}", native.len()) };
-    let global: Vec<char> = global.replacen(field, &format!("7Hbox.igs,{holl},19H"), 1).chars().collect();
+    let global: Vec<char> = global.replacen(field, &format!("7Hbox.igs,{holl},15H"), 1).chars().collect();
     let mut out = String::new();
     let mut lines = 0;
     for l in text.lines() {
@@ -789,7 +789,7 @@ fn box_iges(native: &str) -> String {
 #[test]
 fn both_readers_name_the_program_that_wrote_a_step_file() {
     let cases = [
-        (("SolidCraft model", "SolidCraft", "SolidCraft"), ("SolidCraft model", "SolidCraft", "SolidCraft")),
+        (("Intcad model", "Intcad", "Intcad"), ("Intcad model", "Intcad", "Intcad")),
         (("Part", "SwSTEP 2.0", "SolidWorks 2021"), ("Part", "SwSTEP 2.0", "SolidWorks 2021")),
         (("SolidWorks export", "Example CAD", "Example CAD"), ("SolidWorks export", "Example CAD", "Example CAD")),
         (("Part", "Example CAD", "Example CAD"), ("Part", "Example CAD", "Example CAD")),

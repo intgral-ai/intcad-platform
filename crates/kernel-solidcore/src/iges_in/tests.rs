@@ -859,7 +859,7 @@ fn a_trim_without_a_parameter_curve_whose_first_piece_is_reversed_keeps_its_face
 #[test]
 fn the_global_sections_native_system_becomes_the_originating_system() {
     let imp = round_trip(&box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap());
-    assert_eq!(imp.system, "SolidCraft");
+    assert_eq!(imp.system, "Intcad");
 }
 
 #[test]

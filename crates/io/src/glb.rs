@@ -734,7 +734,7 @@ pub(crate) fn glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &
     let root = json!({"name": name, "children": children[0], "rotation": [-half, 0.0, 0.0, half], "scale": [0.001, 0.001, 0.001]});
     nodes.insert(0, root);
     let mut gltf = json!({
-        "asset": {"version": "2.0", "generator": concat!("SolidCraft ", env!("CARGO_PKG_VERSION"))},
+        "asset": {"version": "2.0", "generator": concat!("Intcad ", env!("CARGO_PKG_VERSION"))},
         "scene": 0,
         "scenes": [{"name": name, "nodes": [0]}],
         "nodes": nodes,

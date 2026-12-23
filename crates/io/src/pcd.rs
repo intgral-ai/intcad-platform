@@ -191,9 +191,9 @@ fn header(bytes: &[u8]) -> Result<Header> {
     let (mut values, mut row) = (0usize, 0usize);
     for (((name, size), kind), count) in names.into_iter().zip(sizes).zip(types).zip(counts) {
         let num = Num::of(&kind, size)
-            .ok_or_else(|| invalid(format!("SolidCraft does not read the type of field `{}` (`{}` of {size} bytes)", short(&name), short(&kind))))?;
+            .ok_or_else(|| invalid(format!("Intcad does not read the type of field `{}` (`{}` of {size} bytes)", short(&name), short(&kind))))?;
         let (first, offset) = (values, row);
-        values = values.checked_add(count).filter(|v| *v <= MAX_VALUES).ok_or_else(|| invalid("a point has more values than SolidCraft reads"))?;
+        values = values.checked_add(count).filter(|v| *v <= MAX_VALUES).ok_or_else(|| invalid("a point has more values than Intcad reads"))?;
         row += count * num.size();
         fields.push(Field { name, num, count, first, offset });
     }

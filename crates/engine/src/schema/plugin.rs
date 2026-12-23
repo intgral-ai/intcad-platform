@@ -230,7 +230,7 @@ pub enum PluginToolKind {
     Importer,
 }
 /// One installed plugin entry as a tool. Every text field except `name`, `plugin` and `entry`
-/// comes from the plugin's own manifest: plugin text, not SolidCraft's.
+/// comes from the plugin's own manifest: plugin text, not Intcad's.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PluginTool {
     /// `<plugin>.<entry>`: the tool's name and, for a command entry, the command it runs.
@@ -395,7 +395,7 @@ pub struct InstallResult {
     pub description: String,
     /// Host capabilities it needs, as `name@major.minor`.
     pub capabilities: Vec<String>,
-    /// Oldest SolidCraft version it supports, when declared.
+    /// Oldest Intcad version it supports, when declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_version: Option<String>,
     /// Capabilities it uses when available, as `name@major.minor`.
@@ -615,7 +615,7 @@ pub struct CheckResult {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Oldest SolidCraft version it supports, when declared.
+    /// Oldest Intcad version it supports, when declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_host_version: Option<String>,
     /// Capabilities it uses when available, as `name@major.minor`.

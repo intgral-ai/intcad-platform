@@ -16610,3 +16610,42 @@ fn a_tetrahedron_pocket_saved_by_0_67_1_at_a_small_gap_reopens_at_steiners_volum
         assert!(rel(rebuilt, want) < 1e-9, "rebuilt here: {rebuilt} vs {want}");
     }
 }
+
+/// Intcad (INT-1635): what a user reads names Intcad, never the project the engine comes from.
+/// Every command's label, place, parameter help and schemas are read here, and what an exported
+/// file says of the program that wrote it. Upstream's name stays only where it is part of a
+/// format, in lower case: a format tag, a key inside a file, a reader's id.
+#[test]
+fn what_a_user_reads_names_intcad() {
+    let mut naming = Vec::new();
+    for spec in command_specs() {
+        let mut texts = vec![spec.label.to_string(), spec.tab.to_string(), spec.panel.to_string(), spec.params.to_string()];
+        texts.extend(spec.planned.map(str::to_string));
+        texts.extend(spec.contract.map(|contract| contract.input_schema().as_value().to_string()));
+        texts.extend(spec.output.map(|schema| schema().as_value().to_string()));
+        if texts.iter().any(|text| text.contains("SolidCraft")) {
+            naming.push(spec.id);
+        }
+    }
+    assert!(naming.is_empty(), "these commands still name SolidCraft: {naming:?}");
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-test-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
+    let written = |file: &std::path::Path| String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
+    for name in ["part.step", "part.stl", "part.obj", "part.glb"] {
+        let file = dir.join(name);
+        run(&mut s, "file.export", json!({"path": file.to_string_lossy()}));
+        let text = written(&file);
+        assert!(text.contains("Intcad") && !text.contains("SolidCraft"), "{name} names the program that wrote it");
+    }
+    assert!(written(&dir.join("part.step")).contains("'Intcad','Intcad'"), "the STEP header's preprocessor and originating system");
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [120, 180]}));
+    let pdf = dir.join("sheet.pdf");
+    run(&mut s, "drawing.export", json!({"sheet": "Sheet 1", "format": "pdf", "path": pdf.to_string_lossy(), "stamp": false}));
+    let text = written(&pdf);
+    assert!(text.contains("/Producer (Intcad ") && !text.contains("SolidCraft"), "the sheet's PDF");
+    let _ = std::fs::remove_dir_all(&dir);
+}

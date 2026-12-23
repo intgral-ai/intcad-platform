@@ -64,7 +64,7 @@ fn a_json_design_prints_as_saved() {
 fn a_container_prints_its_design_and_one_line_per_part() {
     let bytes = write_design_container(&design()).unwrap();
     let text = design_text(&bytes);
-    assert!(text.starts_with("# SolidCraft container {\"format\":\"solidcraft-container/1\""), "{text}");
+    assert!(text.starts_with("# Intcad container {\"format\":\"solidcraft-container/1\""), "{text}");
     let mut reader = PackageReader::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
     let document = reader.limited_part("document.json", part_limit("document.json")).unwrap();
     let document = std::str::from_utf8(&document).unwrap();
@@ -113,7 +113,7 @@ fn caches_are_left_out_and_a_mismatched_blob_is_damaged() {
         ("plugins/acme/data.json", b"{}"),
     ]);
     let expected = format!(
-        "# SolidCraft container {{\"format\":\"solidcraft-container/1\"}}\n# document.json\n{{\n  \"format\": \"solidcraft/64\",\n  \"name\": \"x\",\n  \"pos\": [1.0, 2.0]\n}}\n# drawings/abc.json\n{{\n  \"id\": \"abc\"\n}}\n# parts (name, bytes, SHA-256)\n{wrong} 4 {} damaged (its bytes do not match its name)\nplugins/acme/data.json 2 {}\nprovenance/log.cbor 1 {}\n",
+        "# Intcad container {{\"format\":\"solidcraft-container/1\"}}\n# document.json\n{{\n  \"format\": \"solidcraft/64\",\n  \"name\": \"x\",\n  \"pos\": [1.0, 2.0]\n}}\n# drawings/abc.json\n{{\n  \"id\": \"abc\"\n}}\n# parts (name, bytes, SHA-256)\n{wrong} 4 {} damaged (its bytes do not match its name)\nplugins/acme/data.json 2 {}\nprovenance/log.cbor 1 {}\n",
         digest(b"data"),
         digest(b"{}"),
         digest(b"\x80"),

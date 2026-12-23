@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          mass; empty or null clears it); bom_quantity?: an expression, what one placement means in a bill of materials: a \
          number of pieces (\"4\") or a length (\"2.5 m\", \"2 * span + 50 mm\"), evaluated with the design's parameters, above \
          0 (empty or null removes it: one piece); virtual?: true|false (a component with no geometry, such as grease or a \
-         label: it can't be the active component or hold bodies, sketches or components); values?: {key: value} (SolidCraft's \
+         label: it can't be the active component or hold bodies, sketches or components); values?: {key: value} (Intcad's \
          keys, as document.metadata's properties lists them (material and finish too), bom_type, bom_quantity, virtual, or a reverse-DNS key \
          holding an object); properties?: {name: text, …} (free properties; empty or null removes); name_split?: {separator, left_property, right_property} \
          derives missing drawing properties from the current name, split at the first literal separator (null removes the rule). All or nothing, one undo step \

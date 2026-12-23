@@ -518,7 +518,7 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
             }
             let feature = doc.feature(mark.feature).map_or_else(|| format!("F{}", mark.feature), |f| f.name.clone());
             let line = format!(
-                "{}'s press-in hardware ({feature}) came out differently when this version of SolidCraft rebuilt the design (length {} saved, {} rebuilt): it is shown as rebuilt",
+                "{}'s press-in hardware ({feature}) came out differently when this version of Intcad rebuilt the design (length {} saved, {} rebuilt): it is shown as rebuilt",
                 sheet.body,
                 length(mark.length),
                 length(again.length)
@@ -565,7 +565,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     let mut warnings = hardware;
     let not_kept = |name: &str, why: &str, how: &str| {
         format!(
-            "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
+            "{name} came out differently when this version of Intcad rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
         )
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
@@ -576,7 +576,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
         let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
         if let Some(component) = linked {
             warnings.push(format!(
-                "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
+                "{} came out differently when this version of Intcad rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
                 body.name
             ));
@@ -688,7 +688,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     s.trim_undo_history();
     for k in kept {
         warnings.push(format!(
-            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}; Undo shows the rebuilt one instead",
+            "{} came out differently when this version of Intcad rebuilt the design ({}). The body as it was saved is kept, as the base feature {}; Undo shows the rebuilt one instead",
             k.body, k.why, k.base
         ));
     }
@@ -1129,7 +1129,7 @@ impl Session {
             .into_iter()
             .map(|(body, feature, why)| {
                 let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
-                format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
+                format!("{body} ({feature}) came out differently when this version of Intcad rebuilt the design ({why}): it is shown as rebuilt")
             })
             .chain(hardware)
             .collect()

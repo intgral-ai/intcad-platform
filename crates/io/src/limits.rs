@@ -249,7 +249,7 @@ const BROWSER_NOTE: &str = "the web app can't open larger files: a browser tab c
 /// How to raise a limit, for the messages that refuse a file.
 pub fn how_to_raise() -> &'static str {
     if ADJUSTABLE {
-        "Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB)."
+        "Raise the limit in Preferences > General > Largest file to open, or start Intcad with --max-file-size (for example --max-file-size 2GB)."
     } else {
         "The web app can't open larger files; the desktop app can raise the limit."
     }
@@ -288,7 +288,7 @@ pub fn memory_short(path: &str, size: u64) -> Option<(u64, u64)> {
 pub fn memory_warning(path: &str, size: u64) -> Option<String> {
     let (needed, available) = memory_short(path, size)?;
     let message = format!(
-        "{}; opening it anyway, but SolidCraft may slow down or run out of memory",
+        "{}; opening it anyway, but Intcad may slow down or run out of memory",
         solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
     );
     log::warn!("{path}: {message}");

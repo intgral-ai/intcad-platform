@@ -984,7 +984,7 @@ pub struct Manifest {
     /// `rate_hz`. A screen with frames is `runtime.screen` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<screen::ScreenSpec>,
-    /// Where newer versions are published. SolidCraft before 0.49 refuses the field.
+    /// Where newer versions are published. A host too old to know the field refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
 }
@@ -1774,7 +1774,7 @@ pub fn parse_manifest_with_layouts(
         if newer && !manifest.capabilities.iter().any(|capability| capability == "shaders@0.2") {
             return Err(invalid(
                 "capabilities",
-                "tints, shader settings, chosen pictures and state grids need \"shaders@0.2\"; update SolidCraft or the plugin",
+                "tints, shader settings, chosen pictures and state grids need \"shaders@0.2\"; update Intcad or the plugin",
             ));
         }
         shader::validate(&manifest.shaders)?;

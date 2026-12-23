@@ -44,7 +44,7 @@ pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
     impl<'de> Visitor<'de> for Root<'_> {
         type Value = ();
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a SolidCraft design JSON object")
+            f.write_str("a design JSON object")
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
             let mut total_offset_roles = 0usize;
@@ -98,7 +98,7 @@ pub(crate) fn validate_raw_streaming(s: &str) -> Result<()> {
     if let Some(err) = error {
         return Err(err);
     }
-    res.map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))
+    res.map_err(|e| DocError::Invalid(format!("not a design: {e}")))
 }
 
 fn fail<E: de::Error>(slot: &mut Option<DocError>, err: DocError) -> E {

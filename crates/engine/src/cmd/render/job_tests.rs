@@ -571,7 +571,7 @@ fn missing_image_host_reports_availability_and_supported_cli_entry_points() {
         assert_eq!(
             error.to_string(),
             format!(
-                "`{command}` is not available right now: no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+                "`{command}` is not available right now: no image host is installed; this command requires an image host, which intcad-cli run and exec do not install; use a headless MCP session or intcad-cli render"
             )
         );
     }

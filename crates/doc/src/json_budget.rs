@@ -1090,12 +1090,13 @@ pub(crate) fn peek_header<'de>(family: &Family<'_>, s: &'de str, capture_drawing
         }
     }
 
-    let (app, noun) = (family.app, family.noun);
+    // Intcad (INT-1635): the refusal names no product, as Intcad's releases have had it.
+    let noun = family.noun;
     let mut de = serde_json::Deserializer::from_str(s);
     let over = std::cell::Cell::new(false);
     let parsed = de.deserialize_any(RootVisitor { capture_drawings, ceilings, over: &over }).and_then(|raw| de.end().map(|()| raw));
-    let raw = parsed.map_err(|e| DocError::Invalid(format!("not a {app} {noun}: {e}")))?;
-    let not_ours = |what: String| DocError::Invalid(format!("not a {app} {noun} ({what})"));
+    let raw = parsed.map_err(|e| DocError::Invalid(format!("not a {noun}: {e}")))?;
+    let not_ours = |what: String| DocError::Invalid(format!("not a {noun} ({what})"));
     if !raw.is_object {
         return Err(not_ours("expected a JSON object".into()));
     }

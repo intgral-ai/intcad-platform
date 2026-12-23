@@ -30,9 +30,9 @@ fn product_header(h: &StepHeader) -> product::Header {
         time_stamp: h.time_stamp.clone(),
         author: h.author.clone(),
         organization: h.organization.clone(),
-        description: if h.description.is_empty() { "SolidCraft model".into() } else { h.description.clone() },
-        preprocessor_version: "SolidCraft".into(),
-        originating_system: "SolidCraft".into(),
+        description: if h.description.is_empty() { "Intcad model".into() } else { h.description.clone() },
+        preprocessor_version: "Intcad".into(),
+        originating_system: "Intcad".into(),
     }
 }
 

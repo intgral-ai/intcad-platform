@@ -51,7 +51,7 @@ pub struct ExportParams {
     #[serde(default)]
     pub lines: ExportLines,
     /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
-    /// SolidCraft's.
+    /// Intcad's.
     #[serde(default)]
     pub line_colours: LineColours,
     /// PDF only: how its text is written (text when not given).
@@ -81,7 +81,7 @@ pub struct PrintParams {
     #[serde(default)]
     pub lines: ExportLines,
     /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
-    /// SolidCraft's.
+    /// Intcad's.
     #[serde(default)]
     pub line_colours: LineColours,
 }
@@ -213,7 +213,7 @@ pub enum ExportLines {
 }
 
 impl ExportLines {
-    /// The writers' lines: each kind in SolidCraft's colour or the one `chosen` for it, or black.
+    /// The writers' lines: each kind in Intcad's colour or the one `chosen` for it, or black.
     pub fn with(self, chosen: LineColours) -> solidcraft_io::paper::Lines {
         match self {
             ExportLines::Kinds => solidcraft_io::paper::Lines::Kinds(solidcraft_io::paper::SheetLines::LIGHT.with(chosen.all())),
@@ -223,7 +223,7 @@ impl ExportLines {
 }
 
 /// A person's own colour for each kind of line on white paper, as opaque sRGB bytes; a kind not
-/// given keeps SolidCraft's (hidden magenta, centre red, dimension lines green, their words blue).
+/// given keeps Intcad's (hidden magenta, centre red, dimension lines green, their words blue).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]

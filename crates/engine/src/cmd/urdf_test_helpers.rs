@@ -87,7 +87,7 @@ pub(super) fn assert_fk(m: &solidcraft_io::urdf::UrdfModel, s: &crate::Session, 
         }
         let Some((_, _, want)) = placements.iter().find(|p| p.1 == l.path) else { panic!("{what}: {} has no placement", l.name) };
         let got = solidcraft_doc::mat_mul(f, &l.mesh_origin);
-        assert!(close(&got, want), "{what}: {} at {got:?}, SolidCraft has {want:?}", l.name);
+        assert!(close(&got, want), "{what}: {} at {got:?}, Intcad has {want:?}", l.name);
         seen += 1;
     }
     assert_eq!(seen, placements.len() - 1, "{what}: a link per placement");

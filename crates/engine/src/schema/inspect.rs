@@ -1326,8 +1326,8 @@ pub struct DocInfoResult {
     pub disk: Option<DiskStamp>,
     /// This open design's id, as `document.revision` gives it.
     pub document_id: String,
-    /// The SolidCraft version that answers this, from its running build. A plug-in records it with
-    /// what it writes, to say which SolidCraft made it.
+    /// The Intcad version that answers this, from its running build. A plug-in records it with
+    /// what it writes, to say which Intcad made it.
     pub version: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1828,7 +1828,7 @@ pub struct MaterialAssignParams {
     pub material: Option<String>,
     /// A library material entry's id (`library.entry.list`), in place of `material`: it is copied
     /// into the design with a receipt (`library.entry.status`) and assigned in the same undo step.
-    /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
+    /// One of Intcad's old built-in materials (Steel, ...) is named, not copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
 }
