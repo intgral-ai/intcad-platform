@@ -190,6 +190,9 @@ jobs:
         with:
           tool: cargo-nextest@0.9.146
       - name: Download the test archive
+        # Three tries of ten minutes each end well inside this; it is here in case the watch
+        # below cannot stop a try.
+        timeout-minutes: 45
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -214,7 +217,35 @@ jobs:
             echo "WORK_DIR=$work_dir"
             echo "ROOT_DIR=$root"
           } >> "$GITHUB_ENV"
-          gh run download "$GITHUB_RUN_ID" -n "workspace-archive-$TARGET" -D "$work_dir"
+          # A download can stall: one held its shard at this step until the job's time limit
+          # would have ended it (run 51227201219, Linux shard 7; its seven neighbours had the
+          # archive in under a minute). So a try that has not ended after $1 seconds is stopped,
+          # and the command (the rest of the arguments) is tried three times in all, each into an
+          # empty folder. The watch writes nowhere, so the step never waits for it, and it ends by
+          # itself within five seconds of the try it watches.
+          fetch() {
+            limit=$1
+            shift
+            for attempt in 1 2 3; do
+              rm -rf "$work_dir"
+              mkdir -p "$work_dir"
+              "$@" &
+              fetching=$!
+              (
+                waited=0
+                while kill -0 "$fetching" 2>/dev/null; do
+                  if [ "$waited" -ge "$limit" ]; then kill "$fetching" 2>/dev/null; break; fi
+                  sleep 5
+                  waited=$((waited + 5))
+                done
+              ) > /dev/null 2>&1 < /dev/null &
+              if wait "$fetching"; then return 0; fi
+              echo "::warning::try $attempt of 3 did not end well: $*"
+              sleep 5
+            done
+            return 1
+          }
+          fetch 600 gh run download "$GITHUB_RUN_ID" -n "workspace-archive-$TARGET" -D "$work_dir" || { echo "::error::the test archive did not download"; exit 1; }
           python_bin=python3
           command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
           actual=$("$python_bin" -c 'import hashlib,sys;h=hashlib.sha256();f=open(sys.argv[1],"rb");[h.update(b) for b in iter(lambda:f.read(1<<20),b"")];print(h.hexdigest())' "$work_dir/tests.tar.zst")
