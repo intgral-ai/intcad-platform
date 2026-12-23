@@ -464,6 +464,33 @@ fn the_list_is_tried_first_then_the_first_file_in_order() {
     assert_eq!(rest.found(Han::Japanese, '\u{30c6}').as_deref(), Some("b.ttf"));
 }
 
+/// Intcad (INT-1634): where none of a list's known files lies in the folders, as on a machine
+/// that keeps each font package in a folder of its own, a family of the list installed under
+/// another file name is found by its name, before the first file in sorted order. A language whose
+/// list doesn't name the family, and a folder with no family of the list, still get the first
+/// file in order; and where a known file lies in the folders the list's files decide, as before.
+#[test]
+fn a_lists_family_is_found_by_its_name_where_no_known_file_lies() {
+    use crate::font_tests::{Glyph, block, build_font};
+    let glyphs = [Glyph { ch: '\u{4e2d}', advance: 1000, contours: vec![block(100, 0, 900, 800)] }];
+    let (serif, sans) = (build_font("Noto Serif CJK JP", &glyphs), build_font("Noto Sans CJK SC", &glyphs));
+    let found = |folder: &Folder, han: Han| folder.found(han, '\u{4e2d}');
+
+    let alone = Folder::new("named-alone", &[]);
+    std::fs::write(alone.0.join("a-serif.ttf"), &serif).unwrap();
+    assert_eq!(found(&alone, Han::SimplifiedChinese).as_deref(), Some("a-serif.ttf"), "no family of the list is here");
+
+    let both = Folder::new("named-both", &[]);
+    std::fs::write(both.0.join("a-serif.ttf"), &serif).unwrap();
+    std::fs::write(both.0.join("z-sans.ttf"), &sans).unwrap();
+    assert_eq!(found(&both, Han::SimplifiedChinese).as_deref(), Some("z-sans.ttf"), "the list's family, by its name");
+    assert_eq!(found(&both, Han::TraditionalChinese).as_deref(), Some("a-serif.ttf"), "that language's list doesn't name it");
+
+    let known = Folder::new("named-known", &["msyh.ttc"]);
+    std::fs::write(known.0.join("a-sans.ttf"), &sans).unwrap();
+    assert_eq!(found(&known, Han::SimplifiedChinese).as_deref(), Some("msyh.ttc"), "a known file lies here: the list's files decide");
+}
+
 /// A known file that can't be read as a font doesn't end the list.
 #[test]
 fn a_broken_known_file_is_passed_over() {

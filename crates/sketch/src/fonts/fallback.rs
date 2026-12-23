@@ -977,9 +977,61 @@ fn search(queries: &[Query]) -> Vec<(Query, Answer)> {
         }
     }
     for (dirs, left) in rest {
+        // Intcad (INT-1634): a family of the list by its name comes before the sorted order.
+        let (named, left) = named_faces(dirs, left);
+        out.extend(named);
         out.extend(last_resort(dirs, left));
     }
     out
+}
+
+/// Intcad (INT-1634): the queries a family of their list answers by its name, and the rest. Only
+/// for a query none of whose list's known files lies in the folders: a machine that keeps its
+/// fonts elsewhere, as NixOS keeps each package's in a folder of its own. There the sorted order
+/// of [`last_resort`] alone decided, and came to the Japanese face of a serif collection before
+/// the simplified Chinese family that was installed. A family is tried in the list's order, and
+/// its face is the one [`known_face`] takes of a known file. Each file's names are read once for
+/// the process ([`face_names`]), as a search for a font by its name reads them.
+fn named_faces<'a>(dirs: &[PathBuf], left: Vec<&'a Query>) -> (Vec<(Query, Answer)>, Vec<&'a Query>) {
+    let elsewhere = |query: &&Query| {
+        let list = candidates(query.ch, query.han);
+        !list.is_empty() && candidate_files(list).all(|file| located(dirs, file).is_none())
+    };
+    let (by_name, mut rest): (Vec<&Query>, Vec<&Query>) = left.into_iter().partition(elsewhere);
+    if by_name.is_empty() {
+        return (Vec::new(), rest);
+    }
+    // The files that hold a face of each family the lists name.
+    let wanted: HashSet<String> = by_name.iter().flat_map(|query| candidates(query.ch, query.han)).map(|(family, _)| normalize(family)).collect();
+    let mut holding: HashMap<&str, Vec<PathBuf>> = HashMap::new();
+    for path in font_files(dirs) {
+        if placeholder(&path) || std::fs::metadata(&path).map_or(true, |meta| meta.len() > MAX_FONT_BYTES) {
+            continue;
+        }
+        let faces = face_names(&path);
+        for want in &wanted {
+            if faces.iter().any(|face| face.score(want, false, false) > 0) {
+                holding.entry(want.as_str()).or_default().push(path.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for query in by_name {
+        let face = candidates(query.ch, query.han).iter().find_map(|(family, _)| {
+            let want = normalize(family);
+            holding.get(want.as_str())?.iter().find_map(|path| {
+                let faces = face_names(path);
+                let face = faces.iter().rev().max_by_key(|face| face.score(&want, query.bold, query.italic))?;
+                let tables = face_tables(path, b"cmap", MAX_CMAP);
+                tables.iter().any(|table| table.index == face.index && sets(table, query.ch)).then(|| (path.clone(), face.index))
+            })
+        });
+        match face {
+            Some(face) => out.push((query.clone(), Some(face))),
+            None => rest.push(query),
+        }
+    }
+    (out, rest)
 }
 
 /// `candidates` for a character: its script's list.
