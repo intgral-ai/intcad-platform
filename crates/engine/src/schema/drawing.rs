@@ -374,7 +374,8 @@ pub struct TemplateEntry {
 }
 
 /// What `drawing.template.list` returns: the built-in templates, ISO A4 to A0 for a part and for
-/// an assembly.
+/// an assembly, then Intcad's own: ISO for a sheet metal part, and GB for a part, an assembly and a
+/// sheet metal part.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TemplateListResult {
     pub templates: Vec<TemplateEntry>,

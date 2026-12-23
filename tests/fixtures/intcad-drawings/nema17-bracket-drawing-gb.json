@@ -1,0 +1,533 @@
+{
+ "description": "The drawing of the bracket of nema17-bracket.json for a Chinese shop, made by commands alone after that file's: the sheet of nema17-bracket-drawing.json on the built-in template gb-a4-sheet-metal, an upright A4 sheet in first angle with the title block of GB/T 10609.1-2008 in Chinese, which also shows the sheet's thickness. The part first gets a Chinese name, and its alloy and finish as a Chinese drawing writes them; the hole callouts, the bend's note and the technical requirements, which give the general tolerances, are in Chinese; and one revision gives the designer, the checker and the date the block's signature rows show. Labels (`as`) and `$label/pointer` are those of nema17-bracket-drawing.json. Written for Intcad's drawing acceptance (INT-1597, engineering drawings PRD A3).",
+ "commands": [
+  {
+   "command": "component.rename",
+   "params": {
+    "component": 0,
+    "name": "NEMA 17 电机支架"
+   }
+  },
+  {
+   "command": "document.metadata.set",
+   "params": {
+    "values": {
+     "description": "NEMA 17 电机支架",
+     "material": "5052-H32",
+     "finish": "本色阳极氧化"
+    }
+   }
+  },
+  {
+   "command": "drawing.create",
+   "as": "drawing",
+   "params": {
+    "template": "gb-a4-sheet-metal",
+    "reply": "short"
+   }
+  },
+  {
+   "command": "drawing.set",
+   "params": {
+    "profile": {
+     "angle_decimals": 2,
+     "edition": "ISO 129-1:2018",
+     "id": "iso_decimal_point",
+     "length_decimals": 2,
+     "name": "ISO, decimal point",
+     "number": {
+      "groups": false,
+      "leading_zero": true,
+      "marker": "point",
+      "ties": "half_even",
+      "trailing_zeros": false
+     },
+     "repeat": "times",
+     "tolerance_decimals": 2,
+     "version": 1
+    }
+   }
+  },
+  {
+   "command": "drawing.view.base",
+   "as": "front",
+   "params": {
+    "sheet": "Sheet 1",
+    "view": "front",
+    "scale": "1:1",
+    "position_mm": [
+     125,
+     247
+    ]
+   }
+  },
+  {
+   "command": "drawing.view.projected",
+   "as": "top",
+   "params": {
+    "parent": "$front/view",
+    "side": "below",
+    "place": {
+     "aligned": 180
+    }
+   }
+  },
+  {
+   "command": "drawing.view.projected",
+   "as": "side",
+   "params": {
+    "parent": "$front/view",
+    "side": "left",
+    "place": {
+     "aligned": 42
+    }
+   }
+  },
+  {
+   "command": "drawing.view.projected",
+   "as": "isometric",
+   "params": {
+    "parent": "$front/view",
+    "side": "below_left",
+    "place": {
+     "at": [
+      48,
+      178
+     ]
+    }
+   }
+  },
+  {
+   "command": "drawing.view.flat",
+   "as": "flat",
+   "params": {
+    "sheet": "Sheet 1",
+    "scale": "1:1",
+    "position_mm": [
+     105,
+     112
+    ],
+    "turn": 90
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "pilot_callout",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "radial": {
+      "edge": [
+       25,
+       38,
+       -15
+      ]
+     }
+    },
+    "override_text": "{value} 通孔",
+    "text_to_mm": [
+     172,
+     250
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "motor_callout",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "radial": {
+      "edge": [
+       40.5,
+       38,
+       -8.8
+      ]
+     }
+    },
+    "override_text": "4×{value} 通孔",
+    "text_to_mm": [
+     176,
+     266
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "motor_across",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "chain": {
+      "points": [
+       [
+        0,
+        38,
+        -50
+       ],
+       {
+        "centre": [
+         9.5,
+         38,
+         -39.8
+        ]
+       },
+       {
+        "centre": [
+         40.5,
+         38,
+         -39.8
+        ]
+       },
+       [
+        50,
+        38,
+        -50
+       ]
+      ],
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": -16.5
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "motor_up",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "chain": {
+      "points": [
+       [
+        0,
+        38,
+        -50
+       ],
+       {
+        "centre": [
+         9.5,
+         38,
+         -39.8
+        ]
+       },
+       {
+        "centre": [
+         9.5,
+         38,
+         -8.8
+        ]
+       },
+       [
+        0,
+        0,
+        2
+       ]
+      ],
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "height",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": 17
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "width",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "mount_across",
+   "params": {
+    "view": "$top/view",
+    "kind": {
+     "chain": {
+      "points": [
+       [
+        0,
+        0,
+        2
+       ],
+       {
+        "centre": [
+         12.5,
+         16.65,
+         2
+        ]
+       },
+       {
+        "centre": [
+         37.5,
+         16.65,
+         2
+        ]
+       },
+       [
+        50,
+        0,
+        2
+       ]
+      ],
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": -8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "mount_in",
+   "params": {
+    "view": "$top/view",
+    "kind": {
+     "linear": {
+      "a": [
+       0,
+       0,
+       2
+      ],
+      "b": {
+       "centre": [
+        12.5,
+        16.65,
+        2
+       ]
+      },
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "depth",
+   "params": {
+    "view": "$top/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": -8
+   }
+  },
+  {
+   "command": "drawing.note.add",
+   "as": "mount_callout",
+   "params": {
+    "anchor": {
+     "edge": {
+      "view": "$top/view",
+      "edge": [
+       37.5,
+       16.65,
+       2
+      ]
+     }
+    },
+    "at": [
+     34,
+     28
+    ],
+    "content": "2×M4 通孔"
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "side_depth",
+   "params": {
+    "view": "$side/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "thickness",
+   "params": {
+    "view": "$side/view",
+    "kind": {
+     "faces": {
+      "a": [
+       5,
+       38,
+       -26
+      ],
+      "b": [
+       5,
+       40,
+       -26
+      ]
+     }
+    },
+    "offset_mm": -8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "bend_radius",
+   "params": {
+    "view": "$side/view",
+    "kind": {
+     "radial": {
+      "edge": [
+       50,
+       37.41421356,
+       -0.58578644
+      ]
+     }
+    }
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "flat_length",
+   "params": {
+    "view": "$flat/view",
+    "kind": {
+     "flat_distance": {
+      "a": {
+       "edge": [
+        25,
+        0
+       ]
+      },
+      "b": {
+       "edge": [
+        25,
+        88.523893421
+       ]
+      }
+     }
+    },
+    "text_to_mm": [
+     105,
+     81
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "flat_to_bend",
+   "params": {
+    "view": "$flat/view",
+    "kind": {
+     "flat_distance": {
+      "a": {
+       "edge": [
+        25,
+        0
+       ]
+      },
+      "b": {
+       "bend": 1
+      }
+     }
+    },
+    "text_to_mm": [
+     130,
+     144
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "flat_width",
+   "params": {
+    "view": "$flat/view",
+    "kind": {
+     "flat_distance": {
+      "a": {
+       "edge": [
+        0,
+        20
+       ]
+      },
+      "b": {
+       "edge": [
+        50,
+        20
+       ]
+      }
+     }
+    },
+    "text_to_mm": [
+     52,
+     112
+    ]
+   }
+  },
+  {
+   "command": "drawing.note.add",
+   "as": "bend_note",
+   "params": {
+    "anchor": {
+     "view": "$flat/view"
+    },
+    "at": [
+     -41,
+     29.5
+    ],
+    "content": "向下折弯 90° R2"
+   }
+  },
+  {
+   "command": "drawing.revision.add",
+   "as": "issue",
+   "params": {
+    "set": {
+     "description": "首次发布",
+     "designer": "王工",
+     "checker": "李工",
+     "date": "2026-12-23"
+    }
+   }
+  },
+  {
+   "command": "drawing.note.add",
+   "as": "requirements",
+   "params": {
+    "anchor": {
+     "sheet": "Sheet 1"
+    },
+    "at": [
+     153,
+     136
+    ],
+    "cap_mm": 2.5,
+    "wrap_mm": 46,
+    "content": "技术要求\n1. 未注公差按 GB/T 1804-m。\n2. 锐边倒钝。\n3. 表面本色阳极氧化。"
+   }
+  }
+ ]
+}

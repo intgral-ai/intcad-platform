@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_LIST_CONTRACT)
         .output(output_schema_for::<TemplateListResult>)
         .params(
-            "→ templates: [{name, title, assembly: whether it is an assembly's, default: whether drawing.create starts from it for this design}], the built-ins: ISO A4 to A0 for a part and for an assembly, each with the ISO border, the built-in title block and its kind's general tolerances",
+            "→ templates: [{name, title, assembly: whether it is an assembly's, default: whether drawing.create starts from it for this design}], the built-ins: ISO A4 to A0 for a part and for an assembly, each with the ISO border, the built-in title block and its kind's general tolerances; then Intcad's own, all in first angle: ISO A4 to A0 for a sheet metal part, whose block has a Thickness cell, and GB A4 to A0 for a part, an assembly and a sheet metal part, with the title block of GB/T 10609.1 in Chinese",
         ),
     CommandSpec::new("drawing.list", "List Drawings", list)
         .any_part()
@@ -392,7 +392,8 @@ fn template_list(s: &mut Session, _p: &Value) -> Result<Value> {
         assembly: template::assembly(name).unwrap_or_default(),
         default: name == default,
     };
-    let templates = template::BUILT_INS.iter().map(|name| entry(name)).collect();
+    // Upstream's built-ins, then Intcad's own.
+    let templates = template::BUILT_INS.iter().chain(drawing::template_intcad::BUILT_INS).map(|name| entry(name)).collect();
     serde_json::to_value(TemplateListResult { templates, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
