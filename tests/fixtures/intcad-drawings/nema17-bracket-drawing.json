@@ -1,0 +1,1181 @@
+{
+ "description": "The shop drawing of the bracket of nema17-bracket.json, made by commands alone after that file's: an upright ISO A4 sheet in first angle with the front, top, side, isometric and flat pattern views at 1:1, every hole called out, the dimensions a shop needs, and a title block that also shows the sheet's thickness. A command may carry a label (`as`); a parameter written `$label/pointer` stands for that JSON pointer into the labelled command's reply, as a view's id is known only once the view is made. The title block is the built-in ISO 7200 block with a Thickness cell between Material and Finish. Written for Intcad's drawing acceptance (INT-1596, engineering drawings PRD A1 and A2).",
+ "commands": [
+  {
+   "command": "drawing.create",
+   "as": "drawing",
+   "params": {
+    "template": "iso-a4-part",
+    "projection": "first",
+    "first_sheet_paper": {
+     "size": {
+      "standard": "a4"
+     },
+     "orientation": "portrait"
+    },
+    "reply": "short"
+   }
+  },
+  {
+   "command": "drawing.sheet.set",
+   "params": {
+    "sheet": "Sheet 1",
+    "title_block": {
+     "cell_line_mm": 0.35,
+     "cells": [
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 5.0,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "name",
+            "source": "component"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 25,
+          "wide_max_chars": 30,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Title"
+       },
+       "name": "title",
+       "rect_mm": [
+        -180.0,
+        0.0,
+        -68.0,
+        14.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 5.0,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "number",
+            "source": "drawing"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 16,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Identification number"
+       },
+       "name": "identification_number",
+       "rect_mm": [
+        -68.0,
+        0.0,
+        0.0,
+        14.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "designer",
+            "source": "revision"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 20,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Created by"
+       },
+       "name": "created_by",
+       "rect_mm": [
+        -180.0,
+        14.0,
+        -121.0,
+        24.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "checker",
+            "source": "revision"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 20,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Approved by"
+       },
+       "name": "approved_by",
+       "rect_mm": [
+        -121.0,
+        14.0,
+        -62.0,
+        24.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "date",
+            "source": "revision"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 10,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Date of issue"
+       },
+       "name": "date_of_issue",
+       "rect_mm": [
+        -62.0,
+        14.0,
+        -30.0,
+        24.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "centre",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "number",
+            "source": "sheet"
+           }
+          },
+          {
+           "text": "/"
+          },
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "count",
+            "source": "sheet"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 9,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Sheet"
+       },
+       "name": "sheet",
+       "rect_mm": [
+        -30.0,
+        14.0,
+        0.0,
+        24.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "material",
+            "source": "component"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": null,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Material"
+       },
+       "name": "material",
+       "rect_mm": [
+        -180.0,
+        24.0,
+        -115.0,
+        34.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "source": "component",
+            "key": "thickness",
+            "format": {
+             "decimals": null,
+             "unit": null
+            }
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": null,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Thickness"
+       },
+       "name": "thickness",
+       "rect_mm": [
+        -115.0,
+        24.0,
+        -85.0,
+        34.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "finish",
+            "source": "component"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": null,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Finish"
+       },
+       "name": "finish",
+       "rect_mm": [
+        -85.0,
+        24.0,
+        -30.0,
+        34.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "centre",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "mass",
+            "source": "component"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": null,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Mass"
+       },
+       "name": "mass",
+       "rect_mm": [
+        -30.0,
+        24.0,
+        0.0,
+        34.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "organization",
+            "source": "drawing"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": null,
+          "wide_max_chars": null,
+          "wrap": true
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Legal owner"
+       },
+       "name": "legal_owner",
+       "rect_mm": [
+        -180.0,
+        34.0,
+        -100.0,
+        49.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 2.5,
+         "content": [],
+         "fit": {
+          "max_chars": null,
+          "wide_max_chars": null,
+          "wrap": true
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "General tolerances"
+       },
+       "name": "general_tolerances",
+       "rect_mm": [
+        -100.0,
+        34.0,
+        -30.0,
+        49.0
+       ]
+      },
+      {
+       "kind": "projection_symbol",
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Projection"
+       },
+       "name": "projection",
+       "rect_mm": [
+        -30.0,
+        34.0,
+        0.0,
+        49.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "centre",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "scale",
+            "source": "sheet"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 9,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Scale"
+       },
+       "name": "scale",
+       "rect_mm": [
+        -180.0,
+        49.0,
+        -158.0,
+        61.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [],
+         "fit": {
+          "max_chars": 24,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Document type"
+       },
+       "name": "document_type",
+       "rect_mm": [
+        -158.0,
+        49.0,
+        -116.0,
+        61.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [],
+         "fit": {
+          "max_chars": 16,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Document status"
+       },
+       "name": "document_status",
+       "rect_mm": [
+        -116.0,
+        49.0,
+        -86.0,
+        61.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "centre",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "language",
+            "source": "drawing"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 5,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Lang."
+       },
+       "name": "language",
+       "rect_mm": [
+        -86.0,
+        49.0,
+        -68.0,
+        61.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "centre",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "revision",
+            "source": "revision"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 6,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Revision"
+       },
+       "name": "revision",
+       "rect_mm": [
+        -68.0,
+        49.0,
+        -48.0,
+        61.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "centre",
+         "cap_mm": 3.5,
+         "content": [
+          {
+           "field": {
+            "format": {
+             "decimals": null,
+             "unit": null
+            },
+            "key": "units",
+            "source": "drawing"
+           }
+          }
+         ],
+         "fit": {
+          "max_chars": 8,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Dimensions in"
+       },
+       "name": "units",
+       "rect_mm": [
+        -48.0,
+        49.0,
+        -22.0,
+        61.0
+       ]
+      },
+      {
+       "kind": {
+        "text": {
+         "align": "left",
+         "cap_mm": 3.5,
+         "content": [],
+         "fit": {
+          "max_chars": 11,
+          "wide_max_chars": null,
+          "wrap": false
+         }
+        }
+       },
+       "label": {
+        "cap_mm": 2.5,
+        "text": "Department"
+       },
+       "name": "department",
+       "rect_mm": [
+        -22.0,
+        49.0,
+        0.0,
+        61.0
+       ]
+      }
+     ],
+     "outline_line_mm": 0.7,
+     "size_mm": [
+      180.0,
+      61.0
+     ]
+    },
+    "title_block_overrides": {
+     "general_tolerances": "ISO 2768-mK"
+    }
+   }
+  },
+  {
+   "command": "drawing.set",
+   "params": {
+    "profile": {
+     "angle_decimals": 2,
+     "edition": "ISO 129-1:2018",
+     "id": "iso_decimal_point",
+     "length_decimals": 2,
+     "name": "ISO, decimal point",
+     "number": {
+      "groups": false,
+      "leading_zero": true,
+      "marker": "point",
+      "ties": "half_even",
+      "trailing_zeros": false
+     },
+     "repeat": "times",
+     "tolerance_decimals": 2,
+     "version": 1
+    }
+   }
+  },
+  {
+   "command": "drawing.view.base",
+   "as": "front",
+   "params": {
+    "sheet": "Sheet 1",
+    "view": "front",
+    "scale": "1:1",
+    "position_mm": [
+     125,
+     247
+    ]
+   }
+  },
+  {
+   "command": "drawing.view.projected",
+   "as": "top",
+   "params": {
+    "parent": "$front/view",
+    "side": "below",
+    "place": {
+     "aligned": 180
+    }
+   }
+  },
+  {
+   "command": "drawing.view.projected",
+   "as": "side",
+   "params": {
+    "parent": "$front/view",
+    "side": "left",
+    "place": {
+     "aligned": 42
+    }
+   }
+  },
+  {
+   "command": "drawing.view.projected",
+   "as": "isometric",
+   "params": {
+    "parent": "$front/view",
+    "side": "below_left",
+    "place": {
+     "at": [
+      48,
+      178
+     ]
+    }
+   }
+  },
+  {
+   "command": "drawing.view.flat",
+   "as": "flat",
+   "params": {
+    "sheet": "Sheet 1",
+    "scale": "1:1",
+    "position_mm": [
+     105,
+     112
+    ],
+    "turn": 90
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "pilot_callout",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "radial": {
+      "edge": [
+       25,
+       38,
+       -15
+      ]
+     }
+    },
+    "override_text": "{value} THRU",
+    "text_to_mm": [
+     172,
+     250
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "motor_callout",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "radial": {
+      "edge": [
+       40.5,
+       38,
+       -8.8
+      ]
+     }
+    },
+    "override_text": "4× {value} THRU",
+    "text_to_mm": [
+     176,
+     266
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "motor_across",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "chain": {
+      "points": [
+       [
+        0,
+        38,
+        -50
+       ],
+       {
+        "centre": [
+         9.5,
+         38,
+         -39.8
+        ]
+       },
+       {
+        "centre": [
+         40.5,
+         38,
+         -39.8
+        ]
+       },
+       [
+        50,
+        38,
+        -50
+       ]
+      ],
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": -16.5
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "motor_up",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "chain": {
+      "points": [
+       [
+        0,
+        38,
+        -50
+       ],
+       {
+        "centre": [
+         9.5,
+         38,
+         -39.8
+        ]
+       },
+       {
+        "centre": [
+         9.5,
+         38,
+         -8.8
+        ]
+       },
+       [
+        0,
+        0,
+        2
+       ]
+      ],
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "height",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": 17
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "width",
+   "params": {
+    "view": "$front/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "mount_across",
+   "params": {
+    "view": "$top/view",
+    "kind": {
+     "chain": {
+      "points": [
+       [
+        0,
+        0,
+        2
+       ],
+       {
+        "centre": [
+         12.5,
+         16.65,
+         2
+        ]
+       },
+       {
+        "centre": [
+         37.5,
+         16.65,
+         2
+        ]
+       },
+       [
+        50,
+        0,
+        2
+       ]
+      ],
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": -8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "mount_in",
+   "params": {
+    "view": "$top/view",
+    "kind": {
+     "linear": {
+      "a": [
+       0,
+       0,
+       2
+      ],
+      "b": {
+       "centre": [
+        12.5,
+        16.65,
+        2
+       ]
+      },
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "depth",
+   "params": {
+    "view": "$top/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "vertical"
+     }
+    },
+    "offset_mm": -8
+   }
+  },
+  {
+   "command": "drawing.note.add",
+   "as": "mount_callout",
+   "params": {
+    "anchor": {
+     "edge": {
+      "view": "$top/view",
+      "edge": [
+       37.5,
+       16.65,
+       2
+      ]
+     }
+    },
+    "at": [
+     34,
+     28
+    ],
+    "content": "2× M4 THRU"
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "side_depth",
+   "params": {
+    "view": "$side/view",
+    "kind": {
+     "overall": {
+      "body": "Bracket",
+      "direction": "horizontal"
+     }
+    },
+    "offset_mm": 8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "thickness",
+   "params": {
+    "view": "$side/view",
+    "kind": {
+     "faces": {
+      "a": [
+       5,
+       38,
+       -26
+      ],
+      "b": [
+       5,
+       40,
+       -26
+      ]
+     }
+    },
+    "offset_mm": -8
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "bend_radius",
+   "params": {
+    "view": "$side/view",
+    "kind": {
+     "radial": {
+      "edge": [
+       50,
+       37.41421356,
+       -0.58578644
+      ]
+     }
+    }
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "flat_length",
+   "params": {
+    "view": "$flat/view",
+    "kind": {
+     "flat_distance": {
+      "a": {
+       "edge": [
+        25,
+        0
+       ]
+      },
+      "b": {
+       "edge": [
+        25,
+        88.523893421
+       ]
+      }
+     }
+    },
+    "text_to_mm": [
+     105,
+     81
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "flat_to_bend",
+   "params": {
+    "view": "$flat/view",
+    "kind": {
+     "flat_distance": {
+      "a": {
+       "edge": [
+        25,
+        0
+       ]
+      },
+      "b": {
+       "bend": 1
+      }
+     }
+    },
+    "text_to_mm": [
+     130,
+     144
+    ]
+   }
+  },
+  {
+   "command": "drawing.dimension.add",
+   "as": "flat_width",
+   "params": {
+    "view": "$flat/view",
+    "kind": {
+     "flat_distance": {
+      "a": {
+       "edge": [
+        0,
+        20
+       ]
+      },
+      "b": {
+       "edge": [
+        50,
+        20
+       ]
+      }
+     }
+    },
+    "text_to_mm": [
+     52,
+     112
+    ]
+   }
+  },
+  {
+   "command": "drawing.note.add",
+   "as": "bend_note",
+   "params": {
+    "anchor": {
+     "view": "$flat/view"
+    },
+    "at": [
+     49,
+     6
+    ],
+    "content": "BEND DOWN\n90° R2"
+   }
+  }
+ ]
+}

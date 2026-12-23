@@ -2951,9 +2951,11 @@ fn the_nema_17_bracket_builds_unfolds_and_exports_its_views_as_a_pdf() {
     }
 }
 
-/// Intcad (INT-1556, D1): the motor mount of `tests/fixtures/intcad-drawings` has three parts with
-/// part numbers, one of them placed four times. Its bill of materials and the parts list of its
-/// drawing give the same rows in the same order, and the sheet prints them.
+/// Intcad (INT-1556, D1; INT-1599, engineering drawings PRD A5): the motor mount of
+/// `tests/fixtures/intcad-drawings` has three parts with part numbers, one of them placed four
+/// times. Its bill of materials and the parts list of its drawing give the same rows in the same
+/// order, and the sheet prints them. `drawing.check` asks for a balloon on every row until each
+/// has one, and a balloon shows the item number of its part's row.
 #[test]
 fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
     let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/motor-mount-assembly.json")).unwrap();
@@ -2968,11 +2970,13 @@ fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
         rows.iter().map(|r| (r["item"].as_u64().unwrap(), r["part_number"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
     assert_eq!(listed, [(1, "IC-1001", 1), (2, "IC-2001", 1), (3, "IC-3001", 4)], "{bom}");
     assert_eq!(bom["total_occurrences"], json!(6), "{bom}");
+    // Where the design places each part: a balloon names its part by a placement of it.
+    let placed_in_design = run(&mut s, "component.list", json!({}));
 
     run(&mut s, "drawing.create", json!({}));
-    for (view, at) in [("front", [120, 180]), ("right", [240, 180])] {
-        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}));
-    }
+    let [front, right] = [("front", [120, 180]), ("right", [240, 180])].map(|(view, at)| {
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": at}))["view"].clone()
+    });
     let list = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}));
     let table = run(&mut s, "drawing.table.inspect", json!({"table": list["record"]["id"]}));
     assert_eq!((table["status"].as_str(), table["listed"].as_u64()), (Some("ok"), Some(3)), "{table}");
@@ -3004,10 +3008,290 @@ fn the_motor_mount_lists_the_parts_of_its_bill_of_materials() {
         })
         .collect();
     assert_eq!(printed, given, "{:?}", placed.rows.iter().map(|row| &row.fields).collect::<Vec<_>>());
+
+    // A balloon on an edge of each row's part: the bracket's and a screw's in the front view, the
+    // motor's in the side view, behind the bracket's face.
+    let unballooned = |s: &mut Session| {
+        let check = run(s, "drawing.check", json!({}));
+        check["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "not_ballooned").count()
+    };
+    assert_eq!(unballooned(&mut s), rows.len());
+    let placements = placed_in_design["components"][0]["children"].as_array().unwrap();
+    for (row, view, point, at) in
+        [(0, &front, [25.0, 0.0, 2.0], [-10, 40]), (1, &right, [46.15, 60.0, -4.85], [-20, 40]), (2, &front, [9.5, 32.0, -9.0], [-40, 10])]
+    {
+        let part = &rows[row]["components"][0];
+        let placement = &placements.iter().find(|placement| &placement["component"] == part).unwrap()["id"];
+        let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": {"point": point, "path": [placement]}, "at": at}));
+        assert_eq!(
+            (balloon["status"].as_str(), balloon["row_status"].as_str(), balloon["item"].as_str()),
+            (Some("ok"), Some("ok"), Some(rows[row]["item"].to_string().as_str())),
+            "{balloon}"
+        );
+    }
+    assert_eq!(unballooned(&mut s), 0);
+
     let (reply, pdf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert_eq!(reply["tables"][0]["status"], json!("ok"), "{reply}");
     assert!(reply["views"].as_array().unwrap().iter().all(|view| view["status"] == "drawn"), "{reply}");
     if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
         std::fs::write(std::path::Path::new(&folder).join("motor-mount-parts-list.pdf"), &pdf).unwrap();
     }
+}
+
+/// Runs the commands of an Intcad drawing fixture and gives each labelled command's reply. A
+/// command may carry a label (`as`), and a string parameter written `$label/pointer` stands for
+/// that JSON pointer into the labelled command's reply: a view's id is known only once the view
+/// is made.
+fn run_labelled(s: &mut Session, script: &Value) -> std::collections::BTreeMap<String, Value> {
+    fn filled(value: &Value, replies: &std::collections::BTreeMap<String, Value>) -> Value {
+        match value {
+            Value::String(text) if text.starts_with('$') => {
+                let (label, pointer) = text[1..].split_once('/').unwrap_or_else(|| panic!("{text}: no pointer"));
+                let reply = replies.get(label).unwrap_or_else(|| panic!("{text}: no command is labelled `{label}`"));
+                reply.pointer(&format!("/{pointer}")).unwrap_or_else(|| panic!("{text}: not in {reply}")).clone()
+            }
+            Value::Array(items) => Value::Array(items.iter().map(|item| filled(item, replies)).collect()),
+            Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), filled(item, replies))).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut replies = std::collections::BTreeMap::new();
+    for command in script["commands"].as_array().unwrap() {
+        let reply = run(s, command["command"].as_str().unwrap(), filled(&command["params"], &replies));
+        if let Some(label) = command["as"].as_str() {
+            replies.insert(label.to_string(), reply);
+        }
+    }
+    replies
+}
+
+/// The NEMA 17 bracket of `tests/fixtures/intcad-drawings` with its shop drawing made and open
+/// (`nema17-bracket-drawing.json`), and the replies of that drawing's labelled commands. The
+/// session's ids come from a seed, so every session this makes holds the same drawing.
+fn nema_17_shop_drawing() -> (Session, std::collections::BTreeMap<String, Value>) {
+    let part: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/nema17-bracket.json")).unwrap();
+    let drawing: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/nema17-bracket-drawing.json")).unwrap();
+    let mut s = Session::default();
+    s.seed_ids(1596);
+    run_labelled(&mut s, &part);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let made = run_labelled(&mut s, &drawing);
+    (s, made)
+}
+
+/// Intcad (INT-1596, engineering drawings PRD A1): the NEMA 17 bracket gets its shop drawing by
+/// commands alone. An upright ISO A4 sheet in first angle holds the front, top, side, isometric
+/// and flat pattern views; every hole is called out; the title block says the material, the
+/// sheet's thickness and the general tolerances; and `drawing.check` has nothing to report. The
+/// sheet exports as a PDF and as a DXF, the flat pattern as a DXF to cut from and the part as
+/// STEP, and a second session gives the same sheet byte for byte.
+#[test]
+fn the_nema_17_bracket_gets_a_shop_drawing_on_an_iso_a4_sheet() {
+    let (mut s, made) = nema_17_shop_drawing();
+    let drawing = run(&mut s, "drawing.inspect", json!({}));
+    let sheet = &drawing["sheets"][0];
+    assert_eq!(
+        (&drawing["projection"], &sheet["size_mm"], &sheet["orientation"]),
+        (&json!("first"), &json!([210.0, 297.0]), &json!("portrait")),
+        "{sheet}"
+    );
+
+    // The front view, the top view below it and the right side's view on its left, as first angle
+    // puts them, the isometric view and the flat pattern, all at 1:1.
+    let views = sheet["views"].as_array().unwrap();
+    assert_eq!(views.len(), 5, "{sheet}");
+    for (label, kind, side, named) in [
+        ("front", "base", None, Some("front")),
+        ("top", "projected", Some("below"), Some("top")),
+        ("side", "projected", Some("left"), Some("right")),
+        ("isometric", "pictorial", Some("below_left"), Some("iso_front_right")),
+        ("flat", "flat", None, None),
+    ] {
+        let id = &made[label]["view"];
+        let listed = views.iter().find(|view| &view["id"] == id).unwrap_or_else(|| panic!("no {label} view in {sheet}"));
+        assert_eq!((listed["kind"].as_str(), listed["side"].as_str()), (Some(kind), side), "{label}: {listed}");
+        let seen = run(&mut s, "drawing.view.inspect", json!({"view": id}));
+        assert_eq!(seen["settings"]["scale"]["value"], json!("1:1"), "{label}: {seen}");
+        if named.is_some() {
+            assert_eq!(seen["direction"]["named"].as_str(), named, "{label}: {seen}");
+        }
+    }
+
+    // Every hole is called out. `inspect.holes` reads the body's holes and groups those alike:
+    // each group has a callout on one of its holes that says how many they are, their size and
+    // that they go through. `drawing.hole_callout` doesn't read a hole in sheet metal yet, so the
+    // callouts are diameter dimensions and a note whose count and thread are typed.
+    let ok = |read: Value| {
+        assert_eq!(read["status"], json!("ok"), "{read}");
+        read
+    };
+    let pilot = ok(run(&mut s, "drawing.dimension.inspect", json!({"dimension": made["pilot_callout"]["dimension"]})));
+    let motor = ok(run(&mut s, "drawing.dimension.inspect", json!({"dimension": made["motor_callout"]["dimension"]})));
+    let mount = ok(run(&mut s, "drawing.note.inspect", json!({"note": made["mount_callout"]["note"]})));
+    let callouts = [
+        (pilot["text"].as_str().unwrap(), pilot["record"]["kind"]["radial"]["edge"]["name"].as_str().unwrap()),
+        (motor["text"].as_str().unwrap(), motor["record"]["kind"]["radial"]["edge"]["name"].as_str().unwrap()),
+        (mount["text"].as_str().unwrap(), mount["record"]["anchor"]["edge"]["edge"]["name"].as_str().unwrap()),
+    ];
+    let holes = run(&mut s, "inspect.holes", json!({"body": "Bracket"}));
+    let groups = holes["groups"].as_array().unwrap();
+    assert_eq!((holes["holes"].as_array().map(Vec::len), groups.len()), (Some(7), callouts.len()), "{holes}");
+    for group in groups {
+        let size = match group["thread"].as_str() {
+            Some(thread) => thread.to_string(),
+            None => format!("Ø{}", group["diameter"].as_f64().unwrap()),
+        };
+        let count = group["quantity"].as_u64().unwrap();
+        let said = if count == 1 { format!("{size} THRU") } else { format!("{count}× {size} THRU") };
+        assert_eq!(group["through"], json!(true), "{group}");
+        // A face of a hole is named after the feature that drilled it (`F5:face:13`).
+        let drilled_by: Vec<String> = group["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hole| format!("F{}:", holes["holes"][usize::try_from(hole.as_u64().unwrap()).unwrap()]["source_feature"]["id"]))
+            .collect();
+        let on_a_hole = |edge: &str| edge.split('|').any(|face| drilled_by.iter().any(|feature| face.starts_with(feature.as_str())));
+        assert!(
+            callouts.iter().any(|(text, edge)| *text == said && on_a_hole(*edge)),
+            "no callout `{said}` on a hole of {drilled_by:?}: {callouts:?}"
+        );
+    }
+
+    // The title block says what the part is, what it is made of, how thick its sheet is and its
+    // general tolerances.
+    let cell = |name: &str| {
+        let cells = sheet["title_block_cells"].as_array().unwrap();
+        cells.iter().find(|cell| cell["name"] == name).map_or(Value::Null, |cell| cell["text"].clone())
+    };
+    for (name, text) in [
+        ("title", "NEMA 17 motor bracket"),
+        ("identification_number", "IC-1001"),
+        ("material", "Aluminum 5052-H32"),
+        ("thickness", "2.00 mm"),
+        ("finish", "Clear anodized"),
+        ("general_tolerances", "ISO 2768-mK"),
+        ("scale", "1:1"),
+        ("units", "mm"),
+    ] {
+        assert_eq!(cell(name), json!(text), "{name}");
+    }
+
+    // Nothing is wrong or missing, and each feature a view draws has a dimension or a note on it.
+    let check = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(check["findings"], json!([]), "{check}");
+    let uncovered: Vec<_> = check["coverage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|feature| feature["state"] != "covered" && feature["state"] != "not_applicable")
+        .collect();
+    assert!(uncovered.is_empty(), "{uncovered:?}");
+
+    // The sheet as a PDF and as a DXF, each the same bytes when exported again.
+    let all = |reply: &Value, what: &str, status: &str| {
+        let listed = reply[what].as_array().unwrap();
+        assert!(listed.iter().all(|one| one["status"] == status), "{what}: {reply}");
+        listed.len()
+    };
+    let (reply, pdf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
+    assert_eq!((all(&reply, "views", "drawn"), all(&reply, "dimensions", "ok"), all(&reply, "notes", "ok")), (5, 15, 2), "{reply}");
+    assert!(pdf == exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"})), "exporting twice gives the same PDF");
+    let (reply, dxf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    assert_eq!((all(&reply, "views", "drawn"), all(&reply, "dimensions", "ok")), (5, 15), "{reply}");
+    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    assert!(dxf == exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"})), "exporting twice gives the same DXF");
+
+    // The flat pattern as a shop cuts it: the outline and the seven holes, with no bend line and
+    // no lettering for a cutter to follow.
+    let flat = run(&mut s, "sheet.export_dxf", json!({"bend_lines": false, "markings": false}));
+    let cut = flat["dxf"].as_str().unwrap();
+    solidcraft_io::read_dxf_file(cut).unwrap();
+    let entities = cut.split_once("ENTITIES").unwrap().1;
+    let lines_reading = |word: &str| entities.lines().filter(|line| line.trim() == word).count();
+    assert_eq!((lines_reading("CIRCLE"), lines_reading("LINE"), lines_reading("BEND_DOWN")), (7, 4, 0), "{cut}");
+
+    // The part as STEP.
+    let kept = Folder::new("nema-17-shop-drawing");
+    let step = kept.path("nema17-bracket.step");
+    let written = run(&mut s, "file.export_step", json!({"path": step}));
+    assert_eq!(written["format"], json!("Step"), "{written}");
+    assert!(std::fs::read_to_string(&step).unwrap().starts_with("ISO-10303-21;"), "not a STEP file");
+
+    // A second session gives the same sheet, byte for byte. Both draw their ids from one seed: a
+    // session draws them at random otherwise, a sheet writes its dimensions in their ids' order,
+    // and the provenance stamp prints a hash that covers the ids.
+    let (mut again, _) = nema_17_shop_drawing();
+    let unstamped = json!({"sheet": "Sheet 1", "format": "pdf", "stamp": false});
+    assert!(exported(&mut s, unstamped.clone()) == exported(&mut again, unstamped), "the same commands give the same unstamped PDF");
+    assert!(dxf == exported(&mut again, json!({"sheet": "Sheet 1", "format": "dxf"})), "the same commands give the same DXF");
+
+    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        let folder = std::path::Path::new(&folder);
+        std::fs::write(folder.join("nema17-bracket-shop-drawing.pdf"), &pdf).unwrap();
+        std::fs::write(folder.join("nema17-bracket-shop-drawing.dxf"), &dxf).unwrap();
+        std::fs::write(folder.join("nema17-bracket-flat-pattern.dxf"), cut).unwrap();
+        std::fs::copy(&step, folder.join("nema17-bracket.step")).unwrap();
+    }
+}
+
+/// Intcad (INT-1596, engineering drawings PRD A2): the bracket's base made 10 mm shorter. Its
+/// drawing follows: the dimensions that measure the base's depth read 30 and the flat pattern's
+/// read 10 mm less, the others read as before, and `drawing.check` has nothing to report. A motor
+/// hole deleted then takes away an edge a chain dimension measures from: the dimension is
+/// reported as lost with the value it last had and is left off the sheet, and repaired onto the
+/// hole above it reads as before.
+#[test]
+fn the_nema_17_brackets_drawing_follows_a_shorter_base_and_reports_a_lost_hole() {
+    let (mut s, made) = nema_17_shop_drawing();
+    let texts = |s: &mut Session| {
+        ["depth", "side_depth", "flat_length", "flat_to_bend", "width", "height", "pilot_callout", "motor_callout"].map(|label| {
+            let read = run(s, "drawing.dimension.inspect", json!({"dimension": made[label]["dimension"]}));
+            read["text"].as_str().unwrap_or_else(|| panic!("{label}: {read}")).to_string()
+        })
+    };
+    assert_eq!(texts(&mut s), ["40", "40", "88.52", "38.26", "50", "52", "Ø22 THRU", "4× Ø3.4 THRU"]);
+    // A check draws the five views, as an export does: none waits to be drawn after it.
+    let waiting = |s: &mut Session| run(s, "drawing.status", json!({}))["waiting"].as_u64();
+    assert_eq!(run(&mut s, "drawing.check", json!({}))["findings"], json!([]));
+    assert_eq!(waiting(&mut s), Some(0));
+
+    // The shorter base leaves every view waiting to be drawn again, and the check draws them.
+    in_the_model(&mut s, "parameters.change", json!({"name": "base_depth", "expression": "30 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(waiting(&mut s), Some(5));
+    assert_eq!(run(&mut s, "drawing.check", json!({}))["findings"], json!([]));
+    assert_eq!(waiting(&mut s), Some(0));
+    assert_eq!(texts(&mut s), ["30", "30", "78.52", "28.26", "50", "52", "Ø22 THRU", "4× Ø3.4 THRU"]);
+    let (reply, _) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert!(reply["views"].as_array().unwrap().iter().all(|view| view["status"] == "drawn"), "{reply}");
+    assert!(reply["dimensions"].as_array().unwrap().iter().all(|dimension| dimension["status"] == "ok"), "{reply}");
+
+    // The lower right motor hole deleted: the chain across the lower holes measured from its centre.
+    in_the_model(&mut s, "timeline.delete", json!({"feature": "Motor4"}));
+    let across = &made["motor_across"]["dimension"];
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{check}");
+    assert_eq!(
+        (&findings[0]["kind"], &findings[0]["object"]["kind"], &findings[0]["object"]["id"]),
+        (&json!("lost"), &json!("dimension"), across),
+        "{check}"
+    );
+    let lost = run(&mut s, "drawing.dimension.inspect", json!({"dimension": across}));
+    assert_eq!((&lost["status"], &lost["last_good"]), (&json!("lost"), &json!(50.0)), "{lost}");
+    assert!(lost["why"].as_str().unwrap().contains("no longer exists"), "{lost}");
+    let (reply, _) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    let left_off: Vec<_> = reply["dimensions"].as_array().unwrap().iter().filter(|dimension| dimension["drawn"] == false).collect();
+    assert_eq!(left_off.len(), 1, "{reply}");
+    assert_eq!((&left_off[0]["dimension"], &left_off[0]["status"]), (across, &json!("lost")), "{reply}");
+
+    // Repaired onto the hole above, which stands as far from the side, it reads as before.
+    run(&mut s, "drawing.dimension.repair", json!({"dimension": across, "slot": 2, "pick": {"corner": {"centre": [40.5, 28, -8.8]}}}));
+    assert_eq!(run(&mut s, "drawing.check", json!({}))["findings"], json!([]));
+    let repaired = run(&mut s, "drawing.dimension.inspect", json!({"dimension": across}));
+    let members: Vec<_> = repaired["members"].as_array().unwrap().iter().map(|member| member["text"].as_str().unwrap()).collect();
+    assert_eq!((repaired["status"].as_str(), members), (Some("ok"), vec!["9.5", "31", "9.5"]), "{repaired}");
 }
