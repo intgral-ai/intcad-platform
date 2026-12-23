@@ -1227,7 +1227,9 @@ fn a_wrapped_line_measures_its_fallback_words_in_their_font() {
     let text = "Plate \u{4e2d}\u{6587}\u{4e2d}\u{6587} for \u{4e2d}\u{6587} left side";
     let wrapped = paper_lines_in(&repo_fonts(), text, None, "ja", 5.0, Some(25.0), &plain).unwrap();
     assert!(wrapped.lines.len() > 1, "{wrapped:?}");
-    assert_eq!(texts(&wrapped).join(" "), text);
+    // Intcad (INT-1636): a line may also break between two Han characters, with no space there.
+    let glued = |text: &str| text.replace(' ', "");
+    assert_eq!(glued(&texts(&wrapped).concat()), glued(text));
     for (line, w) in &wrapped.lines {
         let alone = paper_lines_in(&repo_fonts(), line, None, "ja", 5.0, None, &plain).unwrap();
         assert_eq!(alone.lines, [(line.clone(), *w)], "{line}");
@@ -1236,6 +1238,52 @@ fn a_wrapped_line_measures_its_fallback_words_in_their_font() {
     let joined = texts(&wrapped).join("\n");
     let measured = mixed(wrapped.set(AT, 0.0).unwrap().unwrap());
     assert_eq!(measured, mixed(paper_text_in(&repo_fonts(), &joined, None, "ja", AT, 5.0, 0.0, &plain).unwrap().unwrap()));
+}
+
+/// Intcad (INT-1636): Chinese and Japanese are written with no space between words, so a line
+/// wrapped to a width also breaks between two of their characters, each line taking as many as
+/// fit, and is set as it was measured. A mark that closes never starts a line and one that opens
+/// never ends one; a word of Latin letters among them is not cut; a space still breaks, and is
+/// left out there; and without a width nothing breaks.
+#[test]
+fn a_wrapped_line_of_chinese_breaks_between_its_characters() {
+    let plain = TextStyle::default();
+    let lines = |text: &str, wrap: Option<f64>| paper_lines_in(&repo_fonts(), text, None, "ja", 5.0, wrap, &plain).unwrap();
+    let width = |text: &str| lines(text, None).lines[0].1;
+    let (one, four) = (width("\u{4e2d}"), width("\u{4e2d}\u{6587}\u{4e2d}\u{6587}"));
+    let room = |wide: f64| Some(wide + 0.05 * one);
+
+    // Six characters where four fit: four, then two.
+    let six = "\u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{4e2d}\u{6587}";
+    let wrapped = lines(six, room(four));
+    assert_eq!(texts(&wrapped), ["\u{4e2d}\u{6587}\u{4e2d}\u{6587}", "\u{4e2d}\u{6587}"]);
+    assert!(wrapped.lines.iter().all(|(line, w)| *w == width(line) && *w <= four + 0.05 * one), "{wrapped:?}");
+    assert_eq!(texts(&lines(six, None)), [six], "no width: no break");
+    let joined = texts(&wrapped).join("\n");
+    let measured = mixed(wrapped.set(AT, 0.0).unwrap().unwrap());
+    assert_eq!(measured, mixed(paper_text_in(&repo_fonts(), &joined, None, "ja", AT, 5.0, 0.0, &plain).unwrap().unwrap()));
+
+    // The comma stays with the character before it, which moves down with it.
+    let comma = lines("\u{4e2d}\u{6587}\u{4e2d}\u{6587}\u{3001}\u{4e2d}\u{6587}", room(four));
+    assert_eq!(texts(&comma), ["\u{4e2d}\u{6587}\u{4e2d}", "\u{6587}\u{3001}\u{4e2d}\u{6587}"]);
+    // An opening bracket stays with the character after it, a closing one with the one before.
+    let brackets = lines("\u{4e2d}\u{6587}\u{ff08}\u{4e2d}\u{6587}\u{ff09}", room(width("\u{4e2d}\u{6587}")));
+    assert_eq!(texts(&brackets), ["\u{4e2d}\u{6587}", "\u{ff08}\u{4e2d}", "\u{6587}\u{ff09}"]);
+    // A word of Latin letters between them is whole, however little room there is.
+    let latin = lines("\u{4e2d}\u{6587}ABC\u{4e2d}\u{6587}", room(one));
+    assert_eq!(texts(&latin), ["\u{4e2d}", "\u{6587}", "ABC", "\u{4e2d}", "\u{6587}"]);
+    // A space breaks as before and is left out there; on one line it stays.
+    let spaced = "\u{4e2d}\u{6587} \u{4e2d}\u{6587}";
+    assert_eq!(texts(&lines(spaced, room(width("\u{4e2d}\u{6587}")))), ["\u{4e2d}\u{6587}", "\u{4e2d}\u{6587}"]);
+    assert_eq!(texts(&lines(spaced, room(width(spaced)))), [spaced]);
+    // Where a word may be cut, whatever font sets it: Korean puts spaces between its words, so a
+    // word of Hangul is whole, as a word of Latin letters and digits is.
+    let pieces = |word: &str| super::breakable_pieces(word).into_iter().map(|(_, piece)| piece.to_string()).collect::<Vec<_>>();
+    assert_eq!(pieces("\u{d55c}\u{d55c}\u{d55c}"), ["\u{d55c}\u{d55c}\u{d55c}"]);
+    assert_eq!(pieces("Bracket-12.5"), ["Bracket-12.5"]);
+    assert_eq!(pieces("\u{30c6}\u{30b9}\u{30c8}\u{3002}"), ["\u{30c6}", "\u{30b9}", "\u{30c8}\u{3002}"], "kana, and a full stop that stays");
+    assert_eq!(pieces("M4\u{901a}\u{5b54}"), ["M4", "\u{901a}", "\u{5b54}"]);
+    assert_eq!(pieces(""), [""]);
 }
 
 /// Measuring refuses what setting would, and a width that isn't a number (#4890 B3b).
@@ -1272,7 +1320,12 @@ fn fuzz_wrapped_lines_are_set_as_measured() {
         match paper_lines_in(&repo_fonts(), &text, None, ["", "ja"][next(2)], 3.5, wrap, &plain) {
             Ok(lines) => {
                 let words = |t: &str| t.split([' ', '\n']).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
-                assert_eq!(words(&texts(&lines).join("\n")), words(&text), "{text:?} {wrap:?}");
+                if text.chars().any(super::unspaced) {
+                    // Intcad (INT-1636): a word with Han or kana may be cut between two characters.
+                    assert_eq!(words(&texts(&lines).join("\n")).concat(), words(&text).concat(), "{text:?} {wrap:?}");
+                } else {
+                    assert_eq!(words(&texts(&lines).join("\n")), words(&text), "{text:?} {wrap:?}");
+                }
                 match lines.set(AT, 0.5).unwrap() {
                     Some(set) => {
                         mixed(set);

@@ -515,6 +515,9 @@ impl PaperLines {
 /// mm) also between words, each line holding as many of its words as fit. Words are the text
 /// between spaces, put back one space apart on a wrapped line. A word is never cut, so a line of
 /// one word may be wider than `wrap`. Fonts to fall back to are searched for here.
+///
+/// Intcad (INT-1636): Chinese and Japanese put no space between words, so a line also breaks
+/// between two of their characters ([`breakable_pieces`]), and joins there again with no space.
 pub fn paper_lines(text: &str, family: Option<&str>, language: &str, height: f64, wrap: Option<f64>, style: &TextStyle) -> Result<PaperLines> {
     paper_lines_in(&font_dirs(), text, family, language, height, wrap, style)
 }
@@ -618,6 +621,45 @@ impl<T> From<Result<T>> for Outcome<T> {
     }
 }
 
+/// Intcad (INT-1636): marks that close what stands before them. A line never starts with one.
+const NO_LINE_START: &str = "、。，．：；？！）］｝〉》」』】〕〗〙〛’”…—～·々ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ,.:;?!)]}%°";
+
+/// Intcad (INT-1636): marks that open what follows them. A line never ends with one.
+const NO_LINE_END: &str = "（［｛〈《「『【〔〖〘〚‘“([{";
+
+/// Intcad (INT-1636): a character of the scripts written with no space between words: Han and
+/// kana, with their punctuation and full-width forms. Hangul is not one: Korean puts spaces
+/// between its words.
+fn unspaced(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x2E80..=0x2FDF | 0x3000..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF
+    )
+}
+
+/// Intcad (INT-1636): `word` (text with no space in it) cut where a line may break inside it,
+/// each piece with where it starts in the word. Chinese and Japanese put no space between words,
+/// so a line may break between two characters when either is one of theirs ([`unspaced`]), unless
+/// that would start a line with a mark that closes ([`NO_LINE_START`]) or end one with a mark that
+/// opens ([`NO_LINE_END`]). A word of other letters or of digits is one piece, as it always was.
+fn breakable_pieces(word: &str) -> Vec<(usize, &str)> {
+    let mut pieces = Vec::new();
+    let (mut from, mut before) = (0, None::<char>);
+    for (at, ch) in word.char_indices() {
+        if let Some(before) = before
+            && (unspaced(before) || unspaced(ch))
+            && !NO_LINE_START.contains(ch)
+            && !NO_LINE_END.contains(before)
+        {
+            pieces.push((from, &word[from..at]));
+            from = at;
+        }
+        before = Some(ch);
+    }
+    pieces.push((from, &word[from..]));
+    pieces
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure(
     dirs: &[PathBuf],
@@ -673,22 +715,29 @@ fn measure(
             continue;
         };
         let mut offset = base;
-        let mut words = paragraph.split(' ').filter_map(|word| {
-            let start = offset;
-            offset += word.len() + 1;
-            (!word.is_empty()).then_some((word, start))
-        });
-        let Some((first, start)) = words.next() else {
+        // Intcad (INT-1636): a word is also cut where Chinese or Japanese may break
+        // ([`breakable_pieces`]); a piece that goes on its word (`glued`) joins it with no space.
+        let mut words = paragraph
+            .split(' ')
+            .flat_map(|word| {
+                let start = offset;
+                offset += word.len() + 1;
+                breakable_pieces(word).into_iter().map(move |(at, piece)| (piece, start + at, at > 0))
+            })
+            .filter(|(piece, _, _)| !piece.is_empty());
+        let Some((first, start, _)) = words.next() else {
             laid.push((String::new(), lay("")?, Vec::new()));
             continue;
         };
         let mut line = (first.to_string(), lay(first)?, (start..start + first.len()).collect::<Vec<_>>());
-        for (word, start) in words {
-            let longer = format!("{} {word}", line.0);
+        for (word, start, glued) in words {
+            let longer = if glued { format!("{}{word}", line.0) } else { format!("{} {word}", line.0) };
             let wider = lay(&longer)?;
             if wider.width <= wrap {
-                let space = line.2.last().and_then(|index| index.checked_add(1)).ok_or_else(|| flow_invalid("missing wrapped word"))?;
-                line.2.push(space);
+                if !glued {
+                    let space = line.2.last().and_then(|index| index.checked_add(1)).ok_or_else(|| flow_invalid("missing wrapped word"))?;
+                    line.2.push(space);
+                }
                 line.2.extend(start..start + word.len());
                 line.0 = longer;
                 line.1 = wider;
