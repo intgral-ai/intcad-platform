@@ -697,7 +697,7 @@ pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String>
 /// Where a link stands against its file: the one set of state words every kind of link reports.
 /// Reading tells [`LinkState::Missing`], [`LinkState::Unreadable`] and [`LinkState::NotAllowed`]
 /// apart; whether a design that was read is [`LinkState::UpToDate`] or [`LinkState::OutOfDate`]
-/// is the link's own comparison. A design a newer SolidCraft saved is not a state of its own: it
+/// is the link's own comparison. A design a newer Intcad saved is not a state of its own: it
 /// opens, and its `newer_file` says what this build couldn't read (#12166).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

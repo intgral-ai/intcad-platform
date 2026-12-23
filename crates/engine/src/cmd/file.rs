@@ -744,7 +744,8 @@ fn with_memory_warning(mut reply: Value, warning: Option<String>) -> Value {
 }
 
 /// Which way is up in a STEP or IGES file, from the program its header names: `("y", name)` for
-/// an exporter whose files have Y up, `("z", name)` for SolidCraft's own (its STEP and IGES exports both name it), else `None`. Only
+/// an exporter whose files have Y up, `("z", name)` for Intcad's own (its STEP and IGES exports
+/// both name it: Intcad, or SolidCraft before 0.1.5), else `None`. Only
 /// SolidWorks is listed as Y up: its STEP and IGES writers are well known to keep that program's
 /// Y-up front view, and its name is in FILE_NAME (originating system, preprocessor version) and
 /// often FILE_DESCRIPTION. Programs we aren't sure of stay unknown, so the file is only offered.

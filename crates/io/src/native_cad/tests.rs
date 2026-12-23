@@ -789,7 +789,7 @@ fn box_iges(native: &str) -> String {
 #[test]
 fn both_readers_name_the_program_that_wrote_a_step_file() {
     let cases = [
-        (("Intcad model", "SolidCraft", "SolidCraft"), ("Intcad model", "SolidCraft", "SolidCraft")),
+        (("Intcad model", "Intcad", "Intcad"), ("Intcad model", "Intcad", "Intcad")),
         (("Part", "SwSTEP 2.0", "SolidWorks 2021"), ("Part", "SwSTEP 2.0", "SolidWorks 2021")),
         (("SolidWorks export", "Example CAD", "Example CAD"), ("SolidWorks export", "Example CAD", "Example CAD")),
         (("Part", "Example CAD", "Example CAD"), ("Part", "Example CAD", "Example CAD")),
