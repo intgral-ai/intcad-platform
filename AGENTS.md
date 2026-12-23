@@ -121,7 +121,8 @@ target's shards start when its own archive is ready. Each
 target builds one cargo-nextest archive of every test
 (`cargo nextest archive --workspace --lib --bins --tests --cargo-profile ci --locked`),
 runs it in eight shards (`--partition count:i/8`, profile `ci` of
-`.config/nextest.toml`, no retries), and runs the documentation tests.
+`.config/nextest.toml`, no retries), and runs the documentation tests on
+Linux and Windows (on macOS they would bring the build too near the job limit).
 `scripts/workspace_shards.py` then judges each target from its shards' JUnit
 reports: every listed test must have run exactly once.
 `tests/KNOWN_FAILING_TESTS` is an enforced ledger: every listed test must

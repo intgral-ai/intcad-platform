@@ -42,7 +42,8 @@ jobs:
   build:
     name: Build
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 350
+    # A hosted job may run 360 minutes. The macOS build took 287 to 323 minutes in December 2026.
+    timeout-minutes: 355
     steps:
       - name: Enable long Windows paths
         if: ${{ runner.os == 'Windows' }}
@@ -136,7 +137,11 @@ jobs:
           python_bin=python3
           command -v "$python_bin" >/dev/null 2>&1 || python_bin=python
           "$python_bin" -B scripts/workspace_shards.py expected --tests-list "$WORK_DIR/tests-list.json"
+      # Not on macOS: the documentation tests took 29 of the macOS build's 323 minutes, which left
+      # it 27 minutes short of the job limit. They run on Linux and Windows, and test the crates'
+      # documented examples, which depend on no platform.
       - name: Run the documentation tests
+        if: ${{ inputs.target != 'aarch64-apple-darwin' }}
         run: |
           set -euo pipefail
           cargo test --doc --workspace --profile ci --locked 2>&1 | tee "$WORK_DIR/doctests.log"
