@@ -42,6 +42,10 @@ pub(crate) struct Placed {
     words: Words,
 }
 
+/// How a table drawn without some of its words starts to say why. Intcad (INT-1601): `drawing.check`
+/// lists such a table by it, and no other remark of a table that is drawn.
+pub(crate) const UNSET_WORDS: &str = "the drawing's fonts can't set";
+
 /// A table on paper: its lines and words, the fonts its words use, and why a word is left off.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OnPaper {
@@ -145,7 +149,7 @@ impl Placed {
         }
         if let Some(first) = unset.first() {
             let more = if unset.len() > 1 { format!(" (and {} more)", unset.len() - 1) } else { String::new() };
-            out.why = Some(format!("the drawing's fonts can't set {first}{more}"));
+            out.why = Some(format!("{UNSET_WORDS} {first}{more}"));
         }
         out
     }
