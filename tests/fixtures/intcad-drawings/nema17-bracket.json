@@ -1,5 +1,5 @@
 {
- "description": "A sheet-metal bracket for a NEMA 17 stepper motor, 2 mm thick: a 50 x 40 mm base with two M4 threaded holes, and a 50 mm wide motor face bent down along one long edge with a 22 mm pilot hole and four 3.4 mm holes on the motor's 31 mm square. The base's depth is the parameter base_depth, which the bend and the motor face's holes follow. The part has a name, a part number, a material and a finish for its drawing's title block. Written for Intcad's drawing acceptance (INT-1556, INT-1596) from the NEMA ICS 16 frame size 17 mounting dimensions; it copies no existing design.",
+ "description": "A sheet-metal bracket for a NEMA 17 stepper motor, 2 mm thick: a 50 x 40 mm base with two M4 threaded holes, and a 50 mm wide motor face bent down along one long edge with a 22 mm pilot hole and four 3.4 mm holes on the motor's 31 mm square. The base's depth is the parameter base_depth, which the bend and the motor face's holes follow. The part has a name, a part number, a material and a finish for its drawing's title block: 5052-H32 aluminium, clear anodized, a sheet and a finish that both shops of the drawing acceptance offer at this thickness (INT-1603, INT-1604). Written for Intcad's drawing acceptance (INT-1556, INT-1596) from the NEMA ICS 16 frame size 17 mounting dimensions; it copies no existing design.",
  "commands": [
   {
    "command": "sheet.manage_rules",
@@ -229,7 +229,7 @@
     "bodies": [
      "Bracket"
     ],
-    "material": "Steel"
+    "material": "Aluminum"
    }
   },
   {
@@ -238,7 +238,8 @@
     "values": {
      "part_number": "IC-1001",
      "description": "NEMA 17 motor bracket",
-     "finish": "Zinc plated",
+     "material": "Aluminum 5052-H32",
+     "finish": "Clear anodized",
      "organization": "Intcad"
     }
    }

@@ -3168,9 +3168,9 @@ fn the_nema_17_bracket_gets_a_shop_drawing_on_an_iso_a4_sheet() {
     for (name, text) in [
         ("title", "NEMA 17 motor bracket"),
         ("identification_number", "IC-1001"),
-        ("material", "Steel"),
+        ("material", "Aluminum 5052-H32"),
         ("thickness", "2.00 mm"),
-        ("finish", "Zinc plated"),
+        ("finish", "Clear anodized"),
         ("general_tolerances", "ISO 2768-mK"),
         ("scale", "1:1"),
         ("units", "mm"),
