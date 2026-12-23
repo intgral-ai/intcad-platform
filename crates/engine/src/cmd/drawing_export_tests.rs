@@ -3320,9 +3320,9 @@ fn nema_17_gb_drawing() -> (Session, std::collections::BTreeMap<String, Value>) 
 /// from the drawing which machine this is. Where a font has every character, the drawing names
 /// it, no cell's text is cut short, every note is drawn and `drawing.check` has nothing to
 /// report. Where none has, the views and the dimensions are drawn all the same, each cell left
-/// empty says which characters no font has, and all `drawing.check` reports is a note it could
-/// not set. Either way the sheet exports as the same bytes again, and a second session gives them
-/// too.
+/// empty says which characters no font has, and all `drawing.check` reports is the text it could
+/// not set (INT-1601): each such cell, note and callout. Either way the sheet exports as the same
+/// bytes again, and a second session gives them too.
 #[test]
 fn the_nema_17_bracket_gets_a_gb_drawing_in_chinese() {
     let (mut s, made) = nema_17_gb_drawing();
@@ -3403,15 +3403,14 @@ fn the_nema_17_bracket_gets_a_gb_drawing_in_chinese() {
     } else {
         // No font here has all of it. With none for Chinese at all, each of the 18 cells that
         // hold Chinese says so: 14 headings, the sheet count, the name and the two signatures.
+        let unset = |finding: &Value| finding["kind"] == "failed" && finding["why"].as_str().is_some_and(|why| why.contains("has no glyph"));
+        assert!(findings.iter().all(unset), "{check}");
         if fallbacks.is_empty() {
             assert_eq!((refused, notes_drawn), (18, 0), "{sheet} {reply}");
+            // Each of those cells once, the two callouts drawn without their text, and the three notes.
+            let naming = |kind: &str| findings.iter().filter(|finding| finding["object"]["kind"] == kind).count();
+            assert_eq!((naming("title_block"), naming("dimension"), naming("note")), (18, 2, 3), "{check}");
         }
-        let unset = |finding: &Value| {
-            finding["kind"] == "failed"
-                && finding["object"]["kind"] == "note"
-                && finding["why"].as_str().is_some_and(|why| why.contains("has no glyph"))
-        };
-        assert!(findings.iter().all(unset), "{check}");
     }
 
     // The same bytes again, and from a second session that draws its ids from the same seed.

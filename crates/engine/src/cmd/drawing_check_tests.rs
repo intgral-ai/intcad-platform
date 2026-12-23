@@ -912,7 +912,10 @@ fn the_check_changes_nothing_and_answers_the_same() {
     let (doc, undo) = (s.doc.clone(), s.undo.len());
     let first = checked(&mut s, json!({}));
     assert!(Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "nothing changed");
-    assert_eq!(found(&first).len(), 3, "lost, overridden, empty: {first}");
+    // Intcad (INT-1601): and the cell of the typed letters where no font here has them.
+    let failed = of_kind(&first, "failed");
+    assert!(failed.is_empty() || failed == [named("title_block", &json!(ids::encode(sheet)))], "{first}");
+    assert_eq!(found(&first).len(), 3 + failed.len(), "lost, overridden, empty: {first}");
     assert_eq!(checked(&mut s, json!({})), first);
     // Saved under the design's own name: Save As names an untitled design after its file.
     let (drawing, file) = (s.open_drawing.unwrap(), format!("{}.solidcraft", s.doc.name));
@@ -1447,4 +1450,127 @@ fn a_note_is_checked_where_its_alignment_puts_it() {
     run(&mut s, "drawing.note.edit", json!({"note": note, "set": {"align": "left", "at": [560, 60]}}));
     let reply = checked(&mut s, json!({}));
     assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
+}
+
+/// Intcad (INT-1601): a letter no font has, wherever the test runs. U+0378 is no character of
+/// Unicode's, and the search for a font to fall back to passes over the Last Resort font, the one
+/// font that draws a box for every code point.
+const UNSET: char = '\u{0378}';
+
+/// The `failed` findings of `reply`, each as (kind of record, its cell or none, why).
+fn failures(reply: &Value) -> Vec<(String, Option<String>, String)> {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let findings = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "failed");
+    findings.map(|f| (text(&f["object"]["kind"]).unwrap(), text(&f["cell"]), text(&f["why"]).unwrap())).collect()
+}
+
+/// Intcad (INT-1601): what the sheet can't set is listed as `failed`, with why. A title block cell
+/// whose text is left off says why by its name, and one whose text is cut at its edge says so too;
+/// a dimension drawn without its text, a note on a view and a note on the sheet left off for their
+/// text are listed, each once, by why the export gives. Nothing else the check says changes, and
+/// text the fonts can set takes the finding away.
+#[test]
+fn text_the_sheet_cant_set_is_listed() {
+    let (mut s, _) = plate();
+    let (sheet, view) = drawn(&mut s);
+    // The title, a field before, is one word too long for its cell at the smallest size, and the
+    // document type is a letter no font has.
+    let mut block = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
+    for cell in &mut block.cells {
+        if let CellKind::Text(text) = &mut cell.kind {
+            match cell.name.as_str() {
+                "title" => text.content = Content(vec![Part::Text("W".repeat(200))]),
+                "document_type" => text.content = Content(vec![Part::Text(UNSET.to_string())]),
+                _ => {}
+            }
+        }
+    }
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    let before = checked(&mut s, json!({}));
+    let cut_short = "its text doesn't fit its cell at the smallest size, and is cut short".to_string();
+    let cells = failures(&before);
+    assert_eq!(cells.len(), 2, "{before}");
+    assert!(cells.contains(&("title_block".into(), Some("title".into()), cut_short.clone())), "{before}");
+    let left_off = cells.iter().find(|(_, cell, _)| cell.as_deref() == Some("document_type")).unwrap_or_else(|| panic!("{before}"));
+    assert!(left_off.2.contains("has no glyph"), "{before}");
+    // As `drawing.inspect` says of the two cells.
+    let inspected = run(&mut s, "drawing.inspect", json!({}));
+    let notes = |name: &str| {
+        let cells = inspected["sheets"][0]["title_block_cells"].as_array().unwrap();
+        cells.iter().find(|cell| cell["name"] == name).unwrap()["notes"].clone()
+    };
+    assert!(notes("title").as_array().unwrap().contains(&json!({"fit": "clipped"})), "{inspected}");
+    assert_eq!(notes("document_type"), json!([{"refused": left_off.2.clone()}]), "{inspected}");
+
+    // A dimension whose text reads its value and the letter, a note on an edge of the view and a
+    // note on the sheet, each of the letter.
+    let width = length(&mut s, view, [50.0, 0.0, 0.0]);
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": width, "set": {"override_text": format!("{{value}} {UNSET}")}}));
+    let edge = json!({"edge": {"view": ids::encode(view), "edge": [50, 0, 0]}});
+    let on_view = run(&mut s, "drawing.note.add", json!({"anchor": edge, "at": [60, 40], "content": UNSET.to_string()}))["note"].clone();
+    let on_sheet =
+        run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "content": UNSET.to_string()}))["note"]
+            .clone();
+    let reply = checked(&mut s, json!({}));
+    let block_id = json!(ids::encode(sheet));
+    let mut listed = vec![
+        named("dimension", &width),
+        named("note", &on_view),
+        named("note", &on_sheet),
+        named("title_block", &block_id),
+        named("title_block", &block_id),
+    ];
+    listed.sort();
+    assert_eq!(of_kind(&reply, "failed"), listed, "{reply}");
+    let others = |reply: &Value| found(reply).into_iter().filter(|(kind, ..)| kind != "failed").collect::<Vec<_>>();
+    assert_eq!(others(&reply), others(&before), "nothing else changes: {reply}");
+
+    // Each says why as the export does: the dimension is drawn without its text, the notes not at all.
+    let export = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "svg"}));
+    let why = |kind: &str, id: &Value| {
+        let found =
+            reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed" && f["object"]["kind"] == kind && &f["object"]["id"] == id);
+        found.unwrap_or_else(|| panic!("{kind} {id}: {reply}"))["why"].clone()
+    };
+    let exported = |list: &str, key: &str, id: &Value| {
+        let entry = export[list].as_array().unwrap().iter().find(|entry| &entry[key] == id).unwrap_or_else(|| panic!("{id}: {export}"));
+        (entry["drawn"].clone(), entry["status"].clone(), entry["why"].clone())
+    };
+    assert_eq!(exported("dimensions", "dimension", &width), (json!(true), json!("ok"), why("dimension", &width)), "{export}");
+    assert_eq!(exported("notes", "note", &on_view), (json!(false), json!("ok"), why("note", &on_view)), "{export}");
+    assert_eq!(exported("notes", "note", &on_sheet), (json!(false), json!("ok"), why("note", &on_sheet)), "{export}");
+    assert!(why("dimension", &width).as_str().unwrap().contains("has no glyph"), "{reply}");
+
+    // The dimension's text in letters the fonts have: its finding goes, the rest stay.
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": width, "set": {"override_text": "{value} THRU"}}));
+    let fixed = checked(&mut s, json!({}));
+    listed.retain(|one| one != &named("dimension", &width));
+    assert_eq!(of_kind(&fixed, "failed"), listed, "{fixed}");
+}
+
+/// Intcad (INT-1601): a parts list whose row names a part in a letter no font has is drawn without
+/// that word and listed as `failed`, with the word it leaves off; with a name the fonts can set it
+/// is not.
+#[test]
+fn a_parts_list_drawn_without_a_word_is_listed() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": UNSET.to_string()}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 40, "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:1"}));
+    let table = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("table", &table)], "{reply}");
+    let failed = failures(&reply);
+    assert_eq!(failed.len(), 1, "{reply}");
+    let why = failed[0].2.clone();
+    assert!(why.starts_with("the drawing's fonts can't set") && why.contains("has no glyph"), "{why}");
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    let entry = export["tables"].as_array().unwrap().iter().find(|entry| entry["table"] == table).unwrap_or_else(|| panic!("{export}")).clone();
+    assert_eq!((&entry["drawn"], &entry["status"], &entry["why"]), (&json!(true), &json!("ok"), &json!(why)), "{export}");
+
+    run(&mut s, "component.rename", json!({"component": component, "name": "Bolt"}));
+    let renamed = checked(&mut s, json!({}));
+    assert!(of_kind(&renamed, "failed").is_empty(), "{renamed}");
 }
