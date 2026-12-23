@@ -3253,19 +3253,21 @@ fn the_nema_17_brackets_drawing_follows_a_shorter_base_and_reports_a_lost_hole()
         })
     };
     assert_eq!(texts(&mut s), ["40", "40", "88.52", "38.26", "50", "52", "Ø22 THRU", "4× Ø3.4 THRU"]);
+    // A check draws the five views, as an export does: none waits to be drawn after it.
+    let waiting = |s: &mut Session| run(s, "drawing.status", json!({}))["waiting"].as_u64();
+    assert_eq!(run(&mut s, "drawing.check", json!({}))["findings"], json!([]));
+    assert_eq!(waiting(&mut s), Some(0));
 
+    // The shorter base leaves every view waiting to be drawn again, and the check draws them.
     in_the_model(&mut s, "parameters.change", json!({"name": "base_depth", "expression": "30 mm"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()));
-    assert_eq!(run(&mut s, "drawing.check", json!({}))["findings"], json!([]));
-    assert_eq!(texts(&mut s), ["30", "30", "78.52", "28.26", "50", "52", "Ø22 THRU", "4× Ø3.4 THRU"]);
-
-    // The sheet shows the shorter base once its views are drawn again, as an export draws them.
-    let waiting = |s: &mut Session| run(s, "drawing.status", json!({}))["waiting"].as_u64();
     assert_eq!(waiting(&mut s), Some(5));
+    assert_eq!(run(&mut s, "drawing.check", json!({}))["findings"], json!([]));
+    assert_eq!(waiting(&mut s), Some(0));
+    assert_eq!(texts(&mut s), ["30", "30", "78.52", "28.26", "50", "52", "Ø22 THRU", "4× Ø3.4 THRU"]);
     let (reply, _) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert!(reply["views"].as_array().unwrap().iter().all(|view| view["status"] == "drawn"), "{reply}");
     assert!(reply["dimensions"].as_array().unwrap().iter().all(|dimension| dimension["status"] == "ok"), "{reply}");
-    assert_eq!(waiting(&mut s), Some(0));
 
     // The lower right motor hole deleted: the chain across the lower holes measured from its centre.
     in_the_model(&mut s, "timeline.delete", json!({"feature": "Motor4"}));
