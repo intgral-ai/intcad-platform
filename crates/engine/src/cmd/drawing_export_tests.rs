@@ -3295,3 +3295,123 @@ fn the_nema_17_brackets_drawing_follows_a_shorter_base_and_reports_a_lost_hole()
     let members: Vec<_> = repaired["members"].as_array().unwrap().iter().map(|member| member["text"].as_str().unwrap()).collect();
     assert_eq!((repaired["status"].as_str(), members), (Some("ok"), vec!["9.5", "31", "9.5"]), "{repaired}");
 }
+
+/// The NEMA 17 bracket of `tests/fixtures/intcad-drawings` with its drawing for a Chinese shop
+/// made and open (`nema17-bracket-drawing-gb.json`), and the replies of that drawing's labelled
+/// commands. Its ids come from a seed, as [`nema_17_shop_drawing`]'s do.
+fn nema_17_gb_drawing() -> (Session, std::collections::BTreeMap<String, Value>) {
+    let part: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/nema17-bracket.json")).unwrap();
+    let drawing: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/intcad-drawings/nema17-bracket-drawing-gb.json")).unwrap();
+    let mut s = Session::default();
+    s.seed_ids(1597);
+    run_labelled(&mut s, &part);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let made = run_labelled(&mut s, &drawing);
+    (s, made)
+}
+
+/// Intcad (INT-1597, engineering drawings PRD A3): the NEMA 17 bracket drawn for a Chinese shop.
+/// The built-in template `gb-a4-sheet-metal` gives an upright A4 sheet in first angle with the
+/// title block of GB/T 10609.1 in Chinese. The block reads the part's Chinese name, its alloy
+/// with the sheet's thickness, the scale, and the designer, the checker and the date of the
+/// newest revision; the hole callouts are in Chinese.
+///
+/// Chinese is set in a font of the machine's, as none comes with the engine, so the test reads
+/// from the drawing which machine this is. Where a font has every character, the drawing names
+/// it, no cell's text is cut short, every note is drawn and `drawing.check` has nothing to
+/// report. Where none has, the views and the dimensions are drawn all the same, each cell left
+/// empty says which characters no font has, and all `drawing.check` reports is a note it could
+/// not set. Either way the sheet exports as the same bytes again, and a second session gives them
+/// too.
+#[test]
+fn the_nema_17_bracket_gets_a_gb_drawing_in_chinese() {
+    let (mut s, made) = nema_17_gb_drawing();
+    let drawing = run(&mut s, "drawing.inspect", json!({}));
+    let sheet = &drawing["sheets"][0];
+    assert_eq!(
+        (&drawing["language"], &drawing["projection"], &sheet["size_mm"], &sheet["orientation"]),
+        (&json!("zh-CN"), &json!("first"), &json!([210.0, 297.0]), &json!("portrait")),
+        "{sheet}"
+    );
+    let block = solidcraft_doc::drawing::template_intcad::gb_block(true);
+    assert_eq!(s.drawing("test").unwrap().sheets[0].title_block, Some(block), "the GB block that shows the sheet's thickness");
+    assert_eq!(sheet["views"].as_array().map(Vec::len), Some(5), "{sheet}");
+
+    // The title block reads the part and the newest revision.
+    let cells = sheet["title_block_cells"].as_array().unwrap();
+    let cell = |name: &str| cells.iter().find(|cell| cell["name"] == name).map_or(Value::Null, |cell| cell["text"].clone());
+    for (name, text) in [
+        ("title", "NEMA 17 电机支架"),
+        ("drawing_number", "IC-1001"),
+        ("organization", "Intcad"),
+        ("material", "5052-H32  δ 2.00 mm"),
+        ("mass", "0.02 kg"),
+        ("scale", "1:1"),
+        ("sheets", "共 1 张   第 1 张"),
+        ("design_signature", "王工"),
+        ("design_date", "2026-12-23"),
+        ("review_signature", "李工"),
+    ] {
+        assert_eq!(cell(name), json!(text), "{name}");
+    }
+
+    // The callouts say how many holes, their size, and 通孔 for a hole that goes through.
+    let pilot = run(&mut s, "drawing.dimension.inspect", json!({"dimension": made["pilot_callout"]["dimension"]}));
+    let motor = run(&mut s, "drawing.dimension.inspect", json!({"dimension": made["motor_callout"]["dimension"]}));
+    let mount = run(&mut s, "drawing.note.inspect", json!({"note": made["mount_callout"]["note"]}));
+    assert_eq!(
+        [pilot["text"].as_str(), motor["text"].as_str(), mount["text"].as_str()],
+        [Some("Ø22 通孔"), Some("4×Ø3.4 通孔"), Some("2×M4 通孔")],
+        "{pilot} {motor} {mount}"
+    );
+
+    // The sheet as a PDF: its views and its dimensions are drawn whatever fonts the machine has.
+    let check = run(&mut s, "drawing.check", json!({}));
+    let findings = check["findings"].as_array().unwrap();
+    let (reply, pdf) = export_file(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
+    let all = |what: &str, status: &str| {
+        let listed = reply[what].as_array().unwrap();
+        assert!(listed.iter().all(|one| one["status"] == status), "{what}: {reply}");
+        listed.len()
+    };
+    assert_eq!((all("views", "drawn"), all("dimensions", "ok"), all("notes", "ok")), (5, 15, 3), "{reply}");
+    let notes_drawn = reply["notes"].as_array().unwrap().iter().filter(|note| note["drawn"] == true).count();
+
+    // What each cell says of its own text: `refused` when no font has its characters, and a fit of
+    // `clipped` when it is cut short.
+    fn cells_noting(cells: &[Value], says: impl Fn(&Value) -> bool) -> usize {
+        cells.iter().filter(|cell| cell["notes"].as_array().is_some_and(|notes| notes.iter().any(&says))).count()
+    }
+    let refused = cells_noting(cells, |note| note.get("refused").is_some());
+    let clipped = cells_noting(cells, |note| note["fit"] == "clipped");
+    let fallbacks: Vec<&str> = drawing["font_fallbacks"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    if refused == 0 {
+        // A font of this machine's has the Chinese, and the drawing says which.
+        assert!(fallbacks.iter().any(|font| font.starts_with("Han set in ") && font.ends_with(" for simplified Chinese")), "{fallbacks:?}");
+        assert_eq!((clipped, notes_drawn), (0, 3), "{sheet} {reply}");
+        assert_eq!(check["findings"], json!([]), "{check}");
+    } else {
+        // No font here has all of it. With none for Chinese at all, each of the 18 cells that
+        // hold Chinese says so: 14 headings, the sheet count, the name and the two signatures.
+        if fallbacks.is_empty() {
+            assert_eq!((refused, notes_drawn), (18, 0), "{sheet} {reply}");
+        }
+        let unset = |finding: &Value| {
+            finding["kind"] == "failed"
+                && finding["object"]["kind"] == "note"
+                && finding["why"].as_str().is_some_and(|why| why.contains("has no glyph"))
+        };
+        assert!(findings.iter().all(unset), "{check}");
+    }
+
+    // The same bytes again, and from a second session that draws its ids from the same seed.
+    assert!(pdf == exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"})), "exporting twice gives the same PDF");
+    let (mut again, _) = nema_17_gb_drawing();
+    let unstamped = json!({"sheet": "Sheet 1", "format": "pdf", "stamp": false});
+    assert!(exported(&mut s, unstamped.clone()) == exported(&mut again, unstamped), "the same commands give the same unstamped PDF");
+
+    if let Some(folder) = std::env::var_os("INTCAD_DRAWING_SAMPLES") {
+        std::fs::write(std::path::Path::new(&folder).join("nema17-bracket-gb-drawing.pdf"), &pdf).unwrap();
+    }
+}
