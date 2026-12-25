@@ -245,7 +245,9 @@ pub const BUDGET: Duration = Duration::from_secs(2);
 /// long work takes. A machine busy with other tests stretches wall-clock time many times over
 /// (a 2.5 s bound saw 10 s, a 10 s one 70 s, with every test binary running at once), but not the
 /// time the work itself spends on a CPU. Work handed to other threads is not counted. Where the
-/// thread's CPU time can't be read (wasm) it is wall-clock time.
+/// thread's CPU time can't be read finely (Windows, wasm) it is wall-clock time: Windows counts a
+/// thread's CPU time in ticks of about 16 ms, which is too coarse for a test that compares two short
+/// times. A bound of seconds reads [`CpuClock::coarse`] instead.
 pub struct CpuClock(Mark);
 
 impl CpuClock {
@@ -257,6 +259,19 @@ impl CpuClock {
     pub fn elapsed(&self) -> Duration {
         since(&self.0)
     }
+
+    /// The CPU time spent since [`CpuClock::start`], for a bound of seconds such as [`BUDGET`]:
+    /// [`CpuClock::elapsed`], but on Windows the thread's CPU time in ticks of about 16 ms, which a
+    /// busy machine doesn't stretch (the hosted Windows runners run every test binary at once, and
+    /// a wall clock there stretched one IGES case from 0.2 s to over 2 s).
+    pub fn coarse(&self) -> Duration {
+        coarse_since(&self.0)
+    }
+}
+
+#[cfg(not(windows))]
+fn coarse_since(start: &Mark) -> Duration {
+    since(start)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -274,16 +289,21 @@ fn since(start: &Mark) -> Duration {
 }
 
 #[cfg(windows)]
-type Mark = cpu_time::ThreadTime;
+type Mark = (std::time::Instant, cpu_time::ThreadTime);
 
 #[cfg(windows)]
 fn mark() -> Mark {
-    cpu_time::ThreadTime::now()
+    (std::time::Instant::now(), cpu_time::ThreadTime::now())
 }
 
 #[cfg(windows)]
 fn since(start: &Mark) -> Duration {
-    start.elapsed()
+    start.0.elapsed()
+}
+
+#[cfg(windows)]
+fn coarse_since(start: &Mark) -> Duration {
+    start.1.elapsed()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
@@ -313,7 +333,7 @@ pub fn survives(what: &str, inputs: &[Vec<u8>], cap: usize, mut read: impl FnMut
         let before = PANICS.with(std::cell::Cell::get);
         let t = CpuClock::start();
         let r = catch_unwind(AssertUnwindSafe(|| read(input)));
-        let took = t.elapsed();
+        let took = t.coarse();
         let head = String::from_utf8_lossy(&input[..input.len().min(120)]).into_owned();
         let Ok(r) = r else { panic!("{what}: case {i} ({} bytes) panicked; it starts {head:?}", input.len()) };
         let caught = PANICS.with(std::cell::Cell::get) - before;
