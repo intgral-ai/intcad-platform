@@ -19,8 +19,3 @@ pub(super) fn catalog(kind: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
-/// This repository does not carry the optional binary texture and HDR pack: a host supplies
-/// those resources to its session.
-#[rustfmt::skip]
-pub(super) fn asset(_key: &str) -> Option<(&'static [u8], &'static str)> { None }
