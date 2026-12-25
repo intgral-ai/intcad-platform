@@ -1,5 +1,5 @@
 //! Bounded immutable file capture; decoding is deferred to the admitted worker.
-use crate::{Result, params::bad};
+use crate::{Result, Session, params::bad};
 use serde::Deserialize;
 use solidcraft_geom::MeshGeom;
 use solidcraft_render::{
@@ -34,6 +34,7 @@ fn normal_strength() -> f64 {
     1.0
 }
 fn load(
+    s: &Session,
     path: &str,
     role: MapRole,
     remaining: &mut u64,
@@ -70,7 +71,7 @@ fn load(
         bytes.extend_from_slice(resource.bytes());
         bytes
     } else if let Some(key) = path.strip_prefix("builtin://") {
-        super::library::texture_bytes(key, role, maximum, command)?
+        super::library::texture_bytes(s, key, role, maximum, command)?
     } else {
         solidcraft_io::vfs::read(path, maximum as usize).map_err(|e| bad(command, format!("could not capture texture: {e}")))?
     };
@@ -113,21 +114,23 @@ pub(super) fn validate_targets(scene: &ProductScene, overrides: &[Override], com
     Ok(())
 }
 #[cfg(test)]
-pub(super) fn capture(scene: &ProductScene, overrides: &[Override], command: &str) -> Result<Option<Arc<RuntimeTextures>>> {
-    capture_with_resources(scene, overrides, None, command)
+pub(super) fn capture(s: &Session, scene: &ProductScene, overrides: &[Override], command: &str) -> Result<Option<Arc<RuntimeTextures>>> {
+    capture_with_resources(s, scene, overrides, None, command)
 }
 
 #[cfg(test)]
 pub(super) fn capture_with_resources(
+    s: &Session,
     scene: &ProductScene,
     overrides: &[Override],
     resources: Option<&solidcraft_doc::render_texture_resources::TextureResources>,
     command: &str,
 ) -> Result<Option<Arc<RuntimeTextures>>> {
-    capture_with_resources_and_filtering(scene, overrides, resources, command, false)
+    capture_with_resources_and_filtering(s, scene, overrides, resources, command, false)
 }
 
 pub(super) fn capture_with_resources_and_filtering(
+    s: &Session,
     scene: &ProductScene,
     overrides: &[Override],
     resources: Option<&solidcraft_doc::render_texture_resources::TextureResources>,
@@ -157,13 +160,13 @@ pub(super) fn capture_with_resources_and_filtering(
             return Err(bad(command, "runtime maps support opaque bodies only"));
         }
         let base_color =
-            input.base_color_srgb.as_ref().map(|p| load(p, MapRole::BaseColor, &mut remaining, command, &mut captured, resources)).transpose()?;
+            input.base_color_srgb.as_ref().map(|p| load(s, p, MapRole::BaseColor, &mut remaining, command, &mut captured, resources)).transpose()?;
         let normal =
-            input.normal_opengl.as_ref().map(|p| load(p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured, resources)).transpose()?;
+            input.normal_opengl.as_ref().map(|p| load(s, p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured, resources)).transpose()?;
         let roughness =
-            input.roughness_linear.as_ref().map(|p| load(p, MapRole::Roughness, &mut remaining, command, &mut captured, resources)).transpose()?;
+            input.roughness_linear.as_ref().map(|p| load(s, p, MapRole::Roughness, &mut remaining, command, &mut captured, resources)).transpose()?;
         let metallic =
-            input.metallic_linear.as_ref().map(|p| load(p, MapRole::Metallic, &mut remaining, command, &mut captured, resources)).transpose()?;
+            input.metallic_linear.as_ref().map(|p| load(s, p, MapRole::Metallic, &mut remaining, command, &mut captured, resources)).transpose()?;
         bindings.push(TextureBinding {
             body_index: input.body_index,
             body_name: input.body_name.clone(),
@@ -204,11 +207,12 @@ mod tests {
         let value =
             json!({"body_index":0,"body_name":"Glass","frame":{"origin":[0,0,0],"u":[1,0,0],"v":[0,1,0]},"base_color_srgb":"nonexistent-image.png"});
         let input: Override = serde_json::from_value(value.clone()).unwrap();
-        assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("opaque bodies"));
+        let s = Session::default();
+        assert!(capture(&s, &scene, &[input], "render.start").unwrap_err().to_string().contains("opaque bodies"));
         let mut stale = value.clone();
         stale["body_name"] = json!("Stale");
         let input: Override = serde_json::from_value(stale).unwrap();
-        assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
+        assert!(capture(&s, &scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
         let mut unknown = value;
         unknown["metallic_map"] = json!("foo");
         assert!(serde_json::from_value::<Override>(unknown).is_err());
