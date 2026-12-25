@@ -498,6 +498,7 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
             density: 1.0,
             appearance: None,
             physical_card: None,
+            ..Default::default()
         });
     }
     let before = s.doc.clone();

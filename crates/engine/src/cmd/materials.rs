@@ -252,6 +252,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         appearance: look(cmd, p, &name, None)?.flatten(),
         name,
         physical_card: physical_card(cmd, p)?.flatten(),
+        ..Default::default()
     };
     let out = reply(cmd, material_reply(cmd, &material)?)?;
     s.doc_mut().user_materials.push(material);
@@ -327,7 +328,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
     // An edited copy keeps its library receipt: `library.entry.status` then says it changed here.
-    let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin };
+    let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin, ..Default::default() };
     let mut out = material_reply(cmd, &material)?;
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;

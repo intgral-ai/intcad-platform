@@ -50,6 +50,7 @@ fn rich() -> Catalog {
         density: 0.8,
         appearance: Some(look),
         physical_card: Some(card()),
+        ..Default::default()
     });
     Catalog::from_document(&doc, "user.test", "Original v2 fixture", Default::default()).unwrap()
 }
@@ -116,6 +117,7 @@ fn a_version_2_card_keeps_its_revision_through_a_catalog() {
         density: 1.24,
         appearance: None,
         physical_card: Some(card.clone()),
+        ..Default::default()
     });
     let catalog = Catalog::from_document(&doc, "user.test", "Original v2 card fixture", Default::default()).unwrap();
     let copy = Catalog::decode(&catalog.encode().unwrap()).unwrap();
@@ -169,6 +171,7 @@ fn rich_export_bounds_retained_definitions_before_whole_catalog_encoding() {
             density: 0.8,
             appearance: None,
             physical_card: Some(record.clone()),
+            ..Default::default()
         });
     }
     assert!(Catalog::from_document(&doc, "user.test", "Original large fixture", Default::default()).unwrap_err().to_string().contains("4 MiB"));

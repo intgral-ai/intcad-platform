@@ -691,6 +691,7 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
             density,
             appearance: None,
             physical_card: None,
+            ..Default::default()
         });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
@@ -769,6 +770,7 @@ fn linked_design_properties_do_not_replace_conflicting_custom_materials() {
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let p = run(&mut s, "component.properties", json!({"component": c}));
@@ -794,6 +796,7 @@ fn linked_bodies_with_one_conflicting_material_share_its_copy() {
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let mut assigned = Vec::new();
     for _ in 0..3 {
@@ -826,6 +829,7 @@ fn legacy_duplicate_linked_materials_consolidate_on_insert_and_keep_tracking_upd
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c1 = run(&mut s, "component.insert_design", json!({"path": file_a}))["component"].as_u64().unwrap();
     let c2 = run(&mut s, "component.insert_design", json!({"path": file_a}))["component"].as_u64().unwrap();
@@ -884,6 +888,7 @@ fn update_links_consolidates_pinned_duplicates_and_remaps_configuration_cells() 
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let _c1 = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let c2 = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
@@ -924,6 +929,7 @@ fn orphaned_linked_materials_are_pruned_on_update_and_component_delete() {
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     assert_eq!(s.doc.user_materials.len(), 2);
@@ -965,6 +971,7 @@ fn user_created_material_with_linked_suffix_is_never_pruned_or_consolidated() {
         density: 4.2,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy (linked 1)".into(),
@@ -972,6 +979,7 @@ fn user_created_material_with_linked_suffix_is_never_pruned_or_consolidated() {
         density: 4.2,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Unused authored (linked 1)".into(),
@@ -979,6 +987,7 @@ fn user_created_material_with_linked_suffix_is_never_pruned_or_consolidated() {
         density: 2.5,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     run(&mut s, "material.assign", json!({"bodies": ["LocalBox"], "material": "Workshop alloy (linked 1)"}));
 
@@ -1018,6 +1027,7 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
         density: 4.2,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: name_pb.clone(),
@@ -1025,6 +1035,7 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let p = run(&mut s, "component.properties", json!({"component": c}));
@@ -1057,6 +1068,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
         density: 4.2,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     run(&mut part, "material.assign", json!({"bodies": ["First"], "material": "Custom alloy"}));
     run(&mut part, "material.assign", json!({"bodies": ["Second"], "material": "Steel"}));
@@ -1069,6 +1081,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
         density: 9.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let parent = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     assert!(s.doc.user_material("Custom alloy (linked 1)").is_some());
@@ -1101,6 +1114,7 @@ fn linked_design_properties_keep_distinct_names_for_equal_material_properties() 
         density: 4.2,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     assert_link_properties(&mut s, c, "Source alloy", 4.2, [12, 34, 56]);

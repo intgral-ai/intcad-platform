@@ -1947,6 +1947,7 @@ fn a_row_names_the_material_its_mass_is_worked_out_with() {
         density: -3.0,
         appearance: None,
         physical_card: None,
+        ..Default::default()
     });
     s.doc_mut().materials.insert("Spacer".into(), "Broken".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a design material with an unusable density");

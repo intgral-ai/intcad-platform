@@ -3220,7 +3220,14 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     let usable = [("Walnut", 0.65), ("Mote", f64::MIN_POSITIVE), ("Limit", MAX_DENSITY)];
     let unusable = [("Broken", -3.0), ("Weightless", 0.0), ("Beyond", MAX_DENSITY.next_up())];
     for (name, density) in usable.into_iter().chain(unusable) {
-        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None, origin: None });
+        doc.user_materials.push(UserMaterial {
+            name: name.into(),
+            density,
+            appearance: None,
+            physical_card: None,
+            origin: None,
+            ..Default::default()
+        });
     }
     // (body, its assignment as stored, the material it reads and weighs, that material's density)
     let cases = [
@@ -3526,10 +3533,24 @@ fn library_receipts_save_and_read_back_exactly() {
     use crate::library_origin::LibraryOrigin;
     let hex = |c: char| c.to_string().repeat(64);
     let mut doc = Document::new("receipts");
-    doc.user_materials.push(UserMaterial { name: "Plain".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    doc.user_materials.push(UserMaterial {
+        name: "Plain".into(),
+        density: 1.0,
+        origin: None,
+        appearance: None,
+        physical_card: None,
+        ..Default::default()
+    });
     assert!(!doc.to_json().contains("\"origin\""), "a design without receipts saves none");
     let origin = LibraryOrigin::new("user.shop/material-s355", &hex('a'), &hex('b')).unwrap();
-    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 7.85, origin: Some(origin), appearance: None, physical_card: None });
+    doc.user_materials.push(UserMaterial {
+        name: "Copied".into(),
+        density: 7.85,
+        origin: Some(origin),
+        appearance: None,
+        physical_card: None,
+        ..Default::default()
+    });
     let receipt = LibraryOrigin::new("user.shop/appearance-oak", &hex('c'), &hex('d'));
     let look = Look { origin: receipt, ..Look::custom([180, 120, 70], 1.0) };
     doc.appearances.bodies.insert("Body1".into(), look.clone());
@@ -3566,7 +3587,14 @@ fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
         damaged.push(origin);
     }
     let mut doc = Document::new("damaged");
-    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    doc.user_materials.push(UserMaterial {
+        name: "Copied".into(),
+        density: 1.0,
+        origin: None,
+        appearance: None,
+        physical_card: None,
+        ..Default::default()
+    });
     doc.appearances.bodies.insert("Body1".into(), crate::appearance::Look::custom([1, 2, 3], 1.0));
     let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
     for origin in damaged {
