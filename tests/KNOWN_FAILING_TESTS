@@ -26,13 +26,6 @@ solidcraft-kernel-solidcore::corner_g2::tests::the_box_corner_g2_patch_is_a_clos
 # table were stale on main"). The owner accepted this entry on 22 December 2026.
 solidcraft-kernel-solidcore::step_export_bytes::step_export_keeps_its_bytes_and_reads_back the digest table is stale at fce2fded: #30509 writes the part number into PRODUCT.id, and #32683 and #33979 changed what the importer reads; upstream re-pinned all 76 rows later, in 198986e51
 
-# Intcad: the render library without its payloads. This repository carries the catalogue and the
-# manifests, not the texture and HDR pack or the SELENE payloads (owner's decision, 21 December
-# 2026), and upstream's tests count what the payloads hold. The changes that fit the library to
-# this (INT-1556, package B5) remove these lines: the gate fails once one of them passes.
-solidcraft-engine::cmd::render::library::tests::authored_library_search_is_bounded_and_concepts_are_not_runtime_presets render.library.list counts 0 selene_appearances where the SELENE payload has 48; awaits INT-1556 B5
-solidcraft-engine::integration::unit::schema::render_library::tests::apply_and_prepare_commands_reply_with_their_schemas fewer surfaces can be applied than upstream's payload gives (48 where the test wants at least 90); awaits INT-1556 B5
-solidcraft-engine::integration::unit::schema::render_library::tests::render_library_commands_reply_with_their_schemas selene_appearances lists nothing without the SELENE payload; awaits INT-1556 B5
 
 # Tests that fail on some targets only. Upstream runs its tests on Linux alone (the "Native Linux
 # tests" job of its ci.yml), so these were never seen there (owner's decision, 22 December 2026).

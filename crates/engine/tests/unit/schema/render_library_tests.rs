@@ -223,6 +223,11 @@ fn render_library_commands_reply_with_their_schemas() {
             listed += items.len();
             offset = r["next_offset"].as_u64();
         }
+        // This repository carries no SELENE payload: its two catalogs are empty, and say so.
+        if matches!(kind, "selene_appearances" | "selene_shots") {
+            assert_eq!(listed, 0, "{kind} lists a resource without its payload");
+            continue;
+        }
         assert!(listed > 0, "{kind} lists nothing");
         let id = first.unwrap_or_else(|| panic!("no first {kind}"));
         let r = run(&mut s, "render.library.describe", json!({"kind": kind, "id": id}));
@@ -730,7 +735,8 @@ fn apply_and_prepare_commands_reply_with_their_schemas() {
     }
     // Surfaces and appearances, profiles with one density, rigs with a CPU or GPU projection:
     // each command made some replies, and `physical.prepare` refuses the profiles without one.
-    assert!(made[0] >= 90 && made[1] >= 190 && (40..=60).contains(&made[2]) && made[3] >= 50 && made[4] >= 30, "{made:?}");
+    // Without the SELENE payload the appearances are the 48 authored surfaces alone.
+    assert!(made[0] >= 48 && made[1] >= 190 && (40..=60).contains(&made[2]) && made[3] >= 50 && made[4] >= 30, "{made:?}");
     assert!(!cfg!(feature = "bundled-render-library") || made[5] >= 45, "{made:?}");
     // Exact fields, not only the shape.
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
