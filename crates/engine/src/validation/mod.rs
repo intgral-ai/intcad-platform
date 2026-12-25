@@ -31,8 +31,8 @@ pub use error::{ErrorCode, ValidationError, WireError};
 pub use keys::{SubmissionKey, generate as generate_submission_key, run_id as generate_run_id, uuid_v4};
 pub use profile::{
     CheckProfile, CheckRequirement, MAX_CHECKS, MAX_REQUIREMENTS, MeasurementRequirement, NATIVE_BASIC_ID, NATIVE_BASIC_VERSION,
-    ParameterRequirement, ProfileRef, measurement_requirements, native_basic_profile, parameter_requirements, profile_digest,
-    profile_ref, task_profile, validate_profile, verify_profile_ref,
+    ParameterRequirement, ProfileRef, measurement_requirements, native_basic_profile, parameter_requirements, profile_digest, profile_ref,
+    task_profile, validate_profile, verify_profile_ref,
 };
 pub use report::{
     ArtifactRef, CancelResult, CheckResult, CheckState, ReportResult, RunStatus, RunnerIdentity, SubmitResult, ValidationReport, ValidationState,

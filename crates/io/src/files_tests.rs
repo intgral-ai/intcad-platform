@@ -1337,12 +1337,7 @@ fn edit_with_restored_mtime(file: &Path, before: &fs::Metadata) -> fs::Metadata 
     let modified = before.modified().unwrap();
     across_change_time_tick(|| {
         fs::write(file, "abcdefghij").unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(file)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(modified))
-            .unwrap();
+        fs::OpenOptions::new().write(true).open(file).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
         let after = fs::metadata(file).unwrap();
         (change_time(&after) != change_time(before)).then_some(after)
     })
