@@ -11,3 +11,8 @@ workspace = true
 # The CPU time of the calling thread (CpuClock), which a busy machine doesn't stretch.
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "time"] }
+
+# The same on Windows (GetThreadTimes, through a safe API): the hosted Windows runners run every
+# test binary at once, and a wall clock there stretched one IGES case from 0.2 s to over 2 s.
+[target.'cfg(windows)'.dependencies]
+cpu-time = "1.0.0"

@@ -245,7 +245,7 @@ pub const BUDGET: Duration = Duration::from_secs(2);
 /// long work takes. A machine busy with other tests stretches wall-clock time many times over
 /// (a 2.5 s bound saw 10 s, a 10 s one 70 s, with every test binary running at once), but not the
 /// time the work itself spends on a CPU. Work handed to other threads is not counted. Where the
-/// thread's CPU time can't be read (Windows, wasm) it is wall-clock time.
+/// thread's CPU time can't be read (wasm) it is wall-clock time.
 pub struct CpuClock(Mark);
 
 impl CpuClock {
@@ -273,15 +273,28 @@ fn since(start: &Mark) -> Duration {
     mark().saturating_sub(*start)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(windows)]
+type Mark = cpu_time::ThreadTime;
+
+#[cfg(windows)]
+fn mark() -> Mark {
+    cpu_time::ThreadTime::now()
+}
+
+#[cfg(windows)]
+fn since(start: &Mark) -> Duration {
+    start.elapsed()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 type Mark = std::time::Instant;
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 fn mark() -> Mark {
     std::time::Instant::now()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
 fn since(start: &Mark) -> Duration {
     start.elapsed()
 }
