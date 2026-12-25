@@ -1373,11 +1373,19 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.assign";
     let bodies = string_list(cmd, p, "bodies")?;
     let entry = super::library_copy::entry_param(cmd, p)?;
+    let acknowledged = match p.get("acknowledge_reference") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(acknowledged)) => *acknowledged,
+        Some(_) => return Err(bad(cmd, "`acknowledge_reference` must be true or false")),
+    };
     let named = match (str_(p, "material"), entry) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `material` or `entry`, not both")),
         (None, None) => return Err(bad(cmd, "`material` must be a material name")),
         (Some(material), None) => {
-            Some(s.doc.material_name(material).ok_or_else(|| bad(cmd, format!("unknown material `{material}` (see material.list)")))?)
+            if !super::materials::known(s, cmd, material)? {
+                return Err(bad(cmd, format!("unknown material `{material}` (see material.list)")));
+            }
+            Some(material)
         }
         (None, Some(_)) => None,
     };
@@ -1386,9 +1394,16 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
     // A library entry is copied in (or, an old built-in one, named) after the bodies are checked.
-    let (canonical, reused) = match (named, entry) {
-        (Some(name), _) => (name, None),
-        (None, id) => super::library_copy::material(s, cmd, id.unwrap_or_default())?,
+    // So is a grade of the grade library the design does not have yet (`created`).
+    let (canonical, reused, created) = match (named, entry) {
+        (Some(name), _) => {
+            let (canonical, created) = super::materials::for_assignment(s, cmd, name, acknowledged)?;
+            (canonical, None, created.map(Box::new))
+        }
+        (None, id) => {
+            let (canonical, reused) = super::library_copy::material(s, cmd, id.unwrap_or_default())?;
+            (canonical, reused, None)
+        }
     };
     let doc = s.doc_mut();
     let assigned: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
@@ -1409,7 +1424,10 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
             doc.materials.insert(b.to_string(), canonical.clone());
         }
     }
-    typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, entry: entry.map(str::to_string), reused, param_warnings: Vec::new() })
+    typed_reply(
+        cmd,
+        MaterialAssignResult { bodies, material: canonical, created, entry: entry.map(str::to_string), reused, param_warnings: Vec::new() },
+    )
 }
 
 /// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
@@ -2011,7 +2029,8 @@ fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
             Ok(ListedMaterial::Design(Box::new(out)))
         })
         .collect::<Result<Vec<_>>>()?;
-    typed_reply("material.list", MaterialListResult { materials: built_in.chain(user).collect(), param_warnings: Vec::new() })
+    let library = super::materials::library_list("material.list")?.into_iter().map(ListedMaterial::Library);
+    typed_reply("material.list", MaterialListResult { materials: built_in.chain(user).chain(library).collect(), param_warnings: Vec::new() })
 }
 
 fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {

@@ -402,7 +402,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
-    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
+    assert_keys(input_schema_for::<MaterialAssignParams>(), &["acknowledge_reference", "bodies", "entry", "material"]);
     assert_keys(input_schema_for::<SketchInspectParams>(), &["sketch"]);
     assert_keys(input_schema_for::<DocumentRevisionParams>(), &[]);
 }
@@ -1035,7 +1035,7 @@ fn material_replies_match_their_schemas() {
     design(&mut s);
     let id = "material.assign";
     let r = run(&mut s, id, json!({"bodies": ["Block"], "material": "alloy"}));
-    assert_eq!(r, json!({"bodies": ["Block"], "material": "Alloy"}));
+    assert_eq!(r, json!({"bodies": ["Block"], "material": "Alloy", "created": null}));
     matches::<MaterialAssignResult>(id, &r, false);
     let r = run(&mut s, id, json!({"bodies": "Shaft", "material": " steel "}));
     assert_eq!(r["material"], "Steel", "{r}");

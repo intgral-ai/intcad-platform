@@ -2948,6 +2948,7 @@ impl Session {
         };
         session.sync_capture_position_state();
         session.saved = session.doc.clone();
+        session.review_library_grades();
         session
     }
 

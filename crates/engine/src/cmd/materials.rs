@@ -1,13 +1,15 @@
 //! Physical materials defined in a design (`material.create`, `material.edit`,
-//! `material.delete`): a name, a density and optional visual and engineering records. They are assigned like the
-//! built-in library's (`material.assign`), set masses (`component.properties`) and fill
-//! configuration material cells. The design keeps them, so they are saved and undone like
-//! features.
+//! `material.delete`): a name, a density and optional visual and engineering records, and the
+//! stock grade a shop buys it as. They are assigned like the built-in library's
+//! (`material.assign`), set masses (`component.properties`) and fill configuration material
+//! cells. The design keeps them, so they are saved and undone like features. A stock grade of
+//! the grade library (`solidcraft_doc::material_grades`) becomes one when a design first uses it.
 
 use serde_json::Value;
 use solidcraft_doc::appearance::{Look, library};
 use solidcraft_doc::config::Column;
-use solidcraft_doc::{DEFAULT_MATERIAL, MATERIALS, MAX_USER_MATERIALS, UserMaterial, valid_density};
+use solidcraft_doc::material_grades::{self, LibraryGrade, same_density};
+use solidcraft_doc::{DEFAULT_MATERIAL, GradeSource, MATERIALS, MAX_USER_MATERIALS, UserMaterial, valid_density};
 
 use super::CommandSpec;
 use super::inspect::color_param;
@@ -15,8 +17,8 @@ use crate::params::{bad, str_};
 use crate::schema::TypedContract;
 use crate::schema::appearance::LookReply;
 use crate::schema::materials::{
-    DensityComparison, MaterialCreateParams, MaterialDeleteParams, MaterialDeleted, MaterialEditParams, MaterialInspectParams, MaterialInspected,
-    MaterialReply,
+    DensityComparison, LibraryGradeListed, MaterialCreateParams, MaterialDeleteParams, MaterialDeleted, MaterialEditParams, MaterialInspectParams,
+    MaterialInspected, MaterialReply,
 };
 use crate::schema::output_schema_for;
 use crate::{Result, Session};
@@ -138,6 +140,137 @@ fn look(cmd: &str, p: &Value, material: &str, current: Option<&Look>) -> Result<
     Ok(Some(Some(l)))
 }
 
+/// A card's record, its check and how its measured density compares with `density` (g/cm³).
+#[allow(clippy::type_complexity)]
+fn card_facts(
+    cmd: &str,
+    record: &solidcraft_doc::physical_material::ValidatedCard,
+    density: f64,
+) -> Result<(Option<Value>, Option<crate::schema::material_properties::CardValidation>, Option<DensityComparison>)> {
+    let card = record.card();
+    let measured = card.properties.iter().find_map(|p| match p.data {
+        solidcraft_doc::physical_material::PropertyData::Density { kg_m3 } => Some(kg_m3),
+        _ => None,
+    });
+    let comparison = measured.map(|measured| {
+        let assigned = density * 1000.0;
+        let relative_difference = (assigned - measured).abs() / assigned.max(measured);
+        DensityComparison {
+            assigned_density_kg_m3: assigned,
+            card_density_kg_m3: measured,
+            relative_difference,
+            matches_within_relative_tolerance: relative_difference <= 1e-9,
+            relative_tolerance: 1e-9,
+        }
+    });
+    Ok((Some(serde_json::to_value(record).map_err(|e| bad(cmd, e.to_string()))?), Some(card.validate()?.into()), comparison))
+}
+
+/// A typed grade: `None` when `grade` is not given, `Some(None)` to remove it (`grade: null`).
+fn typed_grade(cmd: &str, p: &Value) -> Result<Option<Option<String>>> {
+    match p.get("grade") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(g)) => {
+            let g = g.trim();
+            if g.is_empty() || g.chars().count() > 128 || g.chars().any(char::is_control) {
+                return Err(bad(cmd, "`grade` must have 1–128 characters, without control characters (a stock grade such as 6082-T6)"));
+            }
+            Ok(Some(Some(g.to_string())))
+        }
+        Some(_) => Err(bad(cmd, "`grade` must be text (a stock grade such as 6082-T6), or null to remove it")),
+    }
+}
+
+/// A grade of the grade library as `material.list` lists it: its short grade as its name, its
+/// density, designation, family, the processes it is for only and its sources.
+pub(super) fn library_grade_listed(g: &LibraryGrade) -> LibraryGradeListed {
+    LibraryGradeListed {
+        name: g.grade.clone(),
+        kind: "library_grade".into(),
+        density_g_cm3: g.density_g_cm3,
+        designation: g.designation.clone(),
+        family: serde_json::to_value(g.family).unwrap_or(Value::Null),
+        processes: g.processes.clone(),
+        sources: serde_json::to_value(&g.sources).unwrap_or(Value::Null),
+    }
+}
+
+/// The shipped grade library, or what the caller can do when it is damaged.
+fn library_grades(cmd: &str) -> Result<&'static [LibraryGrade]> {
+    material_grades::grades().map_err(|e| bad(cmd, format!("{e} (the application's grade library is damaged; reinstall it)")))
+}
+
+/// The grade library's grade `name` names, if any.
+fn library_grade(cmd: &str, name: &str) -> Result<Option<&'static LibraryGrade>> {
+    let name = name.trim();
+    Ok(library_grades(cmd)?.iter().find(|g| g.grade.eq_ignore_ascii_case(name)))
+}
+
+/// Every grade of the grade library, as `material.list` lists them.
+pub(super) fn library_list(cmd: &str) -> Result<Vec<LibraryGradeListed>> {
+    Ok(library_grades(cmd)?.iter().map(library_grade_listed).collect())
+}
+
+/// Whether `name` names a material: a built-in one, the design's own or a grade of the grade
+/// library.
+pub(super) fn known(s: &Session, cmd: &str, name: &str) -> Result<bool> {
+    Ok(s.doc.material_name(name).is_some() || library_grade(cmd, name)?.is_some())
+}
+
+/// The material `name` means for an assignment, as the design spells it, looked up among the
+/// built-in materials, then the design's own, then the grade library. A grade of the grade
+/// library that the design does not have yet is added to it, named by its short grade, when
+/// `acknowledged` (its data is reference data); the reply's `created` is then that material.
+/// Asked for a library grade (`acknowledged`), a design material of that name with another
+/// density is refused rather than taken for it, and one with the same density and no grade of its
+/// own takes the library grade the person confirmed (its grade, from the library, and its
+/// processes).
+pub(super) fn for_assignment(s: &mut Session, cmd: &str, name: &str, acknowledged: bool) -> Result<(String, Option<MaterialReply>)> {
+    if let Some(canonical) = s.doc.material_name(name) {
+        let library = if acknowledged { library_grade(cmd, name)? } else { None };
+        if let Some(own) = s.doc.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(&canonical))
+            && let Some(grade) = library
+        {
+            if !same_density(own.density, grade.density_g_cm3) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "the design already has a material `{}` of {} g/cm³, and the grade library's `{}` is {} g/cm³: rename the design's material \
+                         (material.edit name) to use the library grade, or assign it without acknowledge_reference to use the design's",
+                        own.name, own.density, grade.grade, grade.density_g_cm3
+                    ),
+                ));
+            }
+            if own.grade.is_none()
+                && let Some(own) = s.doc_mut().user_materials.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&canonical))
+            {
+                own.grade = Some(grade.grade.clone());
+                own.grade_source = Some(GradeSource::Library);
+                own.library = Some(grade.grade.clone());
+                own.processes = grade.processes.clone();
+            }
+        }
+        return Ok((canonical, None));
+    }
+    let grade = library_grade(cmd, name)?.ok_or_else(|| bad(cmd, format!("unknown material `{}` (see material.list)", name.trim())))?;
+    if !acknowledged {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{0}` is a stock grade of the grade library: reference data from public sources, not certified design values (material.inspect \
+                 shows them). Give acknowledge_reference: true to add it to this design as the material `{0}` and assign it",
+                grade.grade
+            ),
+        ));
+    }
+    room(s, cmd)?;
+    let material = UserMaterial::from_library(grade);
+    let out = material_reply(cmd, &material)?;
+    s.doc_mut().user_materials.push(material);
+    Ok((grade.grade.clone(), Some(out)))
+}
+
 /// A design material as `material.create` and `material.edit` report it: with its card, the
 /// card's check and how the card's measured density compares, when it has a card.
 fn material_reply(cmd: &str, m: &UserMaterial) -> Result<MaterialReply> {
@@ -149,28 +282,16 @@ fn material_reply(cmd: &str, m: &UserMaterial) -> Result<MaterialReply> {
         physical_card: None,
         physical_validation: None,
         density_comparison: None,
+        // Only a material with a grade, or made from the grade library, says so.
+        grade: m.graded().map(|(grade, _)| grade.to_string()),
+        grade_source: m.graded().map(|(_, source)| source.as_str().to_string()),
+        library: m.library.clone(),
+        processes: m.processes.clone(),
         bodies: None,
         param_warnings: Vec::new(),
     };
     if let Some(record) = &m.physical_card {
-        let card = record.card();
-        out.physical_card = Some(serde_json::to_value(record).map_err(|e| bad(cmd, e.to_string()))?);
-        out.physical_validation = Some(card.validate()?.into());
-        let measured = card.properties.iter().find_map(|p| match p.data {
-            solidcraft_doc::physical_material::PropertyData::Density { kg_m3 } => Some(kg_m3),
-            _ => None,
-        });
-        out.density_comparison = measured.map(|measured| {
-            let assigned = m.density * 1000.0;
-            let relative_difference = (assigned - measured).abs() / assigned.max(measured);
-            DensityComparison {
-                assigned_density_kg_m3: assigned,
-                card_density_kg_m3: measured,
-                relative_difference,
-                matches_within_relative_tolerance: relative_difference <= 1e-9,
-                relative_tolerance: 1e-9,
-            }
-        });
+        (out.physical_card, out.physical_validation, out.density_comparison) = card_facts(cmd, record, m.density)?;
     }
     Ok(out)
 }
@@ -197,19 +318,59 @@ fn physical_card(cmd: &str, p: &Value) -> Result<Option<Option<solidcraft_doc::p
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.inspect";
     let name = str_(p, "material").ok_or_else(|| bad(cmd, "`material` must be a material name"))?;
-    let canonical = s.doc.material_name(name).ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
+    let Some(canonical) = s.doc.material_name(name) else {
+        // Not built in or the design's: a grade of the grade library, before a design uses it.
+        let grade = library_grade(cmd, name)?.ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
+        let listed = library_grade_listed(grade);
+        let (physical_card, physical_validation, density_comparison) = match &grade.card {
+            Some(record) => card_facts(cmd, record, grade.density_g_cm3)?,
+            None => (None, None, None),
+        };
+        return reply(
+            cmd,
+            MaterialInspected {
+                name: listed.name,
+                density_g_cm3: listed.density_g_cm3,
+                appearance: None,
+                user: false,
+                kind: Some(listed.kind),
+                designation: Some(listed.designation),
+                family: Some(listed.family),
+                sources: Some(listed.sources),
+                physical_card,
+                physical_validation,
+                density_comparison,
+                grade: None,
+                grade_source: None,
+                library: None,
+                processes: listed.processes,
+                library_entry: None,
+                param_warnings: Vec::new(),
+            },
+        );
+    };
     // The look a material's bodies show: its own, or a built-in material's default.
     let appearance = s.doc.material_look(&canonical).as_ref().map(LookReply::from);
     let out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
         let own = material_reply(cmd, material)?;
+        let library_entry = material.library.as_deref().map(|g| library_grade(cmd, g)).transpose()?.flatten().map(library_grade_listed);
         MaterialInspected {
             name: own.name,
             density_g_cm3: own.density_g_cm3,
             appearance,
             user: true,
+            kind: None,
+            designation: None,
+            family: None,
+            sources: None,
             physical_card: own.physical_card,
             physical_validation: own.physical_validation,
             density_comparison: own.density_comparison,
+            grade: own.grade,
+            grade_source: own.grade_source,
+            library: own.library,
+            processes: own.processes,
+            library_entry,
             param_warnings: Vec::new(),
         }
     } else {
@@ -223,9 +384,18 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             density_g_cm3: density,
             appearance,
             user: false,
+            kind: None,
+            designation: None,
+            family: None,
+            sources: None,
             physical_card: None,
             physical_validation: None,
             density_comparison: None,
+            grade: None,
+            grade_source: None,
+            library: None,
+            processes: Vec::new(),
+            library_entry: None,
             param_warnings: Vec::new(),
         }
     };
@@ -246,13 +416,18 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.create";
     let name = new_name(s, cmd, str_(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?, None)?;
     room(s, cmd)?;
+    let grade = typed_grade(cmd, p)?.flatten();
     let material = UserMaterial {
         density: density(cmd, p)?,
         origin: None,
         appearance: look(cmd, p, &name, None)?.flatten(),
         name,
         physical_card: physical_card(cmd, p)?.flatten(),
-        ..Default::default()
+        // A grade typed in is the user's: not reviewed.
+        grade_source: grade.as_ref().map(|_| GradeSource::User),
+        grade,
+        library: None,
+        processes: Vec::new(),
     };
     let out = reply(cmd, material_reply(cmd, &material)?)?;
     s.doc_mut().user_materials.push(material);
@@ -327,8 +502,29 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => current,
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
+    // A grade typed in is the user's; so is a library grade once its density or grade changes.
+    let (mut grade, mut grade_source) = (old.grade.clone(), old.grade_source);
+    match typed_grade(cmd, p)? {
+        None => {}
+        Some(None) => (grade, grade_source) = (None, None),
+        Some(Some(typed)) if old.grade.as_deref() != Some(typed.as_str()) => (grade, grade_source) = (Some(typed), Some(GradeSource::User)),
+        Some(Some(_)) => {}
+    }
+    if density != old.density && grade.is_some() {
+        grade_source = Some(GradeSource::User);
+    }
     // An edited copy keeps its library receipt: `library.entry.status` then says it changed here.
-    let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin, ..Default::default() };
+    let material = UserMaterial {
+        name: name.clone(),
+        density,
+        appearance,
+        physical_card,
+        origin: old.origin,
+        grade,
+        grade_source,
+        library: old.library,
+        processes: old.processes,
+    };
     let mut out = material_reply(cmd, &material)?;
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;
@@ -375,4 +571,58 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.doc_mut().user_materials.remove(i);
     reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, param_warnings: Vec::new() })
+}
+
+/// Whether this build's grade library has the grade a material says it is the library's (its
+/// `library` entry, else its grade), unchanged: the same grade, density and processes. An error
+/// only when the grade library cannot be read.
+pub(crate) fn library_confirms(grade: Option<&str>, library: Option<&str>, density: f64, processes: &[String]) -> solidcraft_doc::Result<bool> {
+    let named = library.or(grade).unwrap_or_default();
+    Ok(material_grades::grade(named)?.is_some_and(|g| {
+        grade.is_some_and(|m| m.eq_ignore_ascii_case(&g.grade)) && same_density(density, g.density_g_cm3) && processes == g.processes.as_slice()
+    }))
+}
+
+impl Session {
+    /// A design material saved as the grade library's grade that this build's grade library does
+    /// not confirm (no such grade, or another density or processes: a file edited by hand, or a
+    /// grade the library has corrected since) is the user's grade from now on, with a note in the
+    /// log, never an error: its saved values still count. Opening is no change: the result is the
+    /// saved design. A design that links this one copies its materials from here, so it takes them
+    /// as the user's too.
+    pub(crate) fn review_library_grades(&mut self) {
+        let mut unconfirmed = Vec::new();
+        for (i, m) in self.doc.user_materials.iter().enumerate() {
+            if m.grade_source != Some(GradeSource::Library) {
+                continue;
+            }
+            match library_confirms(m.grade.as_deref(), m.library.as_deref(), m.density, &m.processes) {
+                Ok(true) => {}
+                Ok(false) => unconfirmed.push(i),
+                Err(e) => {
+                    log::warn!("the grade library cannot be read, so the design's library grades are not checked: {e}");
+                    return;
+                }
+            }
+        }
+        if unconfirmed.is_empty() {
+            return;
+        }
+        let d = self.doc_mut();
+        for i in unconfirmed {
+            if let Some(m) = d.user_materials.get_mut(i) {
+                log::warn!(
+                    "material `{}`: this build's grade library does not confirm its grade `{}`, so the grade is the user's (not reviewed)",
+                    m.name,
+                    m.grade.as_deref().unwrap_or_default()
+                );
+                m.grade_source = Some(GradeSource::User);
+            }
+        }
+        // No feature reads materials: every result stands for the changed design.
+        let keep = self.model.results.len();
+        self.model.refingerprint_shared(&self.doc, keep);
+        self.forget_dirty_answer();
+        self.saved = self.doc.clone();
+    }
 }

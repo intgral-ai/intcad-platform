@@ -1800,6 +1800,9 @@ pub enum ListedMaterial {
     /// One this design defines, with `user` true, its look and its physical card when it has
     /// one.
     Design(Box<MaterialReply>),
+    /// A stock grade of the grade library (`kind: library_grade`), which `material.assign` with
+    /// `acknowledge_reference: true` uses.
+    Library(crate::schema::materials::LibraryGradeListed),
 }
 
 /// A name as `material.assign` reads `material`: text, with the handler's message for anything
@@ -1831,6 +1834,23 @@ pub struct MaterialAssignParams {
     /// One of Intcad's old built-in materials (Steel, ...) is named, not copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// `true` adds a stock grade of the grade library (`material.list`, `kind: library_grade`) the
+    /// design does not have yet as a design material named by its short grade, and assigns it. The
+    /// library's values are reference data from public sources, not certified design values, so
+    /// that first use is refused without it; once the design has the material none is needed.
+    #[serde(default, deserialize_with = "acknowledge_reference", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub acknowledge_reference: Option<bool>,
+}
+
+/// `acknowledge_reference` as `material.assign` reads it: true, false or `null`, with the handler's
+/// message for anything else.
+fn acknowledge_reference<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`acknowledge_reference` must be true or false"))),
+    }
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1848,6 +1868,9 @@ pub struct MaterialAssignResult {
     pub bodies: Vec<String>,
     /// The material's name as the design has it.
     pub material: String,
+    /// The design material this call made from a grade of the grade library; `null` when it made
+    /// none.
+    pub created: Option<Box<MaterialReply>>,
     /// The library entry given, when `entry` named the material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
