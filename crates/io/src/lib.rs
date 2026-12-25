@@ -99,6 +99,7 @@ pub use design::write_design_container_with_compression;
 pub use design::write_design_container_with_preview;
 pub use design::write_design_container_with_provenance;
 pub use design::write_design_container_with_thumbnail;
+pub use design::write_design_container_within;
 pub use design::write_drawing_container;
 pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;

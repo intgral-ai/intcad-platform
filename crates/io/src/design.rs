@@ -446,6 +446,17 @@ enum ContainerContents<'a> {
     Signed(&'a ProvenanceSave<'a>),
 }
 
+/// Write a design container whose persisted bytes must fit `budget`, for a snapshot candidate
+/// (Intcad's `document.snapshot.capture`): no previews or caches, and a container larger than
+/// `budget` is refused instead of returned.
+pub fn write_design_container_within(doc: &Document, compression: DesignCompression, budget: usize) -> Result<Vec<u8>> {
+    let bytes = write_container(doc, compression, None, None, None, budget.min(max_design()), ContainerContents::Design, None)?;
+    if bytes.len() > budget {
+        return Err(invalid(format!("the design is {} bytes, over the {budget} bytes allowed", bytes.len())));
+    }
+    Ok(bytes)
+}
+
 /// The common container writer. The budget bounds the optional caches (tests pass less).
 #[allow(clippy::too_many_arguments)]
 fn write_container(
