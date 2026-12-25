@@ -343,6 +343,7 @@ fn hdr_file_cache_insert(path: String, mtime: SystemTime, len: u64, source: soli
 }
 
 fn capture_environment_cached(
+    s: &Session,
     source: &super::environment::Input,
     resources: &solidcraft_doc::render_resources::HdrResources,
     command: &str,
@@ -362,13 +363,13 @@ fn capture_environment_cached(
         }
         #[cfg(test)]
         capture_cache_counters().hdr_file_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let captured = source.capture(resources, command)?;
+        let captured = source.capture(s, resources, command)?;
         if let Some(hdr) = captured.hdr_source() {
             hdr_file_cache_insert(path.clone(), mtime, len, hdr.clone());
         }
         return Ok(captured);
     }
-    source.capture(resources, command)
+    source.capture(s, resources, command)
 }
 
 #[derive(Default, Deserialize)]
@@ -1011,6 +1012,7 @@ pub(crate) fn prepare_with_metadata(
     let textures = if let Some(bindings) = saved_surfaces {
         let overrides = super::surface_bindings::resolve(s, &scene, bindings, command)?;
         super::textures::capture_with_resources_and_filtering(
+            s,
             &scene,
             &overrides,
             Some(&s.doc.render.texture_resources),
@@ -1359,7 +1361,7 @@ fn prepare_progressive(
     solidcraft_render::job::supersampled_dimensions(settings.width, settings.height, options.supersampling).map_err(job_error)?;
     if let Some(super::environment::Input::BuiltinHdr { id, .. }) = &input.environment
         && options.lighting.as_ref().is_some_and(|lighting| lighting.sun.is_some())
-        && super::library::owns_sun(id, command)?
+        && super::library::owns_sun(s, id, command)?
     {
         return Err(bad(command, "built-in HDR and analytic lighting cannot both own the sun"));
     }
@@ -1378,7 +1380,7 @@ fn prepare_progressive(
             .map_err(|e| bad(command, e.to_string()))?,
         ))
     } else {
-        input.environment.as_ref().map(|source| capture_environment_cached(source, &s.doc.render.resources, command)).transpose()?
+        input.environment.as_ref().map(|source| capture_environment_cached(s, source, &s.doc.render.resources, command)).transpose()?
     };
     let mut features = scene.required_features();
     if environment.is_some() {
@@ -1433,6 +1435,7 @@ fn prepare_progressive(
     } else {
         let pre_stage_bounds = scene.bounds;
         let textures = super::textures::capture_with_resources_and_filtering(
+            s,
             &scene,
             &input.raytrace.textures,
             Some(&s.doc.render.texture_resources),

@@ -9,6 +9,7 @@
 
 pub mod agent_tools;
 pub mod apps;
+pub mod batch;
 pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
@@ -57,6 +58,7 @@ pub mod recovery;
 pub mod render_jobs;
 pub mod render_lights;
 pub mod render_preparation;
+pub mod render_provider;
 pub mod render_screens;
 pub mod report_issue;
 pub mod sample;
@@ -290,6 +292,20 @@ impl From<solidcraft_io::IoError> for EngineError {
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// The identity and current design revision of a live session (not its view revision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentStamp {
+    pub document_id: String,
+    pub revision: u64,
+}
+
+/// A document precondition mismatch, or the original error from a permitted command.
+#[derive(Debug)]
+pub enum ConditionedError {
+    Changed { expected: DocumentStamp, current: DocumentStamp },
+    Command(EngineError),
+}
 
 pub use failure_codes::failure_code_of;
 
@@ -1940,6 +1956,11 @@ pub struct Session {
     /// Host-owned viewport metadata, never saved or included in history.
     render_viewport: Option<Arc<render::ExecutorDescriptor>>,
     render_jobs: render_jobs::Jobs,
+    /// The host's authored render-library source; none by default. It is set only by
+    /// [`Session::with_render_provider`] and belongs to the session, not the design.
+    render_provider: Option<Arc<dyn render_provider::RenderProvider>>,
+    /// Parsed catalogs for this session. A host provider's data is never cached globally.
+    render_catalogs: Arc<render_provider::CatalogCache>,
     /// The sheet scenes of the drawing open, for the sheet page ([`drawing_scene::extract`]): view
     /// state, never saved or an undo step, dropped when the drawing closes.
     pub(crate) drawing_scenes: drawing_scene::Cache,
@@ -2909,6 +2930,8 @@ impl Session {
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
+            render_provider: None,
+            render_catalogs: render_provider::empty_catalogs(),
             dimension_values: Default::default(),
             drawing_scenes: Default::default(),
             evaluations: 0,
@@ -2975,6 +2998,9 @@ impl Session {
         let appearance_library = self.appearance_library.take();
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
+        // The receiver's host source is the one that stays; a fresh session is adopted only
+        // when the receiver has none. No serialized design can select a provider.
+        let render_provider = self.render_provider.clone().or_else(|| fresh.render_provider.clone());
         let mut checkpoints = std::mem::take(&mut self.checkpoints);
         for checkpoint in &mut checkpoints {
             checkpoint.strip_evaluations();
@@ -3021,6 +3047,9 @@ impl Session {
         self.appearance_library = appearance_library;
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
+        self.render_provider = render_provider;
+        // The design changed, so no catalog parsed for the previous design is kept.
+        self.render_catalogs = render_provider::empty_catalogs();
         self.checkpoints = checkpoints;
         self.next_checkpoint = next_checkpoint;
         self.replacements = replacements;
@@ -3272,6 +3301,24 @@ impl Session {
 
     pub fn render_viewport(&self) -> Option<&render::ExecutorDescriptor> {
         self.render_viewport.as_deref()
+    }
+
+    /// Attach the host's authored render-library source.
+    ///
+    /// This is the opt-in constructor for host resources: [`Session::default`] and every
+    /// session built by [`Session::new`] have none, so the render library shows the public
+    /// catalogs and supplies no binary assets. The provider is immutable once attached;
+    /// [`Session::scratch`] copies keep it and replacing the design retains the receiver's
+    /// source. A compiled feature is never consulted here.
+    pub fn with_render_provider(mut self, provider: Arc<dyn render_provider::RenderProvider>) -> Self {
+        self.render_provider = Some(provider);
+        self.render_catalogs = render_provider::empty_catalogs();
+        self
+    }
+
+    /// The authored render-library source attached at construction, if any.
+    pub fn render_provider(&self) -> Option<&Arc<dyn render_provider::RenderProvider>> {
+        self.render_provider.as_ref()
     }
 
     /// Installed hosts supply pure metadata; document commands cannot invent a device.
@@ -3593,6 +3640,31 @@ impl Session {
         let mut result = current.clone();
         Arc::make_mut(&mut result).put_drawing(Arc::new(drawing));
         Ok(result)
+    }
+
+    /// The open design's identity and actual revision, as reported by `document.revision`.
+    pub fn document_stamp(&mut self) -> DocumentStamp {
+        let revision = self.design_revision();
+        DocumentStamp { document_id: self.document_id.clone(), revision }
+    }
+
+    /// Refuse a different or changed design before a caller applies its work.
+    pub fn check_document_stamp(&mut self, expected: &DocumentStamp) -> std::result::Result<(), ConditionedError> {
+        let current = self.document_stamp();
+        if current == *expected { Ok(()) } else { Err(ConditionedError::Changed { expected: expected.clone(), current }) }
+    }
+
+    /// Check the live design, run the existing command path, then report its resulting stamp.
+    pub fn execute_if_current(
+        &mut self,
+        id: &str,
+        params: &Value,
+        expected: &DocumentStamp,
+    ) -> std::result::Result<(Value, DocumentStamp), ConditionedError> {
+        self.check_document_stamp(expected)?;
+        let result = self.execute(id, params).map_err(ConditionedError::Command)?;
+        let stamp = self.document_stamp();
+        Ok((result, stamp))
     }
 
     /// Open-session identity and committed history state for plugin results.
@@ -5828,6 +5900,7 @@ impl Session {
         let host_viewport = self.render_viewport.clone();
         let model_focus = self.model_focus;
         let host_jobs = self.render_jobs.host.clone();
+        let host_provider = self.render_provider.clone();
         let additional_jobs = self.render_jobs.additional.clone();
         let live = spec.live.filter(|_| params.get("live").and_then(Value::as_bool) == Some(true));
         // A disabled command must not evaluate a stale model merely because it was tried from a
@@ -6080,6 +6153,12 @@ impl Session {
         // New/open/recover can replace the Session. Device ownership belongs to the host,
         // so its capability metadata survives those document lifecycle commands.
         self.render_viewport = host_viewport;
+        // The host's render-library source is the host's too: a command that replaced the
+        // session keeps it, and the new design parses its own catalogs.
+        if self.render_provider.is_none() && host_provider.is_some() {
+            self.render_provider = host_provider;
+            self.render_catalogs = render_provider::empty_catalogs();
+        }
         // Which workspace undoes what is the host's too, whichever design is open.
         self.model_focus = model_focus;
         if self.render_jobs.host.is_none() && host_jobs.is_some() {
@@ -6773,6 +6852,10 @@ impl Session {
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
+            // The copy keeps the host's source, but parses its own catalogs: no cache entry
+            // from one session is reused by another.
+            render_provider: self.render_provider.clone(),
+            render_catalogs: render_provider::empty_catalogs(),
             // The open drawing's lines are the sheet page's: a copy for an export takes them
             // (`scratch_as_shown`), the many others never read them.
             drawing_scenes: Default::default(),
@@ -7045,6 +7128,8 @@ impl Session {
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
+            render_provider: None,
+            render_catalogs: render_provider::empty_catalogs(),
             drawing_scenes: Default::default(),
             saved_visibility: Default::default(),
             scratch_visibility: None,
