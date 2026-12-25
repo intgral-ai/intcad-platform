@@ -301,6 +301,7 @@ pub use sketch_modify::extend_preview;
 pub use sketch_modify::offset_leaves_out;
 pub use sketch_modify::trim_hover;
 pub use sketch_modify::trim_piece;
+pub use snapshot::{candidate_store_root, set_candidate_store};
 pub use view_dxf::sketch::exportable as view_dxf_exportable;
 #[doc(hidden)]
 pub use view_navigation::camera_form;
@@ -498,6 +499,7 @@ pub mod family_support {
     pub use super::sketch::edit as sketch_edit;
     pub use super::sketch_store::{active as active_sketch, read as read_sketch};
 }
+mod snapshot;
 mod socket_reach;
 mod split_files;
 pub mod state;
@@ -1025,6 +1027,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
+    v.extend(snapshot::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
