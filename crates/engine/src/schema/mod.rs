@@ -222,6 +222,7 @@ pub mod sketch_project;
 pub mod sketch_session;
 pub mod sketch_shapes;
 pub mod slicers;
+pub mod snapshot;
 pub mod socket_reach;
 pub mod split;
 pub mod split_files;

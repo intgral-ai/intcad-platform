@@ -14,6 +14,7 @@ pub mod blend;
 #[allow(dead_code)]
 #[path = "../build.rs"]
 mod build_script;
+pub mod candidate;
 pub mod catalog;
 mod design;
 pub mod design_lock;
@@ -24,6 +25,7 @@ mod dxf_out;
 mod e57;
 mod excellon;
 pub mod export_stamp;
+pub mod files;
 pub mod formats;
 mod gerber;
 mod gerber_area;
