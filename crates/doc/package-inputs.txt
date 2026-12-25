@@ -1,1 +1,2 @@
+assets/materials/grades.json
 assets/sheet-metal/standard-library.json

@@ -89,6 +89,7 @@ pub mod library_origin;
 mod lineage;
 pub mod markup_image;
 mod mesh_reconstruct;
+pub mod material_grades;
 pub mod metadata;
 pub mod midsurface;
 pub mod model_ref;
