@@ -6540,6 +6540,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     }
     let mut reply = json!({
         "path": path, "format": "Urdf", "files": written, "links": pkg.model.links.len(), "joints": pkg.model.joints.len(),
+        "assumed_material": pkg.assumed_material,
         "warnings": pkg.warnings,
     });
     if let Some(report) = robot_report(p, &pkg.report) {

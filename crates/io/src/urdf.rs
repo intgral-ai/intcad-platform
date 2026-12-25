@@ -17,8 +17,8 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use solidcraft_doc::joints::{self, Assembly, Joint, JointDynamics, JointKind, JointOrigin};
 use solidcraft_doc::{
-    CollisionShape, DesignLink, Document, FeatureKind, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, PhysicalOverride,
-    apply_point, mat_inverse, mat_mul,
+    CollisionShape, DEFAULT_DENSITY, DEFAULT_MATERIAL, DesignLink, Document, FeatureKind, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat,
+    ModelState, Occurrence, PhysicalOverride, apply_point, mat_inverse, mat_mul,
 };
 use solidcraft_geom::Mesh;
 use solidcraft_geom::inertia::principal;
@@ -213,6 +213,9 @@ pub struct UrdfPackage {
     pub warnings: Vec<String>,
     /// The expanded joints, the joints left out and the welded components.
     pub report: RobotReport,
+    /// Closed bodies without a material, weighed at the default material's density because a
+    /// link needs a mass (each listed once, in the order met). A warning names them too.
+    pub assumed_material: Vec<String>,
 }
 
 /// The robot before serialisation (lengths in mm): tests compose it to check the kinematics.
@@ -359,6 +362,8 @@ pub(crate) struct Walked {
     pub report: RobotReport,
     /// With [`UrdfOptions::decal_obj`]: each decal's mesh file and the image file it shows.
     pub decal_images: BTreeMap<String, String>,
+    /// Closed bodies without a material, weighed at the default material's density.
+    pub assumed_material: Vec<String>,
 }
 
 impl Walked {
@@ -750,6 +755,11 @@ fn parts(
             let closed = b.is_closed() && welded.mass_properties().is_some() && stl_closed;
             let massive = match measured_body_mass(doc, st, b) {
                 Ok(Some(mp)) => {
+                    // A body without a material weighs at the default material's density (its
+                    // mass is not known, but a link needs one), and is listed as assumed.
+                    if doc.body_material(&b.name).eq_ignore_ascii_case(DEFAULT_MATERIAL) && !out.assumed_material.contains(&b.name) {
+                        out.assumed_material.push(b.name.clone());
+                    }
                     masses.push(mp);
                     true
                 }
@@ -831,6 +841,15 @@ fn parts(
         }
         part.collision.extend(fitted);
         parts.insert(c, part);
+    }
+    if !out.assumed_material.is_empty() {
+        const NAMED: usize = 20;
+        let mut names: Vec<String> = out.assumed_material.iter().take(NAMED).map(|b| format!("`{b}`")).collect();
+        if out.assumed_material.len() > NAMED {
+            names.push(format!("and {} more", out.assumed_material.len() - NAMED));
+        }
+        out.warnings
+            .push(format!("no material assigned, so the mass is assumed at the default density ({DEFAULT_DENSITY} g/cm³): {}", names.join(", ")));
     }
     Ok(parts)
 }
@@ -1727,7 +1746,7 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
     }
     let active = doc.active_assembly();
     let doc = &*active;
-    let Walked { mut model, meshes, notes, scopes, report, .. } = walk(doc, st, stem, options)?;
+    let Walked { mut model, meshes, notes, scopes, report, assumed_material, .. } = walk(doc, st, stem, options)?;
     let mut warnings: Vec<String> = notes.into_iter().map(Note::urdf).collect();
     if options.mimic {
         resolve_mimics(&mut model, &scopes, "URDF", &mut warnings);
@@ -1749,7 +1768,7 @@ pub fn urdf(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOptions) 
         ));
     }
     let xml = write_xml(&model, &sanitise(stem, false), options);
-    Ok(UrdfPackage { xml, meshes, model, warnings, report })
+    Ok(UrdfPackage { xml, meshes, model, warnings, report, assumed_material })
 }
 
 /// The tree of links and joints, and the mesh files, that every format writes: `doc` is the
@@ -1774,6 +1793,7 @@ pub(crate) fn walk(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOp
         reserved: 0,
         decal_images: BTreeMap::new(),
         decal_visuals: 0,
+        assumed_material: Vec::new(),
     };
     let root_name = run.names.take("base_link");
     let ctx = ScopeCtx { index: 0, prefix: String::new(), depth: 0, file, root_name, hang: None, path: Vec::new() };
@@ -1792,6 +1812,7 @@ pub(crate) fn walk(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOp
         limited: run.limited,
         report: run.report,
         decal_images: run.decal_images,
+        assumed_material: run.assumed_material,
     })
 }
 
@@ -1815,6 +1836,8 @@ struct Run<'o> {
     made: usize,
     /// How many placements of expanded designs were reserved, grafted or not yet.
     reserved: usize,
+    /// Closed bodies without a material, of every scope, each listed once.
+    assumed_material: Vec<String>,
     /// Each OBJ decal mesh and the image it shows ([`Walked::decal_images`]).
     decal_images: BTreeMap<String, String>,
     /// Decal visual references emitted across links so far.
@@ -2038,13 +2061,24 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     let mut expanded = load_expansions(run, doc, &ctx);
     reserve_placements(run, doc, &ctx, &mut expanded, MAX_EXPANDED_PLACEMENTS);
     let decals: &[UrdfDecal] = if ctx.index == 0 { &options.decals } else { &[] };
-    let mut out =
-        UrdfPackage { xml: String::new(), meshes: Vec::new(), model: UrdfModel::default(), warnings: Vec::new(), report: RobotReport::default() };
+    let mut out = UrdfPackage {
+        xml: String::new(),
+        meshes: Vec::new(),
+        model: UrdfModel::default(),
+        warnings: Vec::new(),
+        report: RobotReport::default(),
+        assumed_material: Vec::new(),
+    };
     let parts = parts(doc, st, stem, options, &Scoped { decals, expanded: &expanded }, &mut run.names, &mut run.decal_images, &mut out)?;
     for d in decals.iter().filter(|d| !parts.contains_key(&d.component)) {
         out.warnings.push(format!("decal `{}`: its component is placed nowhere in the assembly: left out", d.name));
     }
     run.meshes.append(&mut out.meshes);
+    for body in std::mem::take(&mut out.assumed_material) {
+        if !run.assumed_material.contains(&body) {
+            run.assumed_material.push(body);
+        }
+    }
     let mut notes = std::mem::take(&mut run.notes);
     notes.extend(std::mem::take(&mut out.warnings).into_iter().map(Note::Text));
     let root = run.model.links.len();

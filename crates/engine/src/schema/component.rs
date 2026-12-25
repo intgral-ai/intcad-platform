@@ -987,12 +987,16 @@ pub struct BodyProperties {
     pub component: u64,
     /// The placement it is measured at, as occurrence ids from the top.
     pub path: Vec<u64>,
-    /// Its material's name.
-    pub material: String,
+    /// Its material's name; `null` when it has none and its mass is unknown.
+    pub material: Option<String>,
     /// Whether it is closed and consistently oriented.
     pub closed: bool,
     pub density_g_cm3: Option<f64>,
+    /// Its mass (g); `null` for an open body and for one whose mass is unknown.
     pub mass_g: Option<f64>,
+    /// How `mass_g` is known: `measured`, `assumed` (weighed at the default density), `unknown`,
+    /// or `not_applicable` (an open body).
+    pub mass_status: crate::schema::mass_properties::MassStatus,
     pub volume_mm3: Option<f64>,
     pub area_mm2: f64,
     /// Its centre of mass, in world coordinates (mm).
@@ -1021,13 +1025,17 @@ pub struct TotalProperties {
     pub volume_mm3: f64,
     /// The area of all bodies, closed or not.
     pub area_mm2: f64,
-    pub mass_g: f64,
-    /// The centre of mass (mm); null when the mass is zero.
+    /// The mass of every closed body (g); `null` when a body's mass is unknown, never a partial
+    /// sum.
+    pub mass_g: Option<f64>,
+    /// How `mass_g` is known, as its least known body.
+    pub mass_status: crate::schema::mass_properties::MassStatus,
+    /// The centre of mass (mm); null when the mass is zero or unknown.
     #[schemars(with = "Option<[f64; 3]>")]
     pub center_of_mass: Option<Vec3>,
-    /// Mass times centre of mass (g·mm).
-    #[schemars(with = "[f64; 3]")]
-    pub first_moment_g_mm: Vec3,
+    /// Mass times centre of mass (g·mm); `null` when the mass is unknown.
+    #[schemars(with = "Option<[f64; 3]>")]
+    pub first_moment_g_mm: Option<Vec3>,
     /// The inertia tensor about the centre of mass, in world axes (g·mm²); null when it is not known.
     pub inertia_g_mm2: Option<[[f64; 3]; 3]>,
     /// Present only when `inertia_g_mm2` is null because some closed bodies' meshes do not close

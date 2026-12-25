@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::check::{located, whole};
+use super::mass_properties::MassStatus;
 use super::materials::MaterialReply;
 use crate::params;
 
@@ -1546,15 +1547,20 @@ pub struct UnmeasuredBody {
 pub struct MeasuredBody {
     #[serde(flatten)]
     pub measurement: BodyMeasurement,
-    /// Its material's name.
-    pub material: String,
-    /// The material's density; only for a body with a volume.
+    /// Its material's name; `null` when it has none and its mass is unknown.
+    pub material: Option<String>,
+    /// The material's density; only for a body with a volume, and `null` when it has no material
+    /// and its mass is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub density_g_cm3: Option<f64>,
-    /// Its mass (g); only for a body with a volume, and 0 for one left out of the mass
-    /// (`body.mass`).
+    pub density_g_cm3: Option<Option<f64>>,
+    /// Its mass (g); only for a body with a volume, 0 for one left out of the mass
+    /// (`body.mass`), and `null` when it is unknown (no material, or a closed body that could
+    /// not be measured).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mass_g: Option<f64>,
+    pub mass_g: Option<Option<f64>>,
+    /// How `mass_g` is known: `measured`, `assumed` (weighed at the default density),
+    /// `unknown`, or `not_applicable` (no volume).
+    pub mass_status: MassStatus,
     /// True for a sheet metal body, whose counts are its own, with round holes as the design
     /// shows them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1568,7 +1574,12 @@ pub struct MeasureTotal {
     pub open_bodies_skipped: usize,
     pub volume_mm3: f64,
     pub area_mm2: f64,
-    pub mass_g: f64,
+    /// The mass of every body (g); `null` when a body's mass is unknown, never a partial sum.
+    pub mass_g: Option<f64>,
+    /// The part of the mass that is known.
+    pub known_mass_g: f64,
+    /// How `mass_g` is known, as its least known body.
+    pub mass_status: MassStatus,
     pub faces: u64,
     pub edges: u64,
     pub vertices: u64,

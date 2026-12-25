@@ -2,8 +2,9 @@
 //! component.
 //!
 //! SolidCraft reads a few well-known, unprefixed text keys from it (project, part number,
-//! revision, author, organization, description, licence), listed once in [`KEYS`] with where
-//! each may be set (the design, a component or both), how its value is checked and its label.
+//! revision, author, organization, description, process, finish, licence), listed once in
+//! [`KEYS`] with where each may be set (the design, a component or both), how its value is
+//! checked and its label.
 //! It keeps every other key exactly as it was through open, edit and save. Other tools keep
 //! their own data under one reverse-DNS key each (`com.example.tool`), holding an object.
 //! A part's material (`material`: what it is made of as ordered, "5052-H32, 0.090 in") and finish
@@ -33,6 +34,8 @@ pub const REVISION: &str = "revision";
 pub const AUTHOR: &str = "author";
 pub const ORGANIZATION: &str = "organization";
 pub const DESCRIPTION: &str = "description";
+/// How a part is made (`CNC milling`, `laser cut`): the bill of materials' process (#20).
+pub const PROCESS: &str = "process";
 pub const LICENSE: &str = "license";
 
 /// What a part is made of as it is ordered (alloy, temper, thickness or gauge), typed in by hand in
@@ -101,6 +104,7 @@ pub static KEYS: &[Key] = &[
     Key { name: ORGANIZATION, scope: Scope::Both, label: "ui.design_properties.organization", check: text },
     Key { name: DESCRIPTION, scope: Scope::Both, label: "ui.design_properties.description", check: text },
     Key { name: MATERIAL, scope: Scope::Both, label: "ui.design_properties.material", check: text },
+    Key { name: PROCESS, scope: Scope::Both, label: "ui.design_properties.process", check: text },
     Key { name: FINISH, scope: Scope::Both, label: "ui.design_properties.finish", check: text },
     Key { name: LICENSE, scope: Scope::Both, label: "ui.design_properties.license", check: text },
 ];
@@ -108,7 +112,7 @@ pub static KEYS: &[Key] = &[
 /// The keys a bill of materials lists for each part, in the order of its columns:
 /// `component.metadata` returns each, `component.metadata.set` takes each as a parameter of its
 /// own, and the Bill of Materials window edits them.
-pub static BOM_KEYS: &[&str] = &[PART_NUMBER, DESCRIPTION, REVISION];
+pub static BOM_KEYS: &[&str] = &[PART_NUMBER, DESCRIPTION, REVISION, PROCESS, FINISH];
 
 /// A component's [`BomType`] in the bill of materials (one of [`BomType::as_str`]'s words). It is
 /// a part property of a component only, not a row of [`KEYS`], so the Design Properties dialog
@@ -340,6 +344,9 @@ impl Metadata {
     }
     pub fn description(&self) -> Option<&str> {
         self.text(DESCRIPTION)
+    }
+    pub fn process(&self) -> Option<&str> {
+        self.text(PROCESS)
     }
     pub fn license(&self) -> Option<&str> {
         self.text(LICENSE)
@@ -760,7 +767,7 @@ mod tests {
     #[test]
     fn each_key_is_one_row_in_the_order_the_dialog_shows() {
         let names: Vec<&str> = KEYS.iter().map(|k| k.name).collect();
-        assert_eq!(names, [PROJECT, PART_NUMBER, REVISION, AUTHOR, ORGANIZATION, DESCRIPTION, MATERIAL, FINISH, LICENSE]);
+        assert_eq!(names, [PROJECT, PART_NUMBER, REVISION, AUTHOR, ORGANIZATION, DESCRIPTION, MATERIAL, PROCESS, FINISH, LICENSE]);
         // The material and finish follow the description (what the part is, then what it is made of
         // and finished with); the licence stays last, as the dialog's closing legal line.
         for (i, k) in KEYS.iter().enumerate() {
@@ -773,7 +780,7 @@ mod tests {
             assert!(!is_well_known(name), "{name:?}");
         }
         // Every key SolidCraft took on the design and on a component before the table still is.
-        let rows = "project, part_number, revision, author, organization, description, material, finish, license";
+        let rows = "project, part_number, revision, author, organization, description, material, process, finish, license";
         assert_eq!(
             key_list(Design),
             format!("{rows}, {CACHE_LEVEL}, {ALSO_EXPORT}"),
@@ -788,7 +795,7 @@ mod tests {
 
     #[test]
     fn the_bill_of_materials_keys_are_rows_a_component_takes_in_column_order() {
-        assert_eq!(BOM_KEYS, [PART_NUMBER, DESCRIPTION, REVISION], "the bill of materials' columns");
+        assert_eq!(BOM_KEYS, [PART_NUMBER, DESCRIPTION, REVISION, PROCESS, FINISH], "the bill of materials' columns");
         for name in BOM_KEYS {
             assert!(key(name).is_some_and(|k| k.scope.covers(Component)), "`{name}` is a row of KEYS a component takes");
         }
@@ -809,14 +816,14 @@ mod tests {
         assert_eq!(
             refusal(Design, "colour"),
             "`colour` is not a design property: Intcad's are project, part_number, revision, author, organization, \
-             description, material, finish, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
+             description, material, process, finish, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
              `com.example.tool`",
             "the design's wording, with its saved model level and also-export formats"
         );
         assert_eq!(
             refusal(Component, "colour"),
             "`colour` is not a part property: Intcad's are project, part_number, revision, author, organization, \
-             description, material, finish, license, bom_type, bom_quantity, virtual; another tool's data goes under a reverse-DNS key \
+             description, material, process, finish, license, bom_type, bom_quantity, virtual; another tool's data goes under a reverse-DNS key \
              such as `com.example.tool`"
         );
         for owner in [Design, Component] {

@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, MeshData, UserMaterial};
+use solidcraft_doc::{DEFAULT_MATERIAL, DesignLink, Document, FeatureKind, LinkedBodyProperties, MeshData, UserMaterial};
 
 use super::CommandSpec;
 use super::design_link::{
@@ -4313,9 +4313,19 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 Some(material) => material,
                 None => inherit_material(s.doc_mut(), source, previous, &prune_candidates)?,
             };
-            changed |= s.doc.materials.get(name).map_or(solidcraft_doc::DEFAULT_MATERIAL, String::as_str) != material;
-            if s.doc.materials.get(name) != Some(&material) {
-                s.doc_mut().materials.insert(name.clone(), material.clone());
+            if material.eq_ignore_ascii_case(DEFAULT_MATERIAL) {
+                // The source has no material: neither does the body, rather than the library's
+                // default material, which would give it a mass. A default material written by an
+                // earlier link stays, and reads as none.
+                if s.doc.materials.get(name).is_some_and(|m| !m.eq_ignore_ascii_case(DEFAULT_MATERIAL)) {
+                    s.doc_mut().materials.remove(name);
+                    changed = true;
+                }
+            } else {
+                changed |= s.doc.materials.get(name).map_or(DEFAULT_MATERIAL, String::as_str) != material;
+                if s.doc.materials.get(name) != Some(&material) {
+                    s.doc_mut().materials.insert(name.clone(), material.clone());
+                }
             }
             next.material_fingerprint = material_fingerprint(&s.doc, &material)?;
             next.material = material;

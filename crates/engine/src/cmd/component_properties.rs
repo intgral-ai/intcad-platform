@@ -8,11 +8,13 @@ use solidcraft_doc::{BomType, CollisionShape, Document, Mat, PhysicalOverride};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
+use crate::cmd::mass_properties::{unassigned_warning, weigh};
 use crate::params::bad;
 use crate::schema::component::{
     BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
     PlacementPose, PlacementRow, PropertiesResult, TotalProperties,
 };
+use crate::schema::mass_properties::MassStatus;
 use crate::{Result, Session};
 
 fn descendants(p: &Value, cmd: &str) -> Result<bool> {
@@ -530,6 +532,9 @@ fn measure_together(
     let (mut faces, mut edges, mut vertices) = (0, 0, 0);
     let mut placement_count = 0;
     let mut skipped = 0;
+    // How the total mass is known, and the closed bodies weighed without a material.
+    let mut status = MassStatus::NotApplicable;
+    let mut no_material: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     // Bodies the kernel could not measure: left out, named here and in `warnings`.
     let mut unmeasured: Vec<String> = Vec::new();
@@ -716,21 +721,29 @@ fn measure_together(
             // A perforated sheet's holes are not in the model's volume.
             body_volume = measured.volume;
         }
-        let density = doc.density(&body.name);
-        let body_mass = body_volume * density / 1000.0;
+        // Without a material: unknown, or at the default density, as the session says.
+        let weighing = weigh(doc, &body.name, s.unassigned_material_mass);
         let closed = measured.closed;
+        let density = weighing.density.filter(|_| closed);
+        let body_mass = density.map(|density| body_volume * density / 1000.0);
         // The body's spread with the exact mass, so the tensor agrees with the mass shown.
-        let body_inertia = spread
-            .get(&index)
-            .filter(|_| closed)
-            .map(|g| inertia::from_gyration(&inertia::transformed(g, &linear(&transform)), body_mass))
+        let body_inertia = body_mass
+            .zip(spread.get(&index))
+            .map(|(body_mass, g)| inertia::from_gyration(&inertia::transformed(g, &linear(&transform)), body_mass))
             .filter(|i| i.iter().flatten().all(|x| x.is_finite()));
         if closed {
             volume += body_volume;
-            mass += body_mass;
-            moment += measured.centroid * body_mass;
-            parts.push((body_mass, measured.centroid, body_inertia));
-            if body_inertia.is_none() {
+            status = status.max(weighing.status);
+            if weighing.status != MassStatus::Measured && !no_material.iter().any(|n| n == &*body.name) {
+                no_material.push(body.name.to_string());
+            }
+            if let Some(body_mass) = body_mass {
+                mass += body_mass;
+                moment += measured.centroid * body_mass;
+                parts.push((body_mass, measured.centroid, body_inertia));
+            }
+            // A body of unknown mass has no inertia to leave out: the whole total is unknown.
+            if body_mass.is_some() && body_inertia.is_none() {
                 inertia_omitted.push(body.name.to_string());
             }
         } else {
@@ -746,10 +759,11 @@ fn measure_together(
             name: body.name.to_string(),
             component,
             path,
-            material: doc.body_material(&body.name),
+            material: weighing.material,
             closed,
-            density_g_cm3: closed.then_some(density),
-            mass_g: closed.then_some(body_mass),
+            density_g_cm3: density,
+            mass_g: body_mass,
+            mass_status: if closed { weighing.status } else { MassStatus::NotApplicable },
             volume_mm3: closed.then_some(body_volume),
             area_mm2: measured.area,
             center_of_mass: closed.then_some(measured.centroid),
@@ -763,7 +777,9 @@ fn measure_together(
     if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite()) {
         return Err(bad(cmd, "physical properties exceed supported numeric range"));
     }
-    let centroid = if mass > 0.0 { Some(moment / mass) } else { None };
+    // A total that includes a body of unknown mass is unknown: never a partial sum.
+    let known = status != MassStatus::Unknown;
+    let centroid = if known && mass > 0.0 { Some(moment / mass) } else { None };
     if centroid.is_some_and(|point| !point.is_finite()) {
         return Err(bad(cmd, "center of mass exceeds supported numeric range"));
     }
@@ -796,6 +812,7 @@ fn measure_together(
             centroid.zip(at_centre).map(|(c, i)| inertia::shifted(&i, mass, point - c)).filter(|i| i.iter().flatten().all(|x| x.is_finite()));
         InertiaAbout { point, inertia_g_mm2: shifted }
     });
+    warnings.extend(unassigned_warning(s.unassigned_material_mass.status(), &no_material));
     Ok(PhysicalProperties {
         path: selected.to_vec(),
         coordinate_frame: "world".to_string(),
@@ -809,9 +826,10 @@ fn measure_together(
             open_bodies_skipped: skipped,
             volume_mm3: volume,
             area_mm2: area,
-            mass_g: mass,
+            mass_g: known.then_some(mass),
+            mass_status: status,
             center_of_mass: centroid,
-            first_moment_g_mm: moment,
+            first_moment_g_mm: known.then_some(moment),
             inertia_g_mm2: at_centre,
             partial_inertia_g_mm2: partial_inertia,
             inertia_omitted_bodies: inertia_omitted,

@@ -1606,15 +1606,26 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
 #[test]
 fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     use super::{BodyFailure, BodyMeasurement, BodyOutcome, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, UnmeasuredBody};
-    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0 };
+    let total = || MeasureTotal {
+        open_bodies_skipped: 0,
+        volume_mm3: 0.0,
+        area_mm2: 0.0,
+        mass_g: Some(0.0),
+        known_mass_g: 0.0,
+        mass_status: Default::default(),
+        faces: 0,
+        edges: 0,
+        vertices: 0,
+    };
     let body = MeasuredBody {
         measurement: BodyMeasurement {
             name: "Housing".into(),
             outcome: BodyOutcome::Failed(BodyFailure { error: "boom".into(), faces: None, edges: None, vertices: None }),
         },
-        material: "Steel".into(),
+        material: Some("Steel".into()),
         density_g_cm3: None,
         mass_g: None,
+        mass_status: Default::default(),
         sheet_metal: None,
     };
     let reported = MeasuredBodies {

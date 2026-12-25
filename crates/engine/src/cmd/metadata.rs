@@ -493,8 +493,9 @@ mod tests {
         }
         // The design also takes material and finish now (#20114): they read as absent until set, so the
         // seven keys it took before are all that hold text, and each still reads back.
-        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 2), "{properties}");
-        assert_eq!((&properties["material"], &properties["finish"]), (&Value::Null, &Value::Null));
+        // So is process (#20), listed though not set.
+        assert_eq!(properties.as_object().map(Map::len), Some(keys.len() + 3), "{properties}");
+        assert_eq!((&properties["material"], &properties["process"], &properties["finish"]), (&Value::Null, &Value::Null, &Value::Null));
         let refused = s.execute("document.metadata.set", &json!({"key": "colour", "value": "red"})).unwrap_err().to_string();
         assert!(refused.contains("`colour` is not a design property: Intcad's are project, part_number,"), "{refused}");
     }

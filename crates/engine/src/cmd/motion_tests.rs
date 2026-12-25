@@ -1358,6 +1358,7 @@ fn automatic_explode_separates_parts_in_an_imported_step_assembly() {
 #[test]
 fn exploded_views_show_without_changing_the_design() {
     let mut s = rail();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let before = s.doc.occurrences.clone();
     let r = run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
     assert_eq!(r["moves"].as_array().map(Vec::len), Some(2), "{r}");

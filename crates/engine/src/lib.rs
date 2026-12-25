@@ -1705,6 +1705,10 @@ pub struct Session {
     /// later checks call them intended and a step's delta leaves them out. Opening or starting a
     /// design forgets them.
     pub(crate) declared_overlaps: Vec<cmd::interference::DeclaredOverlap>,
+    /// What a body without a material weighs in the properties and measure commands (unknown by
+    /// default). It belongs to the session like `param_check`: the host sets it when the session
+    /// starts, no command changes it, and it survives opening and starting designs.
+    pub unassigned_material_mass: schema::mass_properties::UnassignedMaterialMass,
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
@@ -2843,6 +2847,7 @@ impl Session {
             library_picks: Default::default(),
             param_check: schema::ParamCheck::Off,
             declared_overlaps: Vec::new(),
+            unassigned_material_mass: Default::default(),
             easyprint_upload: None,
             keep_print_faces: true,
             keep_step_evaluations: true,
@@ -2993,6 +2998,7 @@ impl Session {
         let libraries = std::sync::Arc::clone(&self.libraries);
         let library_picks = std::sync::Arc::clone(&self.library_picks);
         let param_check = self.param_check;
+        let unassigned_material_mass = self.unassigned_material_mass;
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
         let keep_step_evaluations = self.keep_step_evaluations;
@@ -3042,6 +3048,7 @@ impl Session {
         self.libraries = libraries;
         self.library_picks = library_picks;
         self.param_check = param_check;
+        self.unassigned_material_mass = unassigned_material_mass;
         self.easyprint_upload = easyprint_upload;
         self.keep_print_faces = keep_print_faces;
         self.keep_step_evaluations = keep_step_evaluations;
@@ -6767,6 +6774,7 @@ impl Session {
             library_picks: std::sync::Arc::clone(&self.library_picks),
             param_check: self.param_check,
             declared_overlaps: self.declared_overlaps.clone(),
+            unassigned_material_mass: self.unassigned_material_mass,
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
@@ -7046,6 +7054,7 @@ impl Session {
             libraries: std::sync::Arc::clone(&self.libraries),
             library_picks: std::sync::Arc::clone(&self.library_picks),
             param_check: self.param_check,
+            unassigned_material_mass: self.unassigned_material_mass,
             declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
             keep_print_faces: self.keep_print_faces,

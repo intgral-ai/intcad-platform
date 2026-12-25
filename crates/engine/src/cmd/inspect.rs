@@ -26,6 +26,7 @@ use crate::schema::inspect::{
     SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
     SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
+use crate::schema::mass_properties::MassStatus;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -319,7 +320,16 @@ pub(super) fn measure_body(
     Ok(measured)
 }
 
+/// In test builds, a body with this name fails to measure: no command makes a real body fail
+/// on demand.
+#[cfg(test)]
+pub(crate) const FAILS_TO_MEASURE: &str = "FailsToMeasure";
+
 pub(crate) fn measure_sheet(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> BodyMeasurement {
+    #[cfg(test)]
+    if b.name == FAILS_TO_MEASURE {
+        return measure_failed(b.name.clone(), "a test's measuring failure".into());
+    }
     let name = b.name.clone();
     match measure_body(b, definitions) {
         Ok(m) => {
@@ -485,17 +495,38 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         .zip(page)
         .map(|(m, b)| m.unwrap_or_else(|| measure_failed(b.name.clone(), "measuring this body failed".into())))
         .collect();
-    // Mass from each body's material.
+    // Mass from each body's material; a body without one weighs as the session says (unknown,
+    // or at the default density).
+    let mut status = MassStatus::NotApplicable;
+    let mut no_material: Vec<String> = Vec::new();
     let mut bodies: Vec<MeasuredBody> = Vec::with_capacity(measurements.len());
     for (measurement, body) in measurements.into_iter().zip(page.iter().copied()) {
         let source = body.definition_name();
+        let weighing = super::mass_properties::weigh(&s.doc, source, s.unassigned_material_mass);
         // Every body's material, measured or not: naming it takes no measuring.
-        let mut b = MeasuredBody { measurement, material: s.doc.body_material(source), density_g_cm3: None, mass_g: None, sheet_metal: None };
+        let mut b = MeasuredBody {
+            measurement,
+            material: weighing.material,
+            density_g_cm3: None,
+            mass_g: None,
+            mass_status: MassStatus::NotApplicable,
+            sheet_metal: None,
+        };
         if let Some(v) = b.measurement.volume() {
-            let rho = s.doc.density(source);
-            b.density_g_cm3 = Some(rho);
+            b.density_g_cm3 = Some(weighing.density);
             // A body left out of the mass (`body.mass`) keeps its material and weighs nothing.
-            b.mass_g = Some(if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 });
+            b.mass_g = Some(weighing.density.map(|rho| if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 }));
+            b.mass_status = weighing.status;
+            status = status.max(weighing.status);
+            if weighing.status != MassStatus::Measured && !no_material.contains(&body.name) {
+                no_material.push(body.name.clone());
+            }
+        } else if matches!(b.measurement.outcome, BodyOutcome::Failed(_)) && encloses_volume(&body.body) {
+            // A closed body that could not be measured has a mass nobody knows, so the total has
+            // none either: never quietly a partial sum.
+            b.mass_g = Some(None);
+            b.mass_status = MassStatus::Unknown;
+            status = MassStatus::Unknown;
         }
         // A sheet made from surfaces (#6748) is sheet metal: its perforation fields' holes are
         // taken off its volume, area and centre where each body is measured (`measure_body`);
@@ -516,11 +547,15 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         BodyOutcome::Measured(f) => (counted(Some(f.faces)), counted(Some(f.edges)), counted(Some(f.vertices))),
         BodyOutcome::Failed(x) => (counted(x.faces), counted(x.edges), counted(x.vertices)),
     };
+    // The total is unknown when a body's mass is: never quietly a partial sum.
+    let known: f64 = bodies.iter().filter_map(|b| b.mass_g.flatten()).filter(|m| m.is_finite()).sum();
     let total = MeasureTotal {
         open_bodies_skipped: bodies.iter().filter(|b| figures(b).is_some_and(|f| !f.closed)).count(),
         volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum(),
         area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum(),
-        mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum(),
+        mass_g: (status != MassStatus::Unknown).then_some(known),
+        known_mass_g: known,
+        mass_status: status,
         faces: bodies.iter().filter_map(|b| faces(b).0).sum(),
         edges: bodies.iter().filter_map(|b| faces(b).1).sum(),
         vertices: bodies.iter().filter_map(|b| faces(b).2).sum(),
@@ -528,7 +563,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     // A body with no figures is in none of the totals above, and is not an open body either:
     // say which it is and why, rather than leave it out unseen.
     let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies);
-    let warnings = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
+    let unassigned = super::mass_properties::unassigned_warning(s.unassigned_material_mass.status(), &no_material);
+    let warnings = walk_warnings.into_iter().chain(unmeasured_warnings).chain(unassigned).collect();
     typed_reply(
         cmd,
         MeasureResult {
@@ -2161,9 +2197,10 @@ mod unmeasured_tests {
     fn failed_body(name: &str, error: &str) -> MeasuredBody {
         MeasuredBody {
             measurement: measure_failed(name.to_string(), error.to_string()),
-            material: "Steel".to_string(),
+            material: Some("Steel".to_string()),
             density_g_cm3: None,
             mass_g: None,
+            mass_status: MassStatus::NotApplicable,
             sheet_metal: None,
         }
     }
