@@ -267,6 +267,11 @@ pub struct ComponentMetadataSetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_or_null_schema")]
     pub material: Option<Value>,
+    /// How the part is made (`CNC milling`, `laser cut`): text of at most 4096 bytes, shown in
+    /// bills of materials. Empty text or null removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_or_null_schema")]
+    pub process: Option<Value>,
     /// The finish, free text of at most 4096 bytes: the coating or treatment with its colour or
     /// grade ("powder coat, RAL 9005, matt", "zinc plate, clear", "#4 brushed"). It is shown in a
     /// drawing's title block and parts list and in bills of materials. Empty text or null removes it.
@@ -323,6 +328,7 @@ fn set_form(p: &Map<String, Value>) -> Result<ComponentMetadataSetParams, serde_
         revision: None,
         bom_type: None,
         material: None,
+        process: None,
         finish: None,
         bom_quantity: None,
         r#virtual: None,
@@ -340,6 +346,7 @@ fn set_form(p: &Map<String, Value>) -> Result<ComponentMetadataSetParams, serde_
     form.revision = p.get("revision").cloned();
     form.bom_type = p.get("bom_type").cloned();
     form.material = p.get("material").cloned();
+    form.process = p.get("process").cloned();
     form.finish = p.get("finish").cloned();
     form.bom_quantity = p.get("bom_quantity").cloned();
     form.r#virtual = p.get("virtual").cloned();

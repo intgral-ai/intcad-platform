@@ -1957,6 +1957,7 @@ fn nested_under_two_rounded_turns() -> (Session, u64, u64) {
 #[test]
 fn a_part_nested_under_two_rounded_turns_moves_to_another_parent() {
     let (mut s, board, header) = nested_under_two_rounded_turns();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let centre = |s: &mut Session, path: Value| {
         run(s, "occurrence.properties", json!({"occurrence": header, "path": path}))["total"]["center_of_mass"].clone()
     };
@@ -2420,6 +2421,7 @@ fn a_mirror_of_a_shared_component_name_says_it_is_shared() {
 #[test]
 fn a_symmetric_part_is_mirrored_as_another_placement_of_itself() {
     let (mut s, plate, _) = mirror_parts();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
     let m = &r["mirrored"][0];
     assert_eq!(m["as"], "instance");
@@ -2460,6 +2462,7 @@ fn a_symmetric_part_is_mirrored_as_another_placement_of_itself() {
 #[test]
 fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opposite_hand() {
     let (mut s, _, bracket) = mirror_parts();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let doc = s.doc.clone();
     let refused = s.execute("component.mirror", &json!({"components": ["Bracket:1"], "plane": "YZ"})).unwrap_err().to_string();
     assert!(refused.contains("not symmetric") && refused.contains("opposite_hand"), "{refused}");
@@ -3093,6 +3096,7 @@ fn absolute_move_places_at_target_whatever_the_current_placement() {
 #[test]
 fn absolute_move_to_matrix_in_world_under_a_turned_parent() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (_, parent) = created(&mut s, "Parent");
     run(&mut s, "occurrence.move", json!({"occurrence": parent, "translate": [100,0,0], "axis": [0,0,1], "angle": "90 deg"}));
     let (_, child) = created(&mut s, "Child");
@@ -3293,6 +3297,8 @@ fn look_at_keeps_the_world_planes_for_their_names() {
 
 /// Where an occurrence's bodies' centre of mass is, in the world.
 fn centre(s: &mut Session, occurrence: u64) -> [f64; 3] {
+    // The bodies have no material: weighed as before, so they have a centre of mass.
+    crate::cmd::mass_properties::weigh_unassigned_as_before(s);
     let r = run(s, "occurrence.properties", json!({"occurrence": occurrence}));
     let c = &r["total"]["center_of_mass"];
     [c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap()]
@@ -3310,6 +3316,7 @@ fn at(c: [f64; 3], expected: [f64; 3]) {
 fn an_occurrence_moved_by_expressions_follows_its_parameters() {
     let (dir, path) = temp_design("expressed-move", "solidcraft");
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
     let (_, occ) = created(&mut s, "Block");
     run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1}));
@@ -3350,6 +3357,7 @@ fn an_occurrence_moved_by_expressions_follows_its_parameters() {
 #[test]
 fn an_expressed_world_move_under_a_turned_parent_follows_along_world_axes() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     let (_, parent) = created(&mut s, "Parent");
     run(&mut s, "occurrence.move", json!({"occurrence": parent, "axis": [0, 0, 1], "angle": "90 deg"}));
@@ -3375,6 +3383,7 @@ fn an_expressed_world_move_under_a_turned_parent_follows_along_world_axes() {
 #[test]
 fn numbers_keep_no_expressions_and_bad_expressions_are_refused() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
     run(&mut s, "parameters.add", json!({"name": "turn", "expression": "30 deg"}));
     let (_, occ) = created(&mut s, "Block");
@@ -3439,6 +3448,7 @@ fn an_expressed_move_is_a_parameter_user_and_absolute_poses_take_numbers_only() 
 #[test]
 fn a_grounded_occurrence_with_an_expressed_move_stays_and_follows_after_ungrounding() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
     let (_, occ) = created(&mut s, "Block");
     run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1}));
@@ -3460,6 +3470,7 @@ fn a_grounded_occurrence_with_an_expressed_move_stays_and_follows_after_unground
 #[test]
 fn an_expressed_move_follows_its_parameter_in_an_exploded_view() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
     let (_, occ) = created(&mut s, "Block");
     run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1}));
@@ -3508,6 +3519,7 @@ fn a_save_after_a_parameter_moves_a_part_under_a_shown_view_keeps_the_model_cach
 #[test]
 fn an_expressed_world_move_follows_along_world_axes_after_reparenting() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     let (parent_component, parent) = created(&mut s, "Parent");
     run(&mut s, "occurrence.ground", json!({"occurrence": parent, "grounded": false}));
@@ -3534,6 +3546,7 @@ fn an_expressed_world_move_follows_along_world_axes_after_reparenting() {
 #[test]
 fn a_joint_wins_over_an_expressed_move_when_a_parameter_changes() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
     let mut ids = Vec::new();
     for name in ["Base", "Block"] {
@@ -3610,6 +3623,7 @@ fn a_matrix_translation_given_as_expressions_follows_its_parameters() {
         json!([[1, 0, 0, 0], [0, 1, 0, "dy + 0 mm"], [0, 0, 1, 0]]),
     ] {
         let (mut s, occ) = expressed_block();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
         run(&mut s, "occurrence.move", json!({"occurrence": occ, "matrix": matrix}));
         at(centre(&mut s, occ), [1.0, 10.5, 0.5]);
         let o = s.doc.occurrences.iter().find(|o| o.id == occ).unwrap();
@@ -3647,6 +3661,7 @@ fn a_matrix_translation_given_as_expressions_follows_its_parameters() {
 #[test]
 fn a_turn_about_an_origin_given_as_expressions_follows_its_parameters() {
     let (mut s, occ) = expressed_block();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     // A quarter turn about (0, dy, 0): the box (centre (1, 0.5, 0.5)) lands at (-(0.5 - 10), 10 + 1, 0.5).
     run(&mut s, "occurrence.move", json!({"occurrence": occ, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, "dy", 0]}));
     at(centre(&mut s, occ), [9.5, 11.0, 0.5]);
@@ -3684,6 +3699,7 @@ fn a_turn_about_an_origin_given_as_expressions_follows_its_parameters() {
 #[test]
 fn a_grounded_part_moved_by_an_expression_with_move_grounded_follows_parameter_changes() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "component.create", json!({"name": "Block", "grounded": true}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -3700,6 +3716,7 @@ fn a_grounded_part_moved_by_an_expression_with_move_grounded_follows_parameter_c
 #[test]
 fn moves_that_cancel_each_other_still_keep_up_with_their_parameter() {
     let (mut s, occ) = expressed_block();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "p", "expression": "0 mm"}));
     run(&mut s, "parameters.add", json!({"name": "q", "expression": "0 mm"}));
     run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": ["p", 0, 0]}));
@@ -3802,6 +3819,7 @@ fn the_browser_body_paths_make_the_name_index_once() {
 #[test]
 fn capture_position_creates_timeline_feature_preserves_expressions_and_isolates_history() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     run(&mut s, "parameters.add", json!({"name": "dy", "expression": "5 mm"}));
     run(&mut s, "parameters.add", json!({"name": "ox", "expression": "5 mm"}));
@@ -3930,6 +3948,7 @@ fn capture_position_composes_multiple_pending_moves_base_transform_world_space_a
 #[test]
 fn capture_position_timeline_suppress_rollback_reorder_delete_and_undo_redo() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     let (_, occ) = created(&mut s, "Block");
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
@@ -3993,6 +4012,7 @@ fn capture_position_timeline_suppress_rollback_reorder_delete_and_undo_redo() {
 #[test]
 fn capture_position_timeline_inspect_edit_and_redefine() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     run(&mut s, "parameters.add", json!({"name": "theta", "expression": "90 deg"}));
     let (_, occ) = created(&mut s, "Block");
@@ -4043,6 +4063,7 @@ fn capture_position_timeline_inspect_edit_and_redefine() {
 #[test]
 fn capture_position_redefine_while_rolled_back_does_not_leak_transforms() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (_, o1) = created(&mut s, "One");
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1]}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -4088,6 +4109,7 @@ fn capture_position_redefine_while_rolled_back_does_not_leak_transforms() {
 #[test]
 fn capture_position_isolates_failing_pending_move_and_validates_suppressed_edit() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     run(&mut s, "parameters.add", json!({"name": "k", "expression": "1"}));
 
@@ -4233,6 +4255,7 @@ fn capture_position_joint_driven_20644_isolation_across_suppress_rollback_and_re
 #[test]
 fn capture_position_edit_cleanup_redefine_zero_delta_copy_and_rollback_persistence() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
     run(&mut s, "parameters.add", json!({"name": "ox", "expression": "2 mm"}));
     run(&mut s, "parameters.add", json!({"name": "theta", "expression": "90 deg"}));
@@ -4357,6 +4380,7 @@ fn capture_position_edit_cleanup_redefine_zero_delta_copy_and_rollback_persisten
 #[test]
 fn capture_position_rotational_align_persistence_and_reorder() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "parameters.add", json!({"name": "dx", "expression": "10 mm"}));
     let (_, o_base) = created(&mut s, "Base");
     run(&mut s, "occurrence.ground", json!({"occurrence": o_base, "grounded": true}));

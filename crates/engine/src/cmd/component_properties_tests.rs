@@ -92,6 +92,7 @@ fn nested_instances_require_a_path_and_can_exclude_descendants() {
 #[test]
 fn a_reference_placement_below_the_one_measured_adds_nothing() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (_, _, block) = box_at(&mut s, "Block", 0.0);
     run(&mut s, "material.assign", json!({"bodies": [block], "material": "Steel"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -467,6 +468,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
     let fold = json!({"points": [[x0, 0, 0], [x0, 40, 0]], "angle": "90 deg", "radius": "8", "position": "centerline", "fixed": [5, 20, 0]});
     for (what, xc) in [("in the zone", x0), ("across the tangent line", x0 + 6.0)] {
         let mut perforated = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut perforated);
         panel_blank(&mut perforated, 60.0, 40.0);
         run(&mut perforated, "sketch.create", json!({"plane": "XY", "name": "Spot"}));
         run(&mut perforated, "sketch.rectangle.two_point", json!({"p0": [xc - r - m, yc - r - m], "p1": [xc + r + m, yc + r + m]}));
@@ -475,6 +477,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
         run(&mut perforated, "sheet.fold", fold.clone());
         assert_eq!(run(&mut perforated, "sheet.flat_pattern", json!({}))["perforations"][0]["count"], 1, "{what}");
         let mut cut = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut cut);
         panel_blank(&mut cut, 60.0, 40.0);
         run(&mut cut, "sheet.fold", fold.clone());
         run(&mut cut, "sheet.unfold", json!({}));
@@ -541,9 +544,11 @@ fn perforated_sheet_holes_beside_a_bends_end_level_with_its_zone_are_cylinders_o
     };
     let fold = json!({"points": [[0, 30, 0], [20, 30, 0]], "angle": "90 deg", "radius": "2", "position": "centerline", "fixed": [30, 5, 0]});
     let mut plain = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut plain);
     u(&mut plain);
     run(&mut plain, "sheet.fold", fold.clone());
     let mut perforated = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut perforated);
     u(&mut perforated);
     // Holes of radius 1 on a square grid of pitch 5, margin 0.5, inside x 41.5…58.5, y 28.5…36.5:
     // from (41.5 + 1.5, 28.5 + 1.5), x 43, 48, 53 and y 30, 35. The row at y = 30 lies on the
@@ -620,6 +625,7 @@ fn perforated_sheet_hole_on_a_tab_a_cut_leaves_of_a_bend_is_a_cylinder_through_i
     let fold = json!({"points": [[30, 0, 0], [30, 40, 0]], "angle": "90 deg", "radius": "8", "position": "centerline", "fixed": [5, 20, 0]});
     let made = |field: bool| {
         let mut s = Session::default();
+        crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
         panel_blank(&mut s, 60.0, 40.0);
         if field {
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Spot"}));
@@ -1199,6 +1205,7 @@ fn a_body_hides_its_edge_lines_and_the_others_keep_theirs() {
 #[test]
 fn a_body_left_out_of_the_mass_weighs_nothing() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (component, _, _) = box_at(&mut s, "Link", 0.0);
     let assembly_kg = |s: &mut Session| -> f64 {
         let r = run(s, "assembly.mass_properties", json!({}));
@@ -1295,6 +1302,7 @@ fn a_mesh_body_shows_its_triangle_edges_when_set_to() {
 #[test]
 fn occurrence_properties_measure_several_placements_together_with_a_row_for_each() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let placed = |s: &mut Session, name: &str, parent: Option<&str>, size: [f64; 3]| {
         let mut p = json!({"name": name, "grounded": false});
         if let Some(parent) = parent {
@@ -1450,6 +1458,8 @@ fn a_body_the_kernel_cannot_measure_is_skipped_with_a_warning_instead_of_failing
     let (_, occ_a, body_a) = box_in(&mut s, "Partner");
     run(&mut s, "component.activate", json!({"component": "root"}));
     let (comp_b, occ_b, body_b) = box_at(&mut s, "Valid", 30.0);
+    // With materials: a body without one is warned about, and this test counts the warnings.
+    run(&mut s, "material.assign", json!({"bodies": [body_a, body_b], "material": "Steel"}));
     inject_unmeasurable(&mut s, "BrokenBox");
     let (ra, rb) = (s.doc.density(&body_a), s.doc.density(&body_b));
 
@@ -1506,7 +1516,9 @@ fn a_body_the_kernel_cannot_measure_is_skipped_with_a_warning_instead_of_failing
 #[test]
 fn replies_have_no_warnings_when_every_body_measures() {
     let mut s = Session::default();
-    let (component, occurrence, _) = box_in(&mut s, "Block");
+    let (component, occurrence, body) = box_in(&mut s, "Block");
+    // With a material: a body without one is warned about.
+    run(&mut s, "material.assign", json!({"bodies": [body], "material": "Steel"}));
     let keys = |v: &Value| {
         let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
         k.sort();
@@ -1528,6 +1540,7 @@ fn replies_have_no_warnings_when_every_body_measures() {
             "first_moment_g_mm",
             "inertia_g_mm2",
             "mass_g",
+            "mass_status",
             "open_bodies_skipped",
             "principal_axes",
             "principal_moments_g_mm2",
@@ -1568,6 +1581,7 @@ fn a_body_of_unknown_inertia_keeps_the_total_null_and_reports_the_partial_tensor
     use crate::schema::tests::conforms;
 
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let (component, _, body) = box_in(&mut s, "Block");
     let last = s.model.results.last_mut().unwrap();
     let mut next = (*last.state).clone();

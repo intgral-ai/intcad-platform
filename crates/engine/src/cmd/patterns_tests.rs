@@ -8669,6 +8669,8 @@ fn assigning_default_to_a_copy_overrides_seed_material_while_root_clears_entry()
     };
 
     let mut s = Session::default();
+
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Seed"}));
     run(&mut s, "material.assign", json!({"bodies": ["Seed"], "material": "Steel"}));
     let pat = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}))["feature"]

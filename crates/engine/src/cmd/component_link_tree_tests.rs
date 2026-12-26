@@ -569,6 +569,7 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     let saved = boxes(&open(&hinge));
     assert_eq!(saved, mm(&[[0, 0, 0, 40, 20, 5], [0, 8, 5, 30, 12, 9]]));
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
     let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
     // Rigid, as a link is made: its design's joint is not a joint here, and it moves as one.
@@ -594,6 +595,7 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     let driven = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
     assert_eq!(driven["moved"], true, "{driven}");
     let mut source = open(&hinge);
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut source);
     run(&mut source, "joint.drive", json!({"joint": "Hinge", "value": 90}));
     let up = boxes(&source);
     assert_eq!(up, mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]));
@@ -654,6 +656,7 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     // Update Links takes the design's change (wider limits, still saved at 0), and each
     // occurrence keeps its joint and the pose it has here.
     let mut design = open(&hinge);
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut design);
     run(&mut design, "joint.limits", json!({"joint": "Hinge", "min": -120, "max": 120}));
     run(&mut design, "file.save", json!({}));
     assert_eq!(run(&mut s, "component.update_links", json!({}))["updated"], json!(["hinge"]));
@@ -712,6 +715,7 @@ fn a_flexible_occurrences_part_reports_the_placement_its_pose_shows() {
     let dir = scratch("flexible-placement");
     let hinge = save_hinge(&dir);
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
     let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
     run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));

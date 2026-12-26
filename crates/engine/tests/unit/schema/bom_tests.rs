@@ -29,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
             "name_split",
             "part_number",
             "part_number_expression",
+            "process",
             "properties",
             "revision",
             "values",

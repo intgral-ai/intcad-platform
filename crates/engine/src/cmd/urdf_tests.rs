@@ -1396,6 +1396,7 @@ fn auto_removes_the_entry() {
 #[test]
 fn a_link_holding_only_a_body_left_out_of_the_mass_gets_the_token_mass() {
     let mut s = two_cubes();
+    steel(&mut s);
     let a = inertial_of(&package(&s), "A").mass;
     run(&mut s, "body.mass", json!({"component": "B", "include": false}));
     let p = package(&s);

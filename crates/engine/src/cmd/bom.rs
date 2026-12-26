@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 use solidcraft_doc::bom::{self, Bom, Group, ItemNumbers, MAX_ITEM, Mass, Numbering, Order, Quantity, Request, Row, Tree, Uncounted, View};
 use solidcraft_doc::metadata::{
-    BOM_KEYS, BOM_QUANTITY, DESCRIPTION, FINISH, MATERIAL, MAX_KEYS, Owner, PART_NUMBER, PART_ONLY, REVISION, check_text, key_list,
+    BOM_KEYS, BOM_QUANTITY, DESCRIPTION, MATERIAL, MAX_KEYS, Owner, PART_NUMBER, PART_ONLY, REVISION, check_text, key_list,
 };
 use solidcraft_doc::{BomType, ComponentNameSplit};
 
@@ -246,7 +246,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Object(_)) => return Err(bad(cmd, format!("`values` can hold at most {MAX_KEYS} keys"))),
         Some(_) => return Err(bad(cmd, "`values` must be an object: {key: value, …}")),
     }
-    for k in BOM_KEYS.iter().chain([&MATERIAL, &FINISH, &solidcraft_doc::metadata::PART_NUMBER_EXPRESSION]).chain(PART_ONLY.iter()) {
+    // The finish is one of the bill of materials' keys now, with the process.
+    for k in BOM_KEYS.iter().chain([&MATERIAL, &solidcraft_doc::metadata::PART_NUMBER_EXPRESSION]).chain(PART_ONLY.iter()) {
         if let Some(v) = p.get(*k) {
             entries.push((k.to_string(), v.clone()));
         }
@@ -260,12 +261,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if entries.is_empty() && props.is_empty() && p.get("name_split").is_none() {
         return Err(bad(
             cmd,
-            format!(
-                "give {}, {MATERIAL}, {FINISH}, {}, values or properties ({})",
-                BOM_KEYS.join(", "),
-                PART_ONLY.join(", "),
-                key_list(Owner::Component)
-            ),
+            format!("give {}, {MATERIAL}, {}, values or properties ({})", BOM_KEYS.join(", "), PART_ONLY.join(", "), key_list(Owner::Component)),
         ));
     }
     let mut changed: Vec<String> = Vec::new();

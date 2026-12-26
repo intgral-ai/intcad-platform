@@ -11350,7 +11350,8 @@ mod tests {
         save_material_boxes(&part, &[("Block", 0.0, "Default")]);
         let mut s = Session::default();
         let first = run(&mut s, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
-        assert_eq!(s.doc.materials.get("Block").map(String::as_str), Some("Default"));
+        // The source has no material, so neither does the linked body (not the library's default).
+        assert_eq!(s.doc.materials.get("Block").map(String::as_str), None);
         s.doc_mut().appearances.bodies.insert("Block".into(), solidcraft_doc::appearance::Look::custom([10, 20, 30], 1.0));
 
         // Rewrite the child with a custom material and a new appearance.
@@ -11373,7 +11374,7 @@ mod tests {
         assert!(!s.doc.materials.contains_key("Block"));
         assert!(!s.doc.appearances.bodies.contains_key("Block"));
         run(&mut s, "edit.undo", json!({}));
-        assert_eq!(s.doc.materials.get("Block").map(String::as_str), Some("Default"));
+        assert_eq!(s.doc.materials.get("Block").map(String::as_str), None);
         assert!(s.doc.appearances.bodies.contains_key("Block"));
         run(&mut s, "edit.redo", json!({}));
         assert!(!s.doc.materials.contains_key("Block"));
@@ -12382,6 +12383,7 @@ mod tests {
             let (a, b) = (dir.join("A.sc"), dir.join("B.sc"));
             save_box(&a, 10.0);
             let mut middle = Session::default();
+            crate::cmd::mass_properties::weigh_unassigned_as_before(&mut middle);
             run(&mut middle, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
             run(&mut middle, "component.insert_design", json!({"path": a, "name": "Inner", "translate": [30, 0, 0]}));
             run(&mut middle, "file.save", json!({"path": b, "linked_bodies": linked_bodies}));
@@ -12392,12 +12394,16 @@ mod tests {
             assert!((b_volume - 3000.0).abs() < 1e-6 && b_bodies == 2, "B alone: {b_volume} in {b_bodies} bodies");
 
             let mut parent = Session::default();
+
+            crate::cmd::mass_properties::weigh_unassigned_as_before(&mut parent);
             run(&mut parent, "component.insert_design", json!({"path": b, "name": "Middle", "translate": [0, 100, 0]}));
             let m = run(&mut parent, "inspect.measure", json!({}));
             assert_eq!(m["body_count"], 2, "{m}");
             assert!((m["total"]["volume_mm3"].as_f64().unwrap() - 3000.0).abs() < 1e-6, "{m}");
             assert_eq!(m["total"]["open_bodies_skipped"], 0, "{m}");
-            assert!(m.get("unmeasured_bodies").is_none() && m.get("warnings").is_none(), "{m}");
+            // Every body measures: the only warning is that they have no material.
+            let warnings: Vec<&str> = m["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            assert!(m.get("unmeasured_bodies").is_none() && warnings.iter().all(|w| w.starts_with("no material assigned")), "{m}");
             for body in m["bodies"].as_array().unwrap() {
                 assert_eq!(body["closed"], true, "{body}");
                 assert!(body["volume_mm3"].as_f64().is_some_and(|v| v > 0.0), "{body}");

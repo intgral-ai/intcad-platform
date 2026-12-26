@@ -83,6 +83,7 @@ fn a_hollow_elbow_is_cut_for_any_number_of_sections() {
 #[test]
 fn a_loft_returning_to_its_start_plane_has_mass_properties() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ends"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));

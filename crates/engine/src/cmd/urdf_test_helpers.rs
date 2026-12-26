@@ -43,6 +43,12 @@ pub(super) fn hinge() -> crate::Session {
 }
 
 /// 10 mm cubes in components A (grounded, at the origin) and B (at x = 20).
+/// Give every body a material: an export of a body without one warns that its mass is assumed.
+pub(super) fn steel(s: &mut crate::Session) {
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.definition_name().to_string()).collect();
+    run(s, "material.assign", solidcraft_derive::json!({"bodies": bodies, "material": "Steel"}));
+}
+
 pub(super) fn two_cubes() -> crate::Session {
     let mut s = crate::Session::default();
     for (name, x) in [("A", 0), ("B", 20)] {

@@ -761,7 +761,7 @@ fn a_components_refusals_speak_of_part_properties() {
     assert!(
         bogus.ends_with(
             "`bogus` is not a part property: Intcad's are project, part_number, revision, author, organization, description, \
-             material, finish, license, bom_type, bom_quantity, virtual; another tool's data goes under a reverse-DNS key such as \
+             material, process, finish, license, bom_type, bom_quantity, virtual; another tool's data goes under a reverse-DNS key such as \
              `com.example.tool`"
         ),
         "{bogus}"
@@ -770,8 +770,8 @@ fn a_components_refusals_speak_of_part_properties() {
     assert!(refusal(&mut s, json!({"component": "Pin", "values": {"": "x"}})).contains("`` is not a part property"));
     // Nothing to change: the same list as before the table.
     assert!(refusal(&mut s, json!({"component": "Pin"})).ends_with(
-        "give part_number, description, revision, material, finish, bom_type, bom_quantity, virtual, values or properties (project, \
-         part_number, revision, author, organization, description, material, finish, license, bom_type, bom_quantity, virtual)"
+        "give part_number, description, revision, process, finish, material, bom_type, bom_quantity, virtual, values or properties (project, \
+         part_number, revision, author, organization, description, material, process, finish, license, bom_type, bom_quantity, virtual)"
     ));
     // Only the bill of materials' keys are parameters of their own; the others go in `values`.
     assert!(refusal(&mut s, json!({"component": "Pin", "author": "Jane"})).contains("give part_number, description, revision"));
@@ -1522,6 +1522,7 @@ fn the_rows_of_every_list_add_up_to_the_assembly() {
     // Bolts with a washer and a nut placed inside them, and one alone. In parts only the bolts'
     // row weighs one bolt, and both kinds agree; folded, a bolt's row weighs the kit.
     let mut s = bolts();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     check(&mut s, "bolts", &[&flat, &folded]);
     let bolt = run(&mut s, "assembly.bom", flat.clone())["rows"][0]["mass_g"].as_f64().unwrap();
     let kit = run(&mut s, "assembly.bom", folded.clone())["rows"][0]["mass_g"].as_f64().unwrap();
@@ -1532,6 +1533,7 @@ fn the_rows_of_every_list_add_up_to_the_assembly() {
     // An inseparable frame holding purchased brackets: in parts only, the frame weighs all but
     // the brackets, which are listed beside it.
     let mut s = frame();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     check(&mut s, "frame", &[&flat, &top, &folded]);
     set_type(&mut s, "Frame", "inseparable");
     set_type(&mut s, "Bracket", "purchased");
@@ -1796,6 +1798,7 @@ fn a_row_of_several_definitions_takes_the_first_static_material() {
 #[test]
 fn the_bill_of_materials_and_the_physical_properties_weigh_one_measurement() {
     let mut s = frame();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let bom = run(&mut s, "assembly.bom", json!({"mass": true}));
     let block = bom["rows"][0]["mass_g"].as_f64().unwrap();
     let properties = run(&mut s, "component.properties", json!({"component": "Block"}))["total"]["mass_g"].as_f64().unwrap();
@@ -1843,6 +1846,7 @@ fn a_perforated_sheet_weighs_without_its_holes() {
 #[test]
 fn equal_parts_modelled_apart_have_one_mass() {
     let mut s = Session::default();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let pin = |s: &mut Session, name: &str, revolved: bool, diameter: f64| {
         run(s, "component.create", json!({"name": name}));
         if revolved {
@@ -2140,10 +2144,12 @@ fn the_total_is_weighed_from_the_assembly_not_added_up_from_rows() {
     let properties = |s: &mut Session| run(s, "component.properties", json!({"component": "root"}))["total"]["mass_g"].as_f64().unwrap();
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs();
     let mut s = bolts();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     let top = list(&s, Request { view: View::FirstLevel, mass: true, ..Request::default() });
     let Mass::Grams(total) = top.total.mass else { panic!("{:?}", top.total) };
     assert!(close(total, properties(&mut s)), "{total} g");
     let mut s = frame();
+    crate::cmd::mass_properties::weigh_unassigned_as_before(&mut s);
     run(&mut s, "component.metadata.set", json!({"component": "Frame", "part_number": "FR-1"}));
     for reference in [false, true] {
         if reference {

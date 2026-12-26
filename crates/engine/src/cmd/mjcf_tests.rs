@@ -9,7 +9,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_io::MjcfPackage;
 
-use super::urdf_tests::{M4, fan, hinge, joint, link, m4_apply, m4_mul, m4_rot, m4_shift, occ, run, temp, tool_frame, two_cubes};
+use super::urdf_tests::{M4, fan, hinge, joint, link, m4_apply, m4_mul, m4_rot, m4_shift, occ, run, steel, temp, tool_frame, two_cubes};
 use crate::Session;
 
 fn package(s: &Session) -> MjcfPackage {
@@ -140,6 +140,7 @@ fn assert_near(got: &[f64], want: &[f64], what: &str) {
 fn mjcf_of_a_hinge() {
     let mut s = hinge();
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    steel(&mut s);
     let p = package(&s);
     let m = Model::read(&p.xml);
     assert_eq!(m.all("mujoco").map(|e| e.get("model")).collect::<Vec<_>>(), ["t"]);
@@ -182,6 +183,7 @@ fn mjcf_writes_a_range_only_where_there_is_a_limit() {
 
     let mut s = two_cubes();
     joint(&mut s, "slider", "Free", Value::Null);
+    steel(&mut s);
     let p = package(&s);
     assert_eq!(Model::read(&p.xml).joint("Free").get("range"), "");
     assert!(p.warnings.is_empty(), "MJCF needs no limit: {:?}", p.warnings);
@@ -477,6 +479,7 @@ fn checker_a_route_is_a_tendon_through_sites_on_its_parts() {
         at.windows(2).map(|w| (0..3).map(|k| (w[1][k] - w[0][k]) * (w[1][k] - w[0][k])).sum::<f64>().sqrt()).sum::<f64>() * 1e-3
     };
     let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Tendon".into()]), ..Default::default() };
+    steel(&mut s);
     let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
     assert!(p.warnings.is_empty(), "{:?}", p.warnings);
     let m = Model::read(&p.xml);

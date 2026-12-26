@@ -7425,6 +7425,9 @@ fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Base"}));
     let (component, occurrence) = block_in_component(&mut s);
+    // With materials: a body without one is warned about, which is not what this test reads.
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "material.assign", json!({"bodies": bodies, "material": "Steel"}));
     let whole = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(whole["body_count"], 2, "{whole}");
     assert!((whole["total"]["volume_mm3"].as_f64().unwrap() - 9000.0).abs() < 1e-6, "{whole}");

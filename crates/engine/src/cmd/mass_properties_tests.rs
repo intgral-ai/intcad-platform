@@ -717,12 +717,16 @@ fn replies_are_unchanged_when_every_body_has_an_inertia() {
         k.sort();
         k
     };
-    assert_eq!(keys(&r), ["groups", "occurrences"]);
+    // `assumed_material` and `mass_status` are always there.
+    assert_eq!(keys(&r), ["assumed_material", "groups", "occurrences"]);
     let o = occurrence(&r, occ);
-    assert_eq!(keys(o), ["bodies", "component", "fixed", "frame", "group", "mass", "name", "occurrence", "open_bodies_skipped", "path"]);
+    assert_eq!(
+        keys(o),
+        ["bodies", "component", "fixed", "frame", "group", "mass", "mass_status", "name", "occurrence", "open_bodies_skipped", "path"]
+    );
     assert_eq!(keys(&o["mass"]), ["center_of_mass_local_mm", "center_of_mass_mm", "inertia_local_kg_mm2", "inertia_world_kg_mm2", "mass_kg"]);
     let g = &r["groups"][o["group"].as_u64().unwrap_or(0) as usize];
-    assert_eq!(keys(g), ["fixed", "frame", "frame_occurrence", "group", "mass", "occurrences"]);
+    assert_eq!(keys(g), ["fixed", "frame", "frame_occurrence", "group", "mass", "mass_status", "occurrences"]);
 }
 
 /// The rigid group `occurrence` is in.

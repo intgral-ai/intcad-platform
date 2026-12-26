@@ -670,7 +670,7 @@ fn robot_export_replies_declare_the_modelled_thread_count() {
         (
             "URDF",
             output_schema_for::<UrdfExportResult>(),
-            json!({"path": "a.urdf", "format": "Urdf", "files": ["a.urdf"], "links": 2, "joints": 1, "warnings": [], "modelled_threads": 1}),
+            json!({"path": "a.urdf", "format": "Urdf", "files": ["a.urdf"], "links": 2, "joints": 1, "assumed_material": [], "warnings": [], "modelled_threads": 1}),
         ),
         (
             "MJCF",
