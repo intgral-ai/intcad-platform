@@ -74,6 +74,7 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
             appearance: None,
             physical_card: None,
             origin: None,
+            ..Default::default()
         });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
@@ -114,6 +115,7 @@ fn shared_material_assembly(sources: &[PathBuf], links: usize) -> (Session, Vec<
         appearance: None,
         physical_card: None,
         origin: None,
+        ..Default::default()
     });
     let comps: Vec<u64> = (0..links)
         .map(|i| {

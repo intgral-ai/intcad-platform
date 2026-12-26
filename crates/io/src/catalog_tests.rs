@@ -119,7 +119,14 @@ fn design_export_deduplicates_exact_looks_and_keeps_physical_properties_distinct
     let look = LibraryLook { name: "Warm oak colour".into(), color: [180, 120, 70], opacity: 0.8, pbr: None }.to_look();
     doc.appearances.bodies.insert("Body1".into(), look.clone());
     doc.appearances.bodies.insert("Body2".into(), look.clone());
-    doc.user_materials.push(UserMaterial { name: "Timber density".into(), density: 0.7, appearance: Some(look), physical_card: None, origin: None });
+    doc.user_materials.push(UserMaterial {
+        name: "Timber density".into(),
+        density: 0.7,
+        appearance: Some(look),
+        physical_card: None,
+        origin: None,
+        ..Default::default()
+    });
     let library = Catalog::from_document(&doc, "user.test", "Test", Provenance::default()).unwrap();
     assert_eq!(library.entries.len(), 2);
     assert!(library.entries.iter().any(|e| matches!(&e.definition,Definition::Material(m) if m.density_g_cm3==0.7)));
@@ -156,6 +163,7 @@ fn scalar_export_refuses_pbr_in_every_design_owned_appearance_location() {
                 density: 1.2,
                 appearance: Some(look.clone()),
                 physical_card: None,
+                ..Default::default()
             }),
         }
         let before = doc.clone();
@@ -241,6 +249,7 @@ fn rich() -> Catalog {
         density: 0.8,
         appearance: Some(look),
         physical_card: Some(card()),
+        ..Default::default()
     });
     Catalog::from_document(&doc, "user.test", "Original v2 fixture", Default::default()).unwrap()
 }
@@ -367,6 +376,7 @@ fn rich_export_bounds_retained_definitions_before_whole_catalog_encoding() {
             density: 0.8,
             appearance: None,
             physical_card: Some(record.clone()),
+            ..Default::default()
         });
     }
     assert!(Catalog::from_document(&doc, "user.test", "Original large fixture", Default::default()).unwrap_err().to_string().contains("4 MiB"));

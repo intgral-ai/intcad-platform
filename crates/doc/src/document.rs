@@ -11259,8 +11259,9 @@ mod materials;
 pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS};
 
 /// A physical material defined in a design (`material.create`): its name, its density and,
-/// optionally, the look it gives bodies without an appearance of their own.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// optionally, the look it gives bodies without an appearance of their own, its engineering card
+/// and the stock grade a shop buys it as. A material without a grade saves none of the grade's keys.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserMaterial {
     pub name: String,
     /// Density (g/cm³).
@@ -11273,6 +11274,71 @@ pub struct UserMaterial {
     /// Candidate engineering data; independent of assigned mass density and optics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_card: Option<crate::physical_material::ValidatedCard>,
+    /// The stock grade a shop buys it as (`6061-T6`), when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    /// Where `grade` came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade_source: Option<GradeSource>,
+    /// The grade of the grade library ([`crate::material_grades`]) the material was made from,
+    /// kept through later edits as a record of where it came from. Not [`Self::origin`], which is
+    /// the receipt of a copy from one of the user's own libraries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The only processes its library grade is made by (a laser-sintering powder: `SLS`, …), as
+    /// the grade library names them; empty when it is not tied to one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<String>,
+}
+
+/// Where a design material's grade came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradeSource {
+    /// The reviewed grade library, with its density unchanged.
+    Library,
+    /// Typed in, by a person or an agent: not reviewed.
+    User,
+}
+
+impl GradeSource {
+    /// As saved and reported: `library` or `user`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Library => "library",
+            Self::User => "user",
+        }
+    }
+}
+
+impl UserMaterial {
+    /// The design material a grade of the grade library becomes: named by its short grade, with
+    /// its density, card and processes, its grade the library's.
+    pub fn from_library(grade: &crate::material_grades::LibraryGrade) -> Self {
+        Self {
+            name: grade.grade.clone(),
+            density: grade.density_g_cm3,
+            origin: None,
+            appearance: None,
+            physical_card: grade.card.clone(),
+            grade: Some(grade.grade.clone()),
+            grade_source: Some(GradeSource::Library),
+            library: Some(grade.grade.clone()),
+            processes: grade.processes.clone(),
+        }
+    }
+
+    /// Its grade and where that came from, when it has one; a grade saved without its source is
+    /// taken as typed in.
+    pub fn graded(&self) -> Option<(&str, GradeSource)> {
+        self.grade.as_deref().map(|grade| (grade, self.grade_source.unwrap_or(GradeSource::User)))
+    }
+
+    /// The only processes its grade is made by, while that grade is the library's; empty
+    /// otherwise.
+    pub fn library_processes(&self) -> &[String] {
+        if matches!(self.graded(), Some((_, GradeSource::Library))) { &self.processes } else { &[] }
+    }
 }
 
 /// Bound design-owned definitions consistently in commands and normal file loading.

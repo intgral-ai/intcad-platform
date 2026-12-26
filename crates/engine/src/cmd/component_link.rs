@@ -11301,6 +11301,7 @@ mod tests {
                 density: 3.4,
                 appearance: None,
                 physical_card: None,
+                ..Default::default()
             });
             run(&mut edited, "material.assign", json!({"bodies": ["Block"], "material": "CustomMat"}));
             run(&mut edited, "file.save", json!({"path": part}));
@@ -11351,6 +11352,7 @@ mod tests {
             density: 3.4,
             appearance: None,
             physical_card: None,
+            ..Default::default()
         });
         run(&mut updated, "material.assign", json!({"bodies": ["Block"], "material": "CustomMat"}));
         updated.doc_mut().appearances.bodies.insert("Block".into(), solidcraft_doc::appearance::Look::custom([20, 40, 60], 1.0));

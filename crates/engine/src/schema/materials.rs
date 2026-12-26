@@ -135,6 +135,32 @@ fn pbr_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// `grade`: the stock grade a shop buys the material as, 1 to 128 characters without control
+/// characters, as `materials::typed_grade` reads it, with its messages. `null` means no grade
+/// (an edit removes it), so it isn't read as left out.
+fn grade_or_clear<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Some(None)),
+        Value::String(grade) => {
+            let grade = grade.trim();
+            if grade.is_empty() || grade.chars().count() > 128 || grade.chars().any(char::is_control) {
+                return Err(D::Error::custom(whole(
+                    "`grade` must have 1–128 characters, without control characters (a stock grade such as 6082-T6)",
+                )));
+            }
+            Ok(Some(Some(grade.to_string())))
+        }
+        _ => Err(D::Error::custom(whole("`grade` must be text (a stock grade such as 6082-T6), or null to remove it"))),
+    }
+}
+
+fn grade_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The stock grade a shop buys it as, such as `6082-T6`: 1 to 128 characters, no control characters. It is recorded as typed in (`grade_source: user`, not reviewed); to use a reviewed grade, assign it from the grade library with `material.assign`. `null`: no grade (an edit removes it).",
+        "anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]
+    })
+}
+
 /// `physical_card`: the handler checks the card itself (`ValidatedCard::from_value`), with its
 /// messages, so the contract takes any value here and describes it.
 fn card_or_clear<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
@@ -149,8 +175,8 @@ fn card_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// Define a physical material in this design: a name, a density and an optional default look
-/// and physical card. Assign it with `material.assign`. One undo step.
+/// Define a physical material in this design: a name, a density and an optional stock grade,
+/// default look and physical card. Assign it with `material.assign`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialCreateParams {
@@ -159,6 +185,9 @@ pub struct MaterialCreateParams {
     /// (letter case doesn't matter). Spaces at either end are dropped.
     pub name: String,
     pub density_g_cm3: Density,
+    #[serde(default, deserialize_with = "grade_or_clear")]
+    #[schemars(schema_with = "grade_schema")]
+    pub grade: Option<Option<String>>,
     /// The look, a library appearance by name (see `appearance.library`). Not with `color`.
     #[serde(default)]
     pub appearance: Option<String>,
@@ -178,7 +207,8 @@ pub struct MaterialCreateParams {
 }
 
 /// Change a physical material this design defines: its name (its bodies and configuration cells
-/// follow), its density, its look or its card. A key left out keeps what the material has; with
+/// follow), its density, its grade, its look or its card. A new density or grade makes a grade from
+/// the grade library the user's (`grade_source: user`). A key left out keeps what the material has; with
 /// no look key at all, the whole look is kept. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -192,6 +222,9 @@ pub struct MaterialEditParams {
     #[serde(default, deserialize_with = "some_density")]
     #[schemars(with = "Density")]
     pub density_g_cm3: Option<Density>,
+    #[serde(default, deserialize_with = "grade_or_clear")]
+    #[schemars(schema_with = "grade_schema")]
+    pub grade: Option<Option<String>>,
     /// The new look, a library appearance by name. Not with `color`.
     #[serde(default)]
     pub appearance: Option<String>,
@@ -211,12 +244,13 @@ pub struct MaterialEditParams {
     pub physical_card: Option<Value>,
 }
 
-/// Read a material, built-in or this design's: its density, default look and physical card,
-/// with the card's check and how its density compares. The design doesn't change.
+/// Read a material: a built-in one, this design's or a stock grade of the grade library, looked up
+/// in that order. Its density, default look and physical card, with the card's check and how its
+/// density compares, and its grade when it has one. The design doesn't change.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialInspectParams {
-    /// A built-in material or one this design defines.
+    /// A built-in material, one this design defines, or a grade of the grade library.
     pub material: MaterialRef,
 }
 
@@ -251,6 +285,19 @@ pub struct MaterialReply {
     /// How the card's measured density compares with the assigned one, when the card gives one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_comparison: Option<DensityComparison>,
+    /// The stock grade a shop buys it as, when it names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    /// Where `grade` came from: `library` (the reviewed grade library, density unchanged) or
+    /// `user` (typed in, not reviewed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade_source: Option<String>,
+    /// The grade library's grade it was made from, kept through later edits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The only processes its library grade is made by (`SLS`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<String>,
     /// After an edit: the bodies the material is assigned to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bodies: Option<Vec<String>>,
@@ -268,8 +315,22 @@ pub struct MaterialInspected {
     pub density_g_cm3: f64,
     /// The default look; `null` when it has none.
     pub appearance: Option<LookReply>,
-    /// Whether this design defines it (`false`: a built-in material).
+    /// Whether this design defines it (`false`: a built-in material, or a grade of the grade
+    /// library the design does not use yet).
     pub user: bool,
+    /// `library_grade` for a grade of the grade library the design does not use yet; left out
+    /// for a built-in material and for one of the design's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// A library grade's designation, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub designation: Option<String>,
+    /// A library grade's family (`metal`, `polymer`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<Value>,
+    /// A library grade's public sources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Value>,
     /// Its physical card; `null` when it has none.
     pub physical_card: Option<Value>,
     /// The card's check, when it has a card.
@@ -278,9 +339,45 @@ pub struct MaterialInspected {
     /// How the card's measured density compares with the assigned one, when the card gives one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_comparison: Option<DensityComparison>,
+    /// The stock grade a shop buys it as, when it names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<String>,
+    /// Where `grade` came from: `library` (the reviewed grade library, density unchanged) or
+    /// `user` (typed in, not reviewed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade_source: Option<String>,
+    /// The grade library's grade it was made from, kept through later edits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The only processes its library grade is made by (`SLS`, …).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<String>,
+    /// For a design material made from the grade library: that grade as the library lists it
+    /// (designation, density, family, processes and sources).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_entry: Option<LibraryGradeListed>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A stock grade of the grade library, as `material.list` and `material.inspect` list it.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct LibraryGradeListed {
+    /// Its short grade (`6061-T6`), the name a design material made from it gets.
+    pub name: String,
+    /// Always `library_grade`.
+    pub kind: String,
+    /// Density (g/cm³).
+    pub density_g_cm3: f64,
+    /// What it is, in words, and whose data it is.
+    pub designation: String,
+    /// Its family (`metal`, `polymer`, …).
+    pub family: Value,
+    /// The only processes it is made by; empty when it is not tied to one.
+    pub processes: Vec<String>,
+    /// The public sources its values were read from.
+    pub sources: Value,
 }
 
 /// A card's measured density against the material's assigned one.

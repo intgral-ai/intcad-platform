@@ -109,6 +109,7 @@ impl LibraryMaterial {
             density: self.density_g_cm3,
             appearance: self.appearance.as_ref().map(LibraryLook::to_look),
             physical_card: self.physical_card.clone(),
+            ..Default::default()
         }
     }
     fn validate(&self) -> Result<()> {

@@ -498,6 +498,7 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
             density: 1.0,
             appearance: None,
             physical_card: None,
+            ..Default::default()
         });
     }
     let before = s.doc.clone();
@@ -777,7 +778,7 @@ fn a_library_material_is_copied_with_its_receipt_and_assigned_in_one_undo_step()
     let (s, id) = (&mut shop.s, shop.steel["entry"].clone());
     let undo = s.undo.len();
     let r = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": id})).unwrap();
-    assert_eq!(r, json!({"bodies": ["Specimen"], "material": "Shop steel", "entry": id, "reused": false}));
+    assert_eq!(r, json!({"bodies": ["Specimen"], "material": "Shop steel", "created": null, "entry": id, "reused": false}));
     assert_eq!(s.undo.len(), undo + 1, "the copy and the assignment are one step");
     let copy = s.doc.user_materials[0].clone();
     let origin = copy.origin.clone().unwrap();
@@ -798,7 +799,7 @@ fn a_library_material_is_copied_with_its_receipt_and_assigned_in_one_undo_step()
 
     // An old built-in material is named; a curated card is copied with the built-in library's receipt.
     let steel = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": "solidcraft.builtin/material-steel"})).unwrap();
-    assert_eq!(steel, json!({"bodies": ["Specimen"], "material": "Steel", "entry": "solidcraft.builtin/material-steel"}));
+    assert_eq!(steel, json!({"bodies": ["Specimen"], "material": "Steel", "created": null, "entry": "solidcraft.builtin/material-steel"}));
     assert_eq!(s.doc.user_materials.len(), 1, "an old built-in material isn't copied");
     let card = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": "solidcraft.builtin/material-1-4016"})).unwrap();
     assert_eq!((card["material"].clone(), card["reused"].clone()), (json!("1.4016"), json!(false)));
