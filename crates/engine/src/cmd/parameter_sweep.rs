@@ -177,7 +177,8 @@ fn metrics(s: &mut Session) -> Result<VariantMetrics> {
         open_bodies_skipped: total["open_bodies_skipped"].as_u64().ok_or_else(invalid)?,
         unmeasured_bodies,
         volume_mm3: total["volume_mm3"].as_f64().ok_or_else(invalid)?,
-        mass_g: total["mass_g"].as_f64().ok_or_else(invalid)?,
+        // Unknown when a closed body has no material: null, never a partial sum.
+        mass_g: total["mass_g"].as_f64(),
     })
 }
 

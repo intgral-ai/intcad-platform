@@ -31,6 +31,9 @@ fn contacts() -> Value {
 fn a_box_on_its_four_corners() {
     let mut s = crate::session();
     chassis(&mut s);
+    // With a material: a body without one is warned about.
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "material.assign", json!({"bodies": bodies, "material": "Steel"}));
     let r = run(&mut s, "assembly.stability", json!({"contacts": contacts()}));
     // A uniform box's centre of mass is its centre; the margin is the half width (50, not the
     // half length 100), and the tilt about that edge is atan(50 / 25).

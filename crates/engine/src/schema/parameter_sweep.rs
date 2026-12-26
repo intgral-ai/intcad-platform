@@ -66,7 +66,8 @@ pub struct VariantMetrics {
     /// Bodies the measurement could not evaluate are not included in the totals.
     pub unmeasured_bodies: usize,
     pub volume_mm3: f64,
-    pub mass_g: f64,
+    /// `null` when a closed body has no material, so the mass is unknown.
+    pub mass_g: Option<f64>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

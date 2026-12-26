@@ -94,7 +94,9 @@ fn variants_rebuild_together_start_from_the_original_and_report_regressions() {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
     run(&mut s, "parameters.add", json!({"name": "depth", "expression": "10 mm"}));
-    run(&mut s, "solid.box", json!({"length": "span", "width": "depth", "height": 5}));
+    run(&mut s, "solid.box", json!({"length": "span", "width": "depth", "height": 5, "body_name": "Plate"}));
+    // With a material: a body without one has unknown mass.
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
     run(&mut s, "parameters.change", json!({"name": "depth", "expression": "15 mm"}));
     run(&mut s, "edit.undo", json!({}));
     let dirty = s.is_dirty();
