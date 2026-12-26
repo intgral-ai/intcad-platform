@@ -19,6 +19,7 @@ use solidcraft_doc::metadata::MAX_KEYS;
 use solidcraft_doc::{BomType, ComponentNameSplit};
 
 use super::check::whole;
+use super::mass_properties::MassStatus;
 use super::motion::require;
 use super::types::{IdOrName, present};
 
@@ -406,7 +407,8 @@ pub struct BomParams {
     /// `children` rather than as rows of their own (default false).
     #[serde(default, deserialize_with = "group_children")]
     pub group_children: Option<bool>,
-    /// Measure each part: `mass_g` on its row, and `total_mass_g` (default false).
+    /// Weigh each part: `mass_g` and `mass_status` on its row, and the totals (default true;
+    /// false lists without measuring any body).
     #[serde(default, deserialize_with = "mass")]
     pub mass: Option<bool>,
     /// Also write the bill of materials to this `.csv` or `.json` file (children as items 1.1,
@@ -536,14 +538,26 @@ pub struct Bom {
     pub rows: Vec<BomRow>,
     /// How many occurrences the rows count, children included.
     pub total_occurrences: u64,
-    /// With `mass`: what the assembly weighs, in grams; null when unknown.
+    /// With `mass`: the mass of everything listed, in grams: each top row's `mass_g` times its
+    /// count. `null` when a row's mass is unknown, never a partial sum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_mass_g: Option<Option<f64>>,
+    /// With `mass`: the part of the mass that is known: the top rows whose `mass_g` is a number,
+    /// each times its count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_mass_g: Option<f64>,
+    /// With `mass`: the items of the top rows whose mass is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_mass_rows: Option<Vec<u32>>,
     /// Whether the view's item numbers are saved.
     pub numbered: bool,
-    /// Older links whose suppressed parts may be counted until Update Links reads the source.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    /// The part numbers that name more than one thing: different parts share it, each part a row
+    /// of its own, or one part is on rows of different bill of materials types or kits (empty:
+    /// none).
+    pub conflicts: Vec<BomConflict>,
+    /// What to settle before the list goes to a shop, each problem once with the rows it concerns
+    /// (empty: none).
+    pub warnings: Vec<BomWarning>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -564,8 +578,30 @@ pub struct BomRow {
     pub count: u64,
     /// The components' names, `; ` between them.
     pub definition: String,
-    /// The physical materials of the definitions' own bodies, `; ` between them.
+    /// Its bodies' materials as assigned, `; ` between different ones (a row that stands for a
+    /// subassembly: every body in it); empty when none has one. A static material typed in for the
+    /// component is shown in their place (`static`), and changes no mass.
     pub material: String,
+    /// `EA`: each row counts pieces.
+    pub unit: String,
+    /// `buy` for a purchased part or a size of a library standard part, else `make`.
+    pub make_or_buy: MakeOrBuy,
+    /// How it is made: the part property `process`, or when that is empty a free property
+    /// `process`.
+    pub process: String,
+    /// Where a grade came from; empty, as no row names a grade yet.
+    pub grade_source: String,
+    /// `generic`, `none`, `mixed` or `not_applicable` (no closed bodies).
+    pub material_status: MaterialStatus,
+    /// The thickness of its sheet metal bodies in mm, `; ` between different ones; empty when it
+    /// has none.
+    pub thickness_mm: String,
+    /// With `mass`: how `mass_g` is known, as its least known body: `measured`, `assumed` (weighed
+    /// at the default density), `unknown`, or `not_applicable` (no closed body).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_status: Option<MassStatus>,
+    /// Its files in a release package; empty, as there is none yet.
+    pub files: Vec<String>,
     /// The part's finish: its finish property, else a free property named `finish`; empty when it
     /// has none.
     pub finish: String,
@@ -578,7 +614,9 @@ pub struct BomRow {
     /// At the top level: their free properties, by name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<BTreeMap<String, String>>,
-    /// With `mass`: what one of the row's parts weighs, in grams; null when unknown.
+    /// With `mass`: what one of the row's parts weighs, in grams: its bodies, and what is placed
+    /// inside it that the list does not show as rows beside it; null when that is unknown (a
+    /// closed body without a material) or it has no closed body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<Option<f64>>,
     /// When its definitions have a `bom_quantity`: what its placements add up to; null with
@@ -606,6 +644,107 @@ pub struct BomRow {
     /// The parts placed inside it, listed under it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<BomRow>>,
+}
+
+/// Whether a row is bought or made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MakeOrBuy {
+    Make,
+    /// Purchased, or a size of a library standard part.
+    Buy,
+}
+
+/// Whether every closed body of a row has a material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialStatus {
+    /// Every body has a material, and at least one material has no grade (no row names a grade
+    /// yet); or a static material was typed in for the part.
+    Generic,
+    /// No body has a material.
+    #[serde(rename = "none")]
+    NoMaterial,
+    /// Some bodies have a material and some do not.
+    Mixed,
+    /// The row has no closed bodies.
+    NotApplicable,
+}
+
+/// A part number that different parts share, or that one part has on rows of different bill of
+/// materials types or kits. Definitions with one part number are one part when they are
+/// placements of one definition, are linked to one design file, are one size of one standard
+/// part, or measure the same (with everything placed below them) with the same properties;
+/// otherwise each part is a row. The rows listed under other rows count too, against each other
+/// and against the top rows.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BomConflict {
+    pub part_number: String,
+    /// The items of the top rows that have it, themselves or in a row listed under them.
+    pub rows: Vec<u32>,
+    /// The items of the rows listed under those that have it, such as `2.1`; left out when there
+    /// are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<String>,
+    /// Those rows' components, by id (0: the design's own bodies).
+    pub components: Vec<u64>,
+    /// What differs between the parts, never nothing: `description`, `revision`, `material`,
+    /// `finish`, `process`, `mass`, `properties`, `contents` (the part number, description,
+    /// revision, finish, process or free properties of what is placed inside them), `geometry` or
+    /// `bom_type`, in that order. `bom_type` is here because one part number on two rows is never
+    /// silent: a part bought on one row and made on another, or kits whose parts differ in type,
+    /// are a conflict too (a kit and a part alone differ in `contents`, not type). For one part on
+    /// rows of its own, only what tells the rows apart is compared: `bom_type`, `material` (of the
+    /// bodies its kits hold, when they hold as many), `contents` and `geometry` (kits whose
+    /// contents differ in shape).
+    pub differs: Vec<String>,
+}
+
+/// What a warning is about, as a fixed word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BomWarningCode {
+    /// A part number names more than one thing (one warning per number, as in `conflicts`).
+    PartNumberConflict,
+    /// No body of the row has a material.
+    MaterialNone,
+    /// Every body has a material without a grade.
+    MaterialGeneric,
+    /// Some bodies have a material and some do not.
+    MaterialMixed,
+    /// The free property `material` names another material than its bodies have (or they have
+    /// none).
+    MaterialPropertyMismatch,
+    /// A made part without a finish.
+    FinishMissing,
+    /// A made part without a process.
+    ProcessMissing,
+    /// The part property `finish` and a free property `finish` differ; the part property counts.
+    FinishPropertyMismatch,
+    /// The part property `process` and a free property `process` differ; the part property counts.
+    ProcessPropertyMismatch,
+    /// A body has no material, so the row's mass is unknown.
+    MassUnknown,
+    /// A body has no material, so the row's mass is assumed at the default density.
+    MassAssumed,
+    /// An older link did not record its suppressed parts, so the list may count them until
+    /// Update Links reads the source again (`message` says which linked design).
+    SuppressedPartsUnrecorded,
+}
+
+/// One problem and where it is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BomWarning {
+    pub code: BomWarningCode,
+    /// The items of the top rows it concerns (a row listed under another by its top row).
+    pub rows: Vec<u32>,
+    /// Those rows' components, by id (0: the design's own bodies).
+    pub components: Vec<u64>,
+    /// The bodies concerned, by name (empty when it concerns the rows as a whole).
+    pub bodies: Vec<String>,
+    /// The problem in words, where the code alone does not say where it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 fn item_schema(_: &mut SchemaGenerator) -> Schema {

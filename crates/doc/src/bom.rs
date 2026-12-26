@@ -40,9 +40,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, Result};
 
+mod identity;
 mod numbers;
 mod quantity;
 
+pub use identity::{natural, same_measure};
 pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, put_back, record, renumbered_views};
 pub(crate) use quantity::amount_in as amount_with;
 pub use quantity::{Amount, Quantity, Uncounted, amount};
@@ -221,6 +223,9 @@ pub struct Row {
     /// Another row listed with it has the same item number.
     pub duplicate: bool,
     pub bom_type: BomType,
+    /// The definition that stands for its part: among definitions that share its part number, the
+    /// lowest it is one part with ([`identity`]); else its own lowest.
+    pub part: u64,
     /// Its first definition places others.
     pub assembly: bool,
     /// What one of its parts stands for when weighed.
@@ -457,6 +462,8 @@ pub struct Tree<'a> {
     amounts: HashMap<u64, Option<Amount>>,
     /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
     sheets: &'a crate::SurfaceSheets,
+    /// What tells definitions that share a part number apart, each worked out once ([`identity`]).
+    identity: identity::Cache<'a>,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -690,6 +697,7 @@ impl<'a> Tree<'a> {
             made_of: BTreeMap::new(),
             amounts,
             sheets: &state.surface_sheets,
+            identity: identity::Cache::default(),
         }
     }
 
@@ -722,6 +730,7 @@ impl<'a> Tree<'a> {
             locked: false,
             duplicate: false,
             bom_type: member.bom_type,
+            part: 0,
             assembly: false,
             stands_for: Holds::All,
             components: vec![0],
@@ -879,7 +888,11 @@ impl<'a> Tree<'a> {
             let Some(entry) = listing.entries.get(i) else { continue };
             let Some(part) = self.part(entry.member, group) else { continue };
             let kit = listing.kits.get(i).copied().unwrap_or_default();
-            grouped.entry(GroupKey { part, bom_type: entry.member.bom_type, kit }).or_default().push(i);
+            let class = match part {
+                Part::Number(_) => listing.same.get(&entry.member.component).copied().unwrap_or_default(),
+                Part::Definition(_) => 0,
+            };
+            grouped.entry(GroupKey { part, class, bom_type: entry.member.bom_type, kit }).or_default().push(i);
         }
         let mut rows: Vec<Row> = grouped.values().filter_map(|members| self.row(listing, paths, members, under, parents, per)).collect();
         rows.sort_by(list_order);
@@ -893,9 +906,11 @@ impl<'a> Tree<'a> {
     /// Two entries have the same kit when what they hold is the same parts (by part number, else
     /// definition), counted as the same types, each holding the same again all the way down. One
     /// pass from the last entry back: an entry's children come after it, so theirs are known first.
-    fn kits(&self, entries: &[Entry], kids: &[Vec<usize>]) -> Vec<u32> {
+    /// A part is told from another with its number by `same`, and one without a number stands for
+    /// the copies of it `same` names (Intcad #19).
+    fn kits(&self, entries: &[Entry], kids: &[Vec<usize>], same: &HashMap<u64, u64>) -> Vec<u32> {
         let mut kit_ids: HashMap<Vec<u32>, u32> = HashMap::new();
-        let mut placed_ids: HashMap<(Option<Part<'a>>, BomType, u32), u32> = HashMap::new();
+        let mut placed_ids: HashMap<(Option<Part<'a>>, u64, BomType, u32), u32> = HashMap::new();
         // Each entry as a child reads: its part, its type and its own kit.
         let mut placed = vec![0u32; entries.len()];
         let mut kits = vec![0u32; entries.len()];
@@ -911,7 +926,11 @@ impl<'a> Tree<'a> {
             let next = kit_ids.len() as u32;
             let kit = *kit_ids.entry(held).or_insert(next);
             let next = placed_ids.len() as u32;
-            let key = (self.part(entry.member, Group::PartNumber), entry.member.bom_type, kit);
+            let class = same.get(&entry.member.component).copied().unwrap_or_default();
+            let key = match self.part(entry.member, Group::PartNumber) {
+                Some(Part::Definition(_)) if class != 0 => (Some(Part::Definition(class)), 0, entry.member.bom_type, kit),
+                part => (part, class, entry.member.bom_type, kit),
+            };
             if let (Some(k), Some(p)) = (kits.get_mut(i), placed.get_mut(i)) {
                 *k = kit;
                 *p = *placed_ids.entry(key).or_insert(next);
@@ -956,6 +975,7 @@ impl<'a> Tree<'a> {
             locked: false,
             duplicate: false,
             bom_type: member.bom_type,
+            part: listing.same.get(&member.component).copied().unwrap_or(member.component),
             assembly: self.children.get(&member.component).is_some_and(|placed| !placed.is_empty()),
             stands_for: first.holds,
             // Filled in by `name_materials`, which reads each definition once.
@@ -1160,9 +1180,14 @@ impl<'a> Tree<'a> {
     /// body does not have, come off it, as the physical properties take them off; holes that
     /// can't be worked out leave the mass unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
+        self.volume_of(body).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+    }
+
+    /// The volume one body is weighed by (mm³), as `measure` says; `None` when it isn't known.
+    pub fn volume_of(&self, body: &ModelBody) -> Option<f64> {
         // A body left out of the mass (`body.mass`) weighs nothing, as far as is known.
         if !self.doc.adds_mass(&body.name) {
-            return Some((0.0, 1));
+            return Some(0.0);
         }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
         let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
@@ -1170,20 +1195,19 @@ impl<'a> Tree<'a> {
             None => 0.0,
         };
         // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0)
     }
 }
 
 /// The order a level lists its rows in until it is numbered: by part number; rows without one
 /// after them, by name; one part's rows by type.
 fn list_order(a: &Row, b: &Row) -> Ordering {
-    (a.part_number.is_empty(), &a.part_number, &a.names, &a.components, a.bom_type).cmp(&(
-        b.part_number.is_empty(),
-        &b.part_number,
-        &b.names,
-        &b.components,
-        b.bom_type,
-    ))
+    // Part numbers with their digits read as numbers (PN-2 before PN-10, Intcad #23).
+    a.part_number
+        .is_empty()
+        .cmp(&b.part_number.is_empty())
+        .then_with(|| natural(&a.part_number, &b.part_number))
+        .then_with(|| (&a.names, &a.components, a.bom_type).cmp(&(&b.names, &b.components, b.bom_type)))
 }
 
 /// What a row gathers by: a part number, borrowed from its definition, or the definition.
@@ -1199,6 +1223,9 @@ enum Part<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct GroupKey<'a> {
     part: Part<'a>,
+    /// Among definitions that share a part number, the one that stands for this part
+    /// ([`identity`]); 0 where the number names one definition.
+    class: u64,
     bom_type: BomType,
     kit: u32,
 }
@@ -1209,6 +1236,8 @@ struct Listing {
     /// What each entry holds: the entries listed as its children.
     kids: Vec<Vec<usize>>,
     kits: Vec<u32>,
+    /// The definitions that share a part number, each with the one that stands for its part.
+    same: HashMap<u64, u64>,
 }
 
 /// How a walk lists what it passes.
@@ -1394,8 +1423,16 @@ pub fn list_with(tree: &mut Tree, request: &Request, members: bool) -> Result<Bo
             of.push(i);
         }
     }
-    let kits = tree.kits(&entries, &kids);
-    let listing = Listing { entries, kids, kits };
+    let mut same = tree.identify(&entries);
+    let mut kits = tree.kits(&entries, &kids, &same);
+    // Copies of one kit are one row: where rows of one part differ only in what they hold, the
+    // parts without a part number they hold are compared too.
+    let loose = tree.loose(&entries, &kids, &kits, &same);
+    if !loose.is_empty() {
+        same.extend(tree.classes(loose).into_iter().filter(|(id, first)| id != first));
+        kits = tree.kits(&entries, &kids, &same);
+    }
+    let listing = Listing { entries, kids, kits, same };
     let top: Vec<usize> = listing.entries.iter().enumerate().filter(|(_, e)| e.kit.is_none()).map(|(i, _)| i).collect();
     // What a folded part holds is gathered by part number in any list; all levels gathers every
     // level as it gathers the first.

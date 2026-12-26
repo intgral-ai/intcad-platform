@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
-use solidcraft_doc::bom::{self, Bom, Group, ItemNumbers, MAX_ITEM, Mass, Numbering, Order, Quantity, Request, Row, Tree, Uncounted, View};
+use solidcraft_doc::bom::{self, Bom, Group, ItemNumbers, MAX_ITEM, Numbering, Order, Quantity, Request, Row, Tree, Uncounted, View};
 use solidcraft_doc::metadata::{
     BOM_KEYS, BOM_QUANTITY, DESCRIPTION, MATERIAL, MAX_KEYS, Owner, PART_NUMBER, PART_ONLY, REVISION, check_text, key_list,
 };
@@ -23,11 +23,14 @@ use solidcraft_doc::{BomType, ComponentNameSplit};
 use super::CommandSpec;
 use crate::params::{bad, str_};
 use crate::schema::bom::{
-    BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult, OccurrenceBomTypeParams,
-    OccurrenceBomTypeResult,
+    BomParams, BomWarning, BomWarningCode, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult,
+    OccurrenceBomTypeParams, OccurrenceBomTypeResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
+
+#[path = "bom_shop.rs"]
+mod shop;
 
 const BOM_CONTRACT: TypedContract<BomParams> = TypedContract::new();
 const OCCURRENCE_BOM_TYPE_CONTRACT: TypedContract<OccurrenceBomTypeParams> = TypedContract::new();
@@ -93,26 +96,40 @@ pub static COMMANDS: &[CommandSpec] = &[
          no bodies and a suppressed feature of its own, listed as placed; by default it counts nowhere); group_by?: [\"part_number\"] \
          (default; components without a part number get a row per definition) | [\"definition\"]; group_children?: true (a component \
          with a part number is one row, the parts placed inside it listed under it as children: [{item, part_number, description, \
-         revision, each, count, definition, material, mass_g?}], not as rows of their own); mass?: true (measures each part: \
-         mass_g, what one of the row's parts weighs in grams with what is placed inside it, except what the list shows as rows of \
-         their own beside it (in parts only a part's contents are rows of their own, but not a folded part's or a purchased one's, \
-         and of an inseparable one's only its purchased parts are), so the rows add up to the assembly; a reference placement \
-         adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); path?: write \
-         a .csv (columns item, part_number, description, revision, count, definition, material, quantity, finish, and mass_g with mass) or .json file (children as \
-         items 1.1, 1.2…); format?: csv|json (default from the path). Each placement counts as \
+         revision, each, count, definition, unit, make_or_buy, material, mass_g?…}], not as rows of their own); mass?: false (default \
+         true: weighs each part: mass_g, what one of the row's parts weighs in grams with what is placed inside it, except what \
+         the list shows as rows of their own beside it (in parts only a part's contents are rows of their own, but not a folded \
+         part's or a purchased one's, and of an inseparable one's only its purchased parts are); a reference placement adds \
+         nothing; null when a closed body in it has no material or can't be measured, or nothing in it has a closed body, as \
+         mass_status says: measured|assumed|unknown|not_applicable; false measures no body); path?: write \
+         a .csv (after a UTF-8 byte order mark, columns item, part_number, description, revision, count, definition, unit, \
+         make_or_buy, process, material, grade_source, material_status, thickness_mm, finish, mass_g, mass_status, bom_type, \
+         conflict (the other lines with its part number, when parts share it), files, then prop:<name> per free property and \
+         quantity when a row has one; a field that starts like a formula is written after a ') or .json file (children as \
+         items 1.1, 1.2…); format?: csv|json (default from the path). Nothing is written once a watched list is cancelled. Each placement counts as \
          its occurrence's bom_type, else its component's: phantom has no row (what it holds counts here; its own bodies, \
          if it has any, are a row of their own), reference counts nowhere, purchased and inseparable are one row (in flat, an inseparable one's purchased parts are listed too, under it with group_children and a part number); placements \
          of one component that count as different types are different rows → rows: [{item, part_number, description, revision, \
-         bom_type, count, definition, finish (the part's finish property, else a free property named finish), material (the physical materials of the definitions' own bodies, \"; \" between them; a \
-         row that weighs what is placed inside it shows the one material all of that shares, else \"\"), mass_g?, quantity? \
+         bom_type, count, definition, unit (EA), make_or_buy (buy: purchased or a library standard part; else make), process and \
+         finish (the part property, else a free property of that name), material (the materials assigned to the closed bodies it \
+         stands for, \"; \" between different ones; \"\" when none has one), grade_source, material_status \
+         (generic|none|mixed|not_applicable), thickness_mm (its sheet metal bodies'), mass_g?, mass_status?, files, quantity? \
          (when its definitions have a bom_quantity: what its placements add up to, a number with quantity_unit pieces or mm, a \
          placement without one counting 1 piece; null with quantity_unknown mixed (pieces and a length) or invalid (a quantity \
          that no longer evaluates)), components, \
          properties, children?, static? ([\"material\"]: a value typed in for the component, shown in place of the worked-out \
-         one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
-         what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
-         (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
-         counted until Update Links reads them). In a numbered view each level is listed by item number \
+         one)}] sorted by part number (digits read as numbers: PN-2 before PN-10), total_occurrences (children included), \
+         total_mass_g (with mass: each top row's mass_g times its count; null when a row's mass is unknown, never a partial sum), \
+         known_mass_g, unknown_mass_rows: [items], numbered (the view's item numbers are saved: assembly.bom.renumber), \
+         conflicts: [{part_number, rows: [items], children?: [\"2.1\"], components, differs: [description|revision|material| \
+         finish|process|mass|properties|contents|geometry|bom_type]}] (a part number names one part: definitions that share one \
+         are one row only when they are one part, which is one definition, one linked design file, one size of a standard part, or \
+         the same measure and properties; else a row each and a conflict saying what differs, as one part on rows of different \
+         types or kits), warnings: [{code, rows, components, bodies, message?}] (what to settle before the list goes to a shop, \
+         each problem once: part_number_conflict, material_none|generic|mixed, material_property_mismatch, finish_missing, \
+         process_missing, finish_property_mismatch, process_property_mismatch, mass_unknown, mass_assumed, \
+         suppressed_parts_unrecorded: an older link whose suppressed parts may be counted until Update Links reads it). In a \
+         numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
         ),
@@ -388,7 +405,11 @@ fn request(s: &Session, p: &Value, cmd: &str) -> Result<Request> {
         view,
         group,
         fold: flag("group_children")?,
-        mass: flag("mass")?,
+        // Weighed unless asked not to be (as before the list had the option, Intcad #22).
+        mass: match p.get("mass") {
+            None | Some(Value::Null) => true,
+            _ => flag("mass")?,
+        },
         purchased_contents: flag("show_purchased_contents")?,
         suppressed_parts: flag("show_suppressed_parts")?,
     })
@@ -398,23 +419,15 @@ fn group_key(g: &str, cmd: &str) -> Result<Group> {
     Group::parse(g).ok_or_else(|| bad(cmd, format!("can't group by `{g}` (part_number or definition)")))
 }
 
-/// A mass as `assembly.bom` gives it: grams, or null when it isn't known.
-fn grams(mass: Mass) -> Value {
-    match mass {
-        Mass::Grams(grams) => json!(grams),
-        Mass::NotAsked | Mass::Unknown(_) => Value::Null,
-    }
-}
-
 /// The rows as `assembly.bom` gives them. In all levels they come one after another, each followed
 /// by the rows under it (items 1, 1.1, 1.1.1), as the CSV lists them: nested, 64 levels would be
 /// two containers a level, deeper than JSON readers take (serde_json stops at 128). Otherwise a
 /// row's children (a folded part's contents, one level) are listed in it.
-fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
+fn rows_json(list: &Bom, shop: &shop::Shop, view: View, mass: bool) -> Vec<Value> {
     if view == View::AllLevels {
-        list.rows_deep().iter().map(|(item, row)| row_json(row, item, mass, list.numbered, false)).collect()
+        list.rows_deep().iter().map(|(item, row)| row_json(row, shop, item, mass, list.numbered, false)).collect()
     } else {
-        list.rows.iter().map(|row| row_json(row, &[row.item], mass, list.numbered, true)).collect()
+        list.rows.iter().map(|row| row_json(row, shop, &[row.item], mass, list.numbered, true)).collect()
     }
 }
 
@@ -422,10 +435,22 @@ fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
 /// `nested`. A row listed under another reads its item as "2.1" and gives `each`, and leaves out
 /// its components and properties (the output #1888 set). Its numbering flags are given when true;
 /// provisional only in a `numbered` view (in one never numbered every number is).
-fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -> Value {
+/// With them go the row's shop columns (`shop`, Intcad #22): unit, make_or_buy, process, material
+/// (its bodies' as assigned, or the static one), grade_source, material_status, thickness_mm,
+/// files, and with `mass` its mass_g and mass_status.
+fn row_json(row: &Row, shop: &shop::Shop, item: &[u32], mass: bool, numbered: bool, nested: bool) -> Value {
     let mut v = json!({"part_number": row.part_number, "description": row.description, "revision": row.revision,
         "bom_type": row.bom_type.as_str(), "count": row.count, "definition": row.names.join("; "), "material": row.materials.join("; "),
-        "finish": row.finish});
+        "finish": row.finish, "unit": shop::UNIT, "grade_source": "", "files": []});
+    let columns = shop.of(row);
+    if let Some(c) = columns {
+        v["make_or_buy"] = json!(c.make_or_buy);
+        v["process"] = json!(c.process);
+        v["material"] = json!(c.material);
+        v["material_status"] = json!(c.material_status);
+        v["thickness_mm"] = json!(c.thickness_mm);
+        v["finish"] = json!(c.finish);
+    }
     if item.len() <= 1 {
         v["item"] = json!(row.item);
         v["components"] = json!(row.components);
@@ -434,8 +459,9 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
         v["item"] = json!(bom::item_text(item));
         v["each"] = json!(row.each);
     }
-    if mass {
-        v["mass_g"] = grams(row.mass);
+    if mass && let Some(c) = columns {
+        v["mass_g"] = json!(c.mass_g);
+        v["mass_status"] = json!(c.mass_status);
     }
     match row.quantity {
         Quantity::Count => {}
@@ -467,54 +493,32 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
                 if let Some(last) = under.last_mut() {
                     *last = c.item;
                 }
-                row_json(c, &under, mass, numbered, true)
+                row_json(c, shop, &under, mass, numbered, true)
             })
             .collect();
     }
     v
 }
 
-/// The bill of materials as CSV: fixed columns, every field quoted, and a field a spreadsheet
-/// would run as a formula written as text; each row followed by the rows listed under it. A column
-/// added later goes at the end, so the others keep their places. With `mass`, `mass_g` ends each
-/// row: the row's mass in grams in the text JSON writes, empty where JSON has null.
-fn csv(list: &Bom, mass: bool) -> String {
-    let quote = solidcraft_doc::csv::quoted;
-    let mut out = ["item", "part_number", "description", "revision", "count", "definition", "material", "quantity", "finish"].map(quote).join(",");
-    if mass {
-        out.push(',');
-        out.push_str(&quote("mass_g"));
-    }
-    out.push('\n');
-    for (item, r) in list.rows_deep() {
-        let (item, count, definition, material) = (bom::item_text(&item), r.count.to_string(), r.names.join("; "), r.materials.join("; "));
-        let quantity = match r.quantity {
-            Quantity::Pieces(n) => n.to_string(),
-            Quantity::Length(mm) => format!("{mm} mm"),
-            Quantity::Count | Quantity::Unknown(_) => String::new(),
-        };
-        let fields: [&str; 9] = [&item, &r.part_number, &r.description, &r.revision, &count, &definition, &material, &quantity, &r.finish];
-        out.push_str(&fields.map(quote).join(","));
-        if mass {
-            // The text JSON writes for the same mass (`1290.0`, `1.29e-9`), so both files agree.
-            let text = match grams(r.mass) {
-                number @ Value::Number(_) => serde_json::to_string(&number).unwrap_or_default(),
-                _ => String::new(),
-            };
-            out.push(',');
-            out.push_str(&quote(&text));
-        }
-        out.push('\n');
-    }
-    out
+/// The view `request` lists as `assembly.bom` gives it: the list, what a shop needs of its rows
+/// and its rows as JSON.
+fn view(s: &Session, request: &Request, cmd: &str) -> Result<(Bom, shop::Shop, Vec<Value>)> {
+    let state = s.model.state();
+    let mut tree = Tree::new(&s.doc, &state);
+    // The rows' own masses are the shop columns' (a body without a material has none); the list
+    // itself weighs nothing.
+    let list = bom::list(&mut tree, &Request { mass: false, ..*request }).map_err(|e| bad(cmd, e.to_string()))?;
+    shop::stopped(cmd)?;
+    let shop = shop::read(s, &mut tree, &list, request.mass, cmd)?;
+    let rows = rows_json(&list, &shop, request.view, request.mass);
+    Ok((list, shop, rows))
 }
 
 fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.bom";
     let request = request(s, p, cmd)?;
-    let state = s.model.state();
-    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
-    let rows = rows_json(&list, request.view, request.mass);
+    shop::stopped(cmd)?;
+    let (list, mut shop, rows) = view(s, &request, cmd)?;
     let mut out = Map::new();
     out.insert("component".into(), json!(request.source));
     out.insert("levels".into(), json!(request.view.as_str()));
@@ -526,20 +530,23 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
         // Only warn for linked parts in this view. A list of another component may have none.
         let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
-        let mut warnings = Vec::new();
         for component in &s.doc.components {
             let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
             if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
-                warnings.push(format!(
-                    "Suppressed parts were not recorded for the linked design `{}`. This list may count them. Run Update Links to read the design again.",
-                    component.name
-                ));
+                shop.warnings.push(BomWarning {
+                    code: BomWarningCode::SuppressedPartsUnrecorded,
+                    rows: Vec::new(),
+                    components: vec![component.id],
+                    bodies: Vec::new(),
+                    message: Some(format!(
+                        "Suppressed parts were not recorded for the linked design `{}`. This list may count them. Run Update Links to read the design again.",
+                        component.name
+                    )),
+                });
             }
         }
-        if !warnings.is_empty() {
-            out.insert("warnings".into(), json!(warnings));
-        }
     }
+    let total_mass_g = shop.total_mass_g();
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
             Some(f) => f,
@@ -548,16 +555,21 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
         };
         let text = match format.as_str() {
-            "csv" => csv(&list, request.mass),
+            "csv" => shop::csv(&rows, &shop.conflicts),
             "json" => {
-                let mut file = json!({"rows": rows, "total_occurrences": list.total.occurrences});
+                let mut file =
+                    json!({"rows": rows, "total_occurrences": list.total.occurrences, "conflicts": shop.conflicts, "warnings": shop.warnings});
                 if request.mass {
-                    file["total_mass_g"] = grams(list.total.mass);
+                    file["total_mass_g"] = json!(total_mass_g);
+                    file["known_mass_g"] = json!(shop.known_mass_g);
+                    file["unknown_mass_rows"] = json!(shop.unknown_mass_rows);
                 }
                 serde_json::to_string_pretty(&file).map_err(|e| bad(cmd, e.to_string()))?
             }
             other => return Err(bad(cmd, format!("unknown format `{other}` (csv or json)"))),
         };
+        // Nothing is written once the list is no longer wanted.
+        shop::stopped(cmd)?;
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         out.insert("path".into(), json!(path));
         out.insert("format".into(), json!(format));
@@ -565,9 +577,13 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("rows".into(), Value::Array(rows));
     out.insert("total_occurrences".into(), json!(list.total.occurrences));
     if request.mass {
-        out.insert("total_mass_g".into(), grams(list.total.mass));
+        out.insert("total_mass_g".into(), json!(total_mass_g));
+        out.insert("known_mass_g".into(), json!(shop.known_mass_g));
+        out.insert("unknown_mass_rows".into(), json!(shop.unknown_mass_rows));
     }
     out.insert("numbered".into(), json!(list.numbered));
+    out.insert("conflicts".into(), json!(shop.conflicts));
+    out.insert("warnings".into(), json!(shop.warnings));
     Ok(Value::Object(out))
 }
 
@@ -625,9 +641,9 @@ pub(super) fn renumber_view(s: &mut Session, request: &Request, how: Numbering, 
         // Numbered on purpose: a drawing step's undo puts it back, even to no numbers at all.
         s.numbered_views.push((request.source, request.view));
     }
-    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let (list, _, rows) = view(s, &request, cmd)?;
     let reply = json!({"component": request.source, "levels": request.view.as_str(), "numbered": list.numbered,
-        "rows": rows_json(&list, request.view, false), "total_occurrences": list.total.occurrences});
+        "rows": rows, "total_occurrences": list.total.occurrences});
     Ok((reply, list))
 }
 
