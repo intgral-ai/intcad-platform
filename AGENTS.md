@@ -20,17 +20,17 @@ release or a grant of rights to redistribute assets.
   [documentation source index](https://github.com/intgral-ai/intcad-doc/blob/main/docs/index.md)
   with authorized access, or open `docs/index.md` from the root of your Docs
   checkout. Follow its relative links to the current topic. Read the
-  [repository workflow](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/)
+  [repository workflow](https://intcad-doc-wiki-wiki.up.railway.app/system/repository-workflow/)
   at `docs/system/repository-workflow.md` in that checkout. Read any relevant
   proposal or documentation PR. For documentation routing, follow the
-  [documentation lifecycle and publication rules](https://intcad-doc-wiki-staging.up.railway.app/system/repository-workflow/#documentation-lifecycle-and-publication).
+  [documentation lifecycle and publication rules](https://intcad-doc-wiki-wiki.up.railway.app/system/repository-workflow/#documentation-lifecycle-and-publication).
   A proposal is not implementation evidence.
 - Before writing or reviewing maintained technical documentation, read the
   [documentation maintenance standard](https://github.com/intgral-ai/intcad-doc/blob/main/docs/system/repository-workflow.md#documentation-navigability-standard).
   In the handoff, name the sections reviewed and evidence checked, and report
   any gaps. If you cannot read the standard, say so; do not claim compliance.
 - In the private handoff, record the Docs source commit and the head SHA of
-  any Docs PR you reviewed. If you cite the [hosted Wiki](https://intcad-doc-wiki-staging.up.railway.app/),
+  any Docs PR you reviewed. If you cite the [hosted Wiki](https://intcad-doc-wiki-wiki.up.railway.app/),
   separately record the revision you read from `/revision.txt` after sign-in.
   Neither identifies the public Platform commit you tested. If a required
   source, PR, topic, or hosted revision is unavailable, report the gap and
