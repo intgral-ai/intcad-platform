@@ -1,5 +1,6 @@
 //! STEP files written by other CAD systems: Y up (`up`) and the names of the bodies (`names`)
-//! on `file.insert_step` and `doc.open`.
+//! on `file.insert_step` and `doc.open`, and what the reply says of the parts that did not come
+//! in whole (`warnings`, `issues`, `counts`).
 
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
@@ -331,4 +332,310 @@ fn step_replies_name_a_y_up_exporter() -> std::result::Result<(), Box<dyn std::e
     assert_eq!(reply.get("exporter_up").and_then(Value::as_str), Some("y"), "{reply}");
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+/// A TEST-ONLY STEP file written entity by entity, in millimetres, every number exact: products
+/// with their solids, and the placements of products in one another.
+#[derive(Default)]
+pub(super) struct StepWriter {
+    entities: Vec<String>,
+}
+
+/// How a product is placed in its parent.
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    /// An AXIS2_PLACEMENT_3D: its origin, z axis and x axis.
+    Frame([f64; 3], [f64; 3], [f64; 3]),
+    /// A CARTESIAN_TRANSFORMATION_OPERATOR_3D: the images of x, y and z, the origin and the scale.
+    Operator([f64; 3], [f64; 3], [f64; 3], [f64; 3], f64),
+}
+
+impl Place {
+    /// Moved to `origin`, its axes kept.
+    pub(super) fn at(origin: [f64; 3]) -> Place {
+        Place::Frame(origin, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+    }
+}
+
+impl StepWriter {
+    /// Add an entity; returns its id.
+    fn add(&mut self, entity: impl AsRef<str>) -> u64 {
+        self.entities.push(entity.as_ref().to_string());
+        self.entities.len() as u64
+    }
+
+    fn point(&mut self, p: [f64; 3]) -> u64 {
+        self.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]))
+    }
+
+    fn direction(&mut self, d: [f64; 3]) -> u64 {
+        self.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]))
+    }
+
+    /// A box from the origin to `size`, its edges on lines of unit speed: its CLOSED_SHELL.
+    /// `odd_top`: its top face lies on a CURVE_BOUNDED_SURFACE, which the reader does not read,
+    /// so the box comes in as surfaces with that face left out.
+    pub(super) fn box_shell(&mut self, size: [f64; 3], odd_top: bool) -> u64 {
+        let [a, b, c] = size;
+        let corners = [[0.0, 0.0, 0.0], [a, 0.0, 0.0], [a, b, 0.0], [0.0, b, 0.0], [0.0, 0.0, c], [a, 0.0, c], [a, b, c], [0.0, b, c]];
+        let points: Vec<u64> = corners.iter().map(|p| self.point(*p)).collect();
+        let vertices: Vec<u64> = points.iter().map(|p| self.add(format!("VERTEX_POINT('',#{p})"))).collect();
+        let ends = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)];
+        let mut edges = Vec::new();
+        for (p, q) in ends {
+            let d: [f64; 3] = std::array::from_fn(|i| corners[q][i] - corners[p][i]);
+            let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let dir = self.direction(d.map(|x| x / length));
+            let vector = self.add(format!("VECTOR('',#{dir},1.0)"));
+            let line = self.add(format!("LINE('',#{},#{vector})", points[p]));
+            edges.push(self.add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[p], vertices[q])));
+        }
+        // Each face's loop, counter-clockwise seen from outside: (edge, along it?), and its plane.
+        let faces: [(&[(usize, bool)], [f64; 3], [f64; 3]); 6] = [
+            (&[(3, false), (2, false), (1, false), (0, false)], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            (&[(4, true), (5, true), (6, true), (7, true)], [0.0, 0.0, c], [0.0, 0.0, 1.0]),
+            (&[(0, true), (9, true), (4, false), (8, false)], [0.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+            (&[(1, true), (10, true), (5, false), (9, false)], [a, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (&[(2, true), (11, true), (6, false), (10, false)], [a, b, 0.0], [0.0, 1.0, 0.0]),
+            (&[(3, true), (8, true), (7, false), (11, false)], [0.0, b, 0.0], [-1.0, 0.0, 0.0]),
+        ];
+        let mut ids = Vec::new();
+        for (f, (uses, origin, normal)) in faces.iter().enumerate() {
+            let uses: Vec<String> = uses
+                .iter()
+                .map(|(e, along)| format!("#{}", self.add(format!("ORIENTED_EDGE('',*,*,#{},{})", edges[*e], if *along { ".T." } else { ".F." }))))
+                .collect();
+            let lp = self.add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+            let bound = self.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+            let (o, n) = (self.point(*origin), self.direction(*normal));
+            let frame = self.add(format!("AXIS2_PLACEMENT_3D('',#{o},#{n},$)"));
+            let mut surface = self.add(format!("PLANE('',#{frame})"));
+            if odd_top && f == 1 {
+                surface = self.add(format!("CURVE_BOUNDED_SURFACE('',#{surface},(),.F.)"));
+            }
+            ids.push(format!("#{}", self.add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"))));
+        }
+        self.add(format!("CLOSED_SHELL('',({}))", ids.join(",")))
+    }
+
+    /// A ball of radius 5 about the origin bounded by one meridian edge used both ways, its
+    /// north pole vertex `lift` mm above the pole: lifted 2 mm, that vertex lies 2 mm off its
+    /// edge's curve and the reader refuses the solid. Its CLOSED_SHELL.
+    pub(super) fn ball_shell(&mut self, lift: f64) -> u64 {
+        let centre = self.point([0.0; 3]);
+        let (z, x, y) = (self.direction([0.0, 0.0, 1.0]), self.direction([1.0, 0.0, 0.0]), self.direction([0.0, 1.0, 0.0]));
+        let frame = self.add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{z},#{x})"));
+        let sphere = self.add(format!("SPHERICAL_SURFACE('',#{frame},5.0)"));
+        let north = self.point([0.0, 0.0, 5.0 + lift]);
+        let north = self.add(format!("VERTEX_POINT('',#{north})"));
+        let south = self.point([0.0, 0.0, -5.0]);
+        let south = self.add(format!("VERTEX_POINT('',#{south})"));
+        let meridian = self.add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{y},#{x})"));
+        let circle = self.add(format!("CIRCLE('',#{meridian},5.0)"));
+        let edge = self.add(format!("EDGE_CURVE('',#{north},#{south},#{circle},.T.)"));
+        let down = self.add(format!("ORIENTED_EDGE('',*,*,#{edge},.T.)"));
+        let up = self.add(format!("ORIENTED_EDGE('',*,*,#{edge},.F.)"));
+        let lp = self.add(format!("EDGE_LOOP('',(#{down},#{up}))"));
+        let bound = self.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let face = self.add(format!("ADVANCED_FACE('',(#{bound}),#{sphere},.T.)"));
+        self.add(format!("CLOSED_SHELL('',(#{face}))"))
+    }
+
+    /// The STEP text of an assembly of `products`, each `(name, the shell of its solid 'Body1')`
+    /// (product 0 the root), placed by `places`, each `(parent, child, how)`: an occurrence named
+    /// `<child>:<n>`. Returns the text and each product's solid.
+    pub(super) fn assembly(mut self, products: &[(&str, Option<u64>)], places: &[(usize, usize, Place)]) -> (String, Vec<Option<u64>>) {
+        let mm = self.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let rad = self.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+        let tolerance = self.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#{mm},'','')"));
+        let context = self.add(format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{tolerance}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad}))REPRESENTATION_CONTEXT('',''))"
+        ));
+        let app = self.add("APPLICATION_CONTEXT('')");
+        let pdc = self.add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"));
+        let pc = self.add(format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
+        // Each product's definition, its representation (written once its items are known), the
+        // frame its children's placements map from, and its items.
+        let mut defs: Vec<(u64, u64, u64, Vec<u64>)> = Vec::new();
+        let mut solids = Vec::new();
+        for (name, shell) in products {
+            let product = self.add(format!("PRODUCT('{name}','{name}','',(#{pc}))"));
+            let pdf = self.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+            let pd = self.add(format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
+            let pds = self.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+            let rep = self.add("");
+            self.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+            let origin = self.point([0.0; 3]);
+            let frame = self.add(format!("AXIS2_PLACEMENT_3D('',#{origin},$,$)"));
+            let solid = shell.map(|s| self.add(format!("MANIFOLD_SOLID_BREP('Body1',#{s})")));
+            solids.push(solid);
+            defs.push((pd, rep, frame, std::iter::once(frame).chain(solid).collect()));
+        }
+        let mut count = vec![0usize; products.len()];
+        for (n, &(parent, child, place)) in places.iter().enumerate() {
+            count[child] += 1;
+            let op = match place {
+                Place::Frame(o, z, x) => {
+                    let (o, z, x) = (self.point(o), self.direction(z), self.direction(x));
+                    let item = self.add(format!("AXIS2_PLACEMENT_3D('',#{o},#{z},#{x})"));
+                    defs[parent].3.push(item);
+                    self.add(format!("ITEM_DEFINED_TRANSFORMATION('','',#{},#{item})", defs[child].2))
+                }
+                Place::Operator(x, y, z, o, scale) => {
+                    let (x, y, z, o) = (self.direction(x), self.direction(y), self.direction(z), self.point(o));
+                    self.add(format!("CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#{x},#{y},#{o},{scale:?},#{z})"))
+                }
+            };
+            let instance = format!("{}:{}", products[child].0, count[child]);
+            let nauo = self.add(format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{n}','{instance}','',#{},#{},$)", defs[parent].0, defs[child].0));
+            let pds = self.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{nauo})"));
+            let relation = self.add(format!(
+                "(REPRESENTATION_RELATIONSHIP('','',#{},#{})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{op})SHAPE_REPRESENTATION_RELATIONSHIP())",
+                defs[child].1,
+                defs[parent].1
+            ));
+            self.add(format!("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{pds})"));
+        }
+        for (_, rep, _, items) in &defs {
+            let items: Vec<String> = items.iter().map(|i| format!("#{i}")).collect();
+            self.entities[*rep as usize - 1] = format!("SHAPE_REPRESENTATION('',({}),#{context})", items.join(","));
+        }
+        let data: String = self.entities.iter().enumerate().map(|(i, e)| format!("#{}={e};\n", i + 1)).collect();
+        let text = format!(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','',(''),(''),'','hand','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        (text, solids)
+    }
+}
+
+/// `text` written as `<name>.step` in a fresh temp directory for `tag`: its path.
+pub(super) fn write_step(tag: &str, name: &str, text: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("intcad-step-reply-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.step"));
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+/// 'Asm' holding GoodPart (a 10 × 20 × 30 box) and the parts `bad`, each `(name, instances)`,
+/// placed 20 mm apart along X: a bad part's solid is the ball of [`StepWriter::ball_shell`] with
+/// its pole vertex lifted 2 mm, which the reader refuses (the bad parts share that ball, so they
+/// are refused for the same reason). Every solid is named 'Body1'. The file's path, and each
+/// product's solid (Asm's none, then GoodPart's and the bad parts').
+fn body1_parts(tag: &str, bad: &[(&str, usize)]) -> (String, Vec<Option<u64>>) {
+    let mut w = StepWriter::default();
+    let (good, ball) = (w.box_shell([10.0, 20.0, 30.0], false), w.ball_shell(2.0));
+    let mut products = vec![("Asm", None), ("GoodPart", Some(good))];
+    let mut places = vec![(0, 1, Place::at([0.0; 3]))];
+    for &(name, instances) in bad {
+        products.push((name, Some(ball)));
+        for _ in 0..instances {
+            places.push((0, products.len() - 1, Place::at([20.0 * places.len() as f64, 0.0, 0.0])));
+        }
+    }
+    let (text, solids) = w.assembly(&products, &places);
+    (write_step(tag, "parts", &text), solids)
+}
+
+/// The reply's warnings.
+fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {r}")).iter().filter_map(|w| w.as_str().map(str::to_string)).collect()
+}
+
+/// The reply's warnings that say a part did not come in.
+fn not_imported(r: &Value) -> Vec<String> {
+    warnings(r).into_iter().filter(|w| w.contains("not imported")).collect()
+}
+
+/// `file.insert_step` names a solid it could not bring in by its part, with the solid's own name
+/// and its STEP id: every part's solid here is 'Body1', which alone does not say which part is
+/// missing.
+#[test]
+fn insert_step_names_a_refused_solid_by_its_part() {
+    let (path, solids) = body1_parts("named", &[("BadPart", 1)]);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(body_names(&s), ["GoodPart"], "{r}");
+    let refused = not_imported(&r);
+    assert_eq!(refused.len(), 1, "{r}");
+    let named = format!("part 'BadPart' (solid 'Body1', #{})", solids[2].unwrap());
+    assert!(refused[0].contains(&named), "{named} in {r}");
+}
+
+/// Two parts refused for the same reason, both solids 'Body1', are two warnings, one per part,
+/// not one line "(×2)" naming the first; one part placed twice is still one warning, "(×2)".
+#[test]
+fn insert_step_keeps_the_warnings_of_different_parts_apart() {
+    let (path, solids) = body1_parts("apart", &[("BadPart", 1), ("BadPart2", 1)]);
+    let r = run(&mut Session::default(), "file.insert_step", json!({"path": path}));
+    let refused = not_imported(&r);
+    assert_eq!(refused.len(), 2, "{r}");
+    for (part, solid) in [("BadPart", solids[2]), ("BadPart2", solids[3])] {
+        let named = format!("part '{part}' (solid 'Body1', #{})", solid.unwrap());
+        assert!(refused.iter().any(|w| w.contains(&named)), "{named} in {r}");
+    }
+    assert!(!warnings(&r).iter().any(|w| w.contains("(×")), "{r}");
+
+    let (path, _) = body1_parts("twice", &[("BadPart", 2)]);
+    let r = run(&mut Session::default(), "file.insert_step", json!({"path": path}));
+    let refused = not_imported(&r);
+    assert_eq!(refused.len(), 1, "{r}");
+    assert!(refused[0].contains("part 'BadPart' (solid 'Body1', #") && refused[0].ends_with(" (×2)"), "{r}");
+}
+
+/// The reply carries its warnings as issues: what each is about (`kind`), the part, its path
+/// from the root and its instance, the solid's STEP item, and the warning's text; the command's
+/// documented reply lists them.
+#[test]
+fn insert_step_replies_with_its_issues() {
+    let (path, solids) = body1_parts("issues", &[("BadPart", 1)]);
+    let r = run(&mut Session::default(), "file.insert_step", json!({"path": path}));
+    let issues = r["issues"].as_array().unwrap_or_else(|| panic!("no issues: {r}"));
+    let text = not_imported(&r).pop().unwrap_or_else(|| panic!("no refusal: {r}"));
+    let issue = issues.iter().find(|i| i["part"] == "BadPart").unwrap_or_else(|| panic!("no issue for BadPart: {r}"));
+    assert_eq!(
+        (&issue["kind"], &issue["path"], &issue["instance"], &issue["item"], &issue["text"]),
+        (&json!("not_imported"), &json!("Asm/BadPart"), &json!("BadPart:1"), &json!(solids[2]), &json!(text)),
+        "{issue}"
+    );
+    for i in issues {
+        for key in ["kind", "part", "path", "instance", "item", "text"] {
+            assert!(i.get(key).is_some(), "{key} in {i}");
+        }
+    }
+    let spec = crate::cmd::command_specs().into_iter().find(|c| c.id == "file.insert_step").unwrap();
+    assert!(spec.params.contains("issues: [{kind, part, path, instance, item, text"), "{}", spec.params);
+}
+
+/// A solid with a placeholder name ('Body1') gives its body and its warnings one name, its
+/// part's. The part's top face lies on a surface the reader does not read, so it comes in as
+/// surfaces, with warnings.
+#[test]
+fn a_placeholder_solid_names_its_body_and_its_warnings_after_the_same_part() {
+    let mut w = StepWriter::default();
+    let shell = w.box_shell([10.0, 20.0, 30.0], true);
+    let (text, solids) = w.assembly(&[("Asm", None), ("OpenPart", Some(shell))], &[(0, 1, Place::at([0.0; 3]))]);
+    let path = write_step("placeholder", "open", &text);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(body_names(&s), ["OpenPart"], "{r}");
+    let surfaces: Vec<String> = warnings(&r).into_iter().filter(|w| w.contains("imported as surfaces")).collect();
+    assert_eq!(surfaces.len(), 1, "{r}");
+    assert!(surfaces[0].starts_with("part 'OpenPart' (solid 'Body1', #"), "{r}");
+    let about: Vec<&Value> =
+        r["issues"].as_array().unwrap_or_else(|| panic!("no issues: {r}")).iter().filter(|i| i["item"] == json!(solids[1])).collect();
+    assert!(!about.is_empty(), "{r}");
+    for i in about {
+        assert_eq!(i["part"], json!(body_names(&s)[0]), "{i}");
+    }
+}
+
+/// The reply counts what came in of the file's parts: three parts, one imported whole, the two
+/// bad parts refused.
+#[test]
+fn insert_step_counts_what_came_in_of_the_files_parts() {
+    let (path, _) = body1_parts("counts", &[("BadPart", 1), ("BadPart2", 1)]);
+    let r = run(&mut Session::default(), "file.insert_step", json!({"path": path}));
+    assert_eq!(r["counts"], json!({"parts": 3, "imported": 1, "surfaces_only": 0, "missing_faces": 0, "refused": 2}), "{r}");
 }

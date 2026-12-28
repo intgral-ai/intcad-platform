@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("file.insert_step", "Insert STEP", insert_step)
         .at("SOLID", "INSERT")
         .icon("import")
-        .params("path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_joints?); name? (the feature's and the component's); up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it; a scale, shear or mirror is refused before the file is read); tolerance? (see occurrence.move)"),
+        .params("path: STEP, IGES, FreeCAD .FCStd or Rhino .3dm file (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → component, component_name, occurrence, subcomponents?, rigid_joints?); name? (the feature's and the component's); up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it; a scale, shear or mirror is refused before the file is read); tolerance? (see occurrence.move). The reply's warnings name a solid by its part, its own name and its STEP id (part 'Bracket' (solid 'Body1', #12)), and the reply lists them as issues: [{kind, part, path, instance, item, text}] (kind: not_imported|refused|imported_as_surfaces|face_left_out|open_body|faces_not_shown|needs_repair|repaired|file; part: the name the part's body takes when its solid's own name is a placeholder; path: the product names from the file's root, joined by '/'; instance: the occurrence it first came at; item: the solid's STEP id; text: the warning; null where it concerns the file as a whole) and counts: {parts, imported, surfaces_only, missing_faces, refused} (the file's parts: came in as solids, only as surfaces, as open bodies missing faces, not at all); flattened?: [{path, reason: mirrored|scaled|not rigid|too deep|too many}] the products built in place in the component above them rather than as components, each with a warning"),
     CommandSpec::new("file.insert_mesh", "Insert Mesh", insert_mesh)
         .at("SOLID", "INSERT")
         .icon("import")
@@ -201,11 +201,14 @@ fn add_step(s: &mut Session, path: &str, name: Option<&str>, options: &StepOptio
     let turned = if options.y_up { turn_up(s, &placed)? } else { None };
     let created = created_bodies(s, id);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-    let mut out = json!({"path": path, "feature": id, "name": fname, "bodies": created, "created_bodies": created, "warnings": sf.warnings, "system": sf.import.system});
+    let mut warnings = sf.warnings;
+    warnings.extend(placed.warnings());
+    let mut out = json!({"path": path, "feature": id, "name": fname, "bodies": created, "created_bodies": created, "warnings": warnings, "system": sf.import.system});
     if let Some((up, exporter)) = exporter_up(&sf.import) {
         out["exporter"] = json!(exporter);
         out["exporter_up"] = json!(up);
     }
+    import_report(&mut out, &sf.import.report);
     placed.report(&mut out);
     if let Some(turned) = turned {
         out["stand_up"] = json!(turned);
@@ -215,6 +218,35 @@ fn add_step(s: &mut Session, path: &str, name: Option<&str>, options: &StepOptio
         out["profile"] = serde_json::to_value(report).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     }
     Ok(out)
+}
+
+/// What a STEP import's reply says of the file's parts besides its warnings: `issues`, the
+/// reader's warnings by kind and part (each issue's `text` is its warning; `null` where it
+/// concerns the file as a whole), and `counts`, what came in of the file's parts.
+fn import_report(out: &mut Value, report: &solidcraft_kernel::ImportReport) {
+    let named = |s: String| if s.is_empty() { Value::Null } else { json!(s) };
+    let issues: Vec<Value> = report
+        .issues
+        .iter()
+        .map(|i| {
+            json!({
+                "kind": i.kind,
+                "part": named(i.part.clone()),
+                "path": named(i.path.join("/")),
+                "instance": i.instance,
+                "item": i.item,
+                "text": i.detail,
+            })
+        })
+        .collect();
+    out["issues"] = json!(issues);
+    out["counts"] = json!({
+        "parts": report.parts,
+        "imported": report.solids,
+        "surfaces_only": report.surfaces_only,
+        "missing_faces": report.missing_faces,
+        "refused": report.refused,
+    });
 }
 
 /// The bodies an import feature built, by name.

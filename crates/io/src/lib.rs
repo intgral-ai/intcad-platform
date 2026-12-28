@@ -60,6 +60,7 @@ use solidcore_record::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh};
+use solidcraft_kernel::is_placeholder_name;
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.
 pub const DESIGN_EXT: &str = "sc";
@@ -159,33 +160,20 @@ impl StepNames {
     }
 }
 
-/// A name that says nothing about its body: empty, or the placeholder a file or the importer
-/// gives to something it has no name for.
-fn generic_name(n: &str) -> bool {
-    let n = n.trim();
-    n.is_empty()
-        || n.starts_with('(')
-        || n.eq_ignore_ascii_case("import")
-        || n.eq_ignore_ascii_case("unnamed")
-        || ["body", "solid", "shell"].iter().any(|prefix| {
-            n.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-                && n.get(prefix.len()..)
-                    .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
-        })
-}
-
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
-/// one is missing or says nothing.
+/// one is missing or says nothing. Automatic names follow the part the import's warnings name
+/// ([`solidcraft_kernel::step_part_name`]), so a body and its warnings agree.
 fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
-    let usable = |n: &&String| !generic_name(n);
+    let usable = |n: &&str| !is_placeholder_name(n);
+    let (product, instance) = (b.path.last().map(String::as_str), b.instance.as_deref());
     let chosen = match names {
-        StepNames::Auto if !generic_name(&b.name) => Some(&b.name),
-        StepNames::Auto => b.path.iter().rev().find(usable).or_else(|| b.instance.as_ref().filter(usable)),
+        StepNames::Auto if !is_placeholder_name(&b.name) => Some(b.name.as_str()),
+        StepNames::Auto => solidcraft_kernel::step_part_name(&b.path, instance),
         StepNames::Solid => None,
-        StepNames::Product => b.path.last().filter(usable),
-        StepNames::Instance => b.instance.as_ref().filter(usable).or(b.path.last().filter(usable)),
+        StepNames::Product => product.filter(usable),
+        StepNames::Instance => instance.filter(usable).or(product.filter(usable)),
     };
-    chosen.cloned().unwrap_or_else(|| b.name.clone())
+    chosen.map_or_else(|| b.name.clone(), str::to_string)
 }
 
 /// A STEP file read as an import feature.
@@ -259,8 +247,8 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
     let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
     // The root product's name; else the only body's name; else the file name.
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
-        ([root], _) if !generic_name(&root.name) => root.name.clone(),
-        (_, [only]) if !generic_name(only) => only.clone(),
+        ([root], _) if !is_placeholder_name(&root.name) => root.name.clone(),
+        (_, [only]) if !is_placeholder_name(only) => only.clone(),
         _ => stem,
     };
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());

@@ -912,6 +912,113 @@ fn bodies_know_their_product_and_instance() {
     assert_eq!(imp.tree[0].children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Plate", "Post", "Post"]);
 }
 
+/// A ball of radius 5 about the origin, bounded by one meridian edge used both ways (`#900` on),
+/// its north pole vertex `lift` mm above the pole: lifted, that vertex lies `lift` mm off its
+/// edge's curve. Its CLOSED_SHELL is `#919`.
+fn lifted_ball_shell(lift: f64) -> String {
+    format!(
+        "#900=CARTESIAN_POINT('',(0.,0.,0.));\n#901=DIRECTION('',(0.,0.,1.));\n#902=DIRECTION('',(1.,0.,0.));\n#903=AXIS2_PLACEMENT_3D('',#900,#901,#902);\n#904=SPHERICAL_SURFACE('',#903,5.);\n#905=CARTESIAN_POINT('',(0.,0.,{:?}));\n#906=VERTEX_POINT('',#905);\n#907=CARTESIAN_POINT('',(0.,0.,-5.));\n#908=VERTEX_POINT('',#907);\n#909=DIRECTION('',(0.,1.,0.));\n#910=AXIS2_PLACEMENT_3D('',#900,#909,#902);\n#912=CIRCLE('',#910,5.);\n#913=EDGE_CURVE('',#906,#908,#912,.T.);\n#914=ORIENTED_EDGE('',*,*,#913,.T.);\n#915=ORIENTED_EDGE('',*,*,#913,.F.);\n#916=EDGE_LOOP('',(#914,#915));\n#917=FACE_OUTER_BOUND('',#916,.T.);\n#918=ADVANCED_FACE('',(#917),#904,.T.);\n#919=CLOSED_SHELL('',(#918));\n",
+        5.0 + lift
+    )
+}
+
+/// An assembly 'Asm' (millimetres) placing the parts `parts` 20 mm apart along X, each
+/// `(name, bad, instances)`. Every part's solid is named 'Body1', part `p`'s solid is
+/// `#(1020 + 100 p)`: a good part's is the unit cube, a bad part's the ball of
+/// [`lifted_ball_shell`] with its pole vertex lifted `lift` mm (bad parts share that shell, so a
+/// refusal of one reads as a refusal of the other).
+fn body1_assembly(parts: &[(&str, bool, usize)], lift: f64) -> String {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &lifted_ball_shell(lift);
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(70, "Asm");
+    let mut items = Vec::new();
+    let mut n = 0u64;
+    for (p, (name, bad, instances)) in parts.iter().enumerate() {
+        let pd = 1000 + 100 * p as u64;
+        t += &product(pd, name);
+        let shell = if *bad { 919 } else { 100 };
+        t += &format!("#{}=MANIFOLD_SOLID_BREP('Body1',#{shell});\n", pd + 20);
+        t += &format!("#{}=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{},#{}),#20);\n", pd + 10, pd + 20, pd + 15);
+        t += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n", pd + 11, pd + 4, pd + 10);
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{},$,$);\n#{}=CARTESIAN_POINT('',(0.,0.,0.));\n", pd + 15, pd + 16, pd + 16);
+        for k in 0..*instances {
+            let (a, u) = (3000 + 10 * n, 6000 + 10 * n);
+            items.push(format!("#{a}"));
+            t += &format!("#{a}=AXIS2_PLACEMENT_3D('',#{},$,$);\n#{}=CARTESIAN_POINT('',({}.,0.,0.));\n", a + 1, a + 1, 20 * n);
+            t += &format!("#{u}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{n}','{name}:{}','',#70,#{pd},$);\n", k + 1);
+            t += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{u});\n", u + 1);
+            t += &format!("#{}=ITEM_DEFINED_TRANSFORMATION('','',#{},#{a});\n", u + 2, pd + 15);
+            t += &format!(
+                "#{}=(REPRESENTATION_RELATIONSHIP('','',#{},#80)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n",
+                u + 3,
+                pd + 10,
+                u + 2
+            );
+            t += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", u + 4, u + 3, u + 1);
+            n += 1;
+        }
+    }
+    t += &format!("#80=SHAPE_REPRESENTATION('',({}),#20);\n#88=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n", items.join(","));
+    t += TAIL;
+    t
+}
+
+/// The import's warnings that say a part did not come in.
+fn not_imported(imp: &StepImport) -> Vec<&String> {
+    imp.warnings.iter().filter(|w| w.contains("not imported")).collect()
+}
+
+/// A solid the reader refuses is named in its warning by its part, with its own name and its
+/// STEP id: files from several CAD systems name every part's solid 'Body1', which alone does not
+/// say which part did not come in. The issue carries the part, its path and its instance. With
+/// its pole vertex on the pole, the same file imports both parts.
+#[test]
+fn a_refused_solid_is_named_by_its_part_its_own_name_and_its_step_id() {
+    let parts = [("GoodPart", false, 1), ("BadPart", true, 1)];
+    let whole = step_import(&body1_assembly(&parts, 0.0)).unwrap();
+    assert_eq!(whole.bodies.len(), 2, "{:?}", whole.warnings);
+    assert!(whole.warnings.is_empty(), "{:?}", whole.warnings);
+
+    let imp = step_import(&body1_assembly(&parts, 2.0)).unwrap();
+    let placed: Vec<&[String]> = imp.bodies.iter().map(|b| b.path.as_slice()).collect();
+    assert_eq!(placed, [["Asm".to_string(), "GoodPart".to_string()]], "{:?}", imp.warnings);
+    let refused = not_imported(&imp);
+    assert_eq!(refused.len(), 1, "{:?}", imp.warnings);
+    assert!(refused[0].starts_with("part 'BadPart' (solid 'Body1', #1120): not imported: "), "{refused:?}");
+    assert!(refused[0].contains("off its curve"), "{refused:?}");
+    let issue = imp.report.issues.iter().find(|i| i.item == Some(1120)).unwrap();
+    assert_eq!((issue.kind, issue.part.as_str(), issue.solid.as_str()), (IssueKind::NotImported, "BadPart", "Body1"));
+    assert_eq!(issue.path, ["Asm", "BadPart"]);
+    assert_eq!(issue.instance.as_deref(), Some("BadPart:1"));
+    assert_eq!(&issue.detail, refused[0]);
+}
+
+/// Two parts refused for the same reason, their solids both 'Body1', are two warnings, one per
+/// part, with no count: they were once merged into one line "(×2)" naming only the first. One
+/// part placed twice is still one warning, counted at each of its instances (×2).
+#[test]
+fn warnings_of_different_parts_are_not_merged_but_a_parts_instances_are() {
+    let text = body1_assembly(&[("GoodPart", false, 1), ("BadPart", true, 1), ("BadPart2", true, 1)], 2.0);
+    let imp = step_import(&text).unwrap();
+    let refused = not_imported(&imp);
+    assert_eq!(refused.len(), 2, "{:?}", imp.warnings);
+    assert!(refused.iter().any(|w| w.starts_with("part 'BadPart' (solid 'Body1', #1120): ")), "{refused:?}");
+    assert!(refused.iter().any(|w| w.starts_with("part 'BadPart2' (solid 'Body1', #1220): ")), "{refused:?}");
+    assert!(!imp.warnings.iter().any(|w| w.contains("(×")), "{:?}", imp.warnings);
+    assert_eq!(step_import_with_workers(&text, 1).unwrap().warnings, imp.warnings, "one solid at a time");
+
+    let text = body1_assembly(&[("GoodPart", false, 1), ("BadPart", true, 2)], 2.0);
+    let twice = step_import(&text).unwrap();
+    let refused = not_imported(&twice);
+    assert_eq!(refused.len(), 1, "{:?}", twice.warnings);
+    assert!(refused[0].starts_with("part 'BadPart' (solid 'Body1', #1120): ") && refused[0].ends_with(" (×2)"), "{refused:?}");
+    assert_eq!(twice.report.issues.iter().find(|i| i.item == Some(1120)).map(|i| i.times), Some(2));
+    assert_eq!(step_import_with_workers(&text, 1).unwrap().warnings, twice.warnings, "one solid at a time");
+}
+
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
 /// separate solids converts each item exactly once (no second copy of the whole import is held);
 /// an assembly that instances one item keeps it, and each instance still gets geometry of its
