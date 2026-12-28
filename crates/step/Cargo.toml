@@ -12,3 +12,7 @@ workspace = true
 solidcore-record = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-profile = { workspace = true }
+
+[dev-dependencies]
+# Tests read STEP text with SMLib making the pcurves no closed form gives, as an import does.
+solidcraft-smlib = { workspace = true }

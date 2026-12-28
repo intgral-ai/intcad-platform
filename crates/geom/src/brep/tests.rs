@@ -745,3 +745,146 @@ fn a_form_on_arcs_of_its_own_is_the_surface_and_does_not_close_around_an_open_fa
     assert_eq!(tube(&whole), (-1.0, 3.0));
     assert!(form::surface_on_own_arcs(&Surface::Plane { origin: [0.; 3], u_axis: [1., 0., 0.], v_axis: [0., 1., 0.] }, label, tol).is_none());
 }
+
+/// The angles the knot spans of a form on the quarter grid cover inside its interval: from the
+/// interval's start to each distinct knot strictly inside it, and on to its end.
+fn spans_in(form: &Curve, [s0, s1]: [f64; 2]) -> Vec<f64> {
+    let Curve::RationalSpline { knots, .. } = form else { panic!("a NURBS form: {form:?}") };
+    let mut at = vec![s0];
+    at.extend(knots.iter().copied().filter(|k| *k > s0 && *k < s1));
+    at.push(s1);
+    at.dedup();
+    at.windows(2).map(|w| form::angle(w[1]) - form::angle(w[0])).collect()
+}
+
+/// An ellipse arc whose end lies a hair (a few 1e-12 rad) past a quarter line of its frame: its
+/// form puts that end on the line, so no knot span inside its interval covers less than the
+/// angle the edge's tolerance makes, and the form's ends stay within that tolerance of the arc's.
+/// A span of a few 1e-12 rad there made the kernel's own trim of the arc fail its knot check. The
+/// ellipse is the one a plane tilted to it cuts from a cylinder of radius 0.75; its eccentric
+/// angle is the angle about the cylinder's axis.
+#[test]
+fn an_arc_a_hair_past_a_quarter_line_leaves_no_span_shorter_than_its_reach() {
+    let (a, b, tol) = (0.776457f64, 0.75f64, 1e-7);
+    let tilt = (b / a).acos();
+    let ellipse = Curve::Ellipse { frame: Frame { origin: [0.; 3], x_axis: [tilt.cos(), 0., tilt.sin()], y_axis: [0., 1., 0.] }, radii: [a, b] };
+    let reach = tol / a;
+    let on = eval::CurveEval::new(&ellipse).unwrap();
+    // Every arc is tried, and every one that fails is named.
+    let mut wrong = Vec::new();
+    for (name, arc) in [
+        ("starting 4.4e-12 rad before 3π/2", [3. * FRAC_PI_2 - 4.4e-12, 3. * FRAC_PI_2 + 1.]),
+        ("starting 1.68e-12 rad short of 2π", [TAU - 1.68e-12, TAU + 1.]),
+        ("starting 1.48e-12 rad short of 2π", [TAU - 1.48e-12, TAU + 1.]),
+    ] {
+        let Some((_, _, Some((formed, interval)))) = form::edge(&ellipse, arc, std::iter::empty(), tol) else {
+            wrong.push(format!("{name}: no form"));
+            continue;
+        };
+        let shortest = spans_in(&formed, interval).into_iter().fold(f64::INFINITY, f64::min);
+        let f = eval::CurveEval::new(&formed).unwrap();
+        let moved = (0..2).map(|k| f.point(interval[k]).unwrap().dist(on.point(arc[k]).unwrap())).fold(0., f64::max);
+        eprintln!("{name}: form interval {interval:?}, shortest span {shortest:e} rad (reach {reach:e}), ends moved {moved:e} mm");
+        if !(shortest >= reach) {
+            wrong.push(format!("{name}: a span of {shortest:e} rad, under the reach {reach:e}"));
+        }
+        if !(moved <= tol) {
+            wrong.push(format!("{name}: an end moved {moved:e} mm"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A circle arc about a cylinder's axis whose ends lie 4.4e-12 rad past quarter lines: its form
+/// and the cylinder face's it bounds keep one parameter (the module's first rule), so the arc's
+/// interval is the face's span in u and each point of the arc is the face's at the same u.
+#[test]
+fn a_circle_arc_a_hair_past_quarter_lines_keeps_its_cylinders_parameter() {
+    let (r, tol) = (0.75, 1e-7);
+    let frame = Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
+    let cylinder = Surface::Cylinder { frame: frame.clone(), radius: r };
+    let circle = Curve::Circle { frame: Frame { origin: [0., 0., 1.], ..frame.clone() }, radius: r };
+    let arc = [FRAC_PI_2 - 4.4e-12, 3. * FRAC_PI_2 + 4.4e-12];
+    let Some((_, _, Some((edge, interval)))) = form::edge(&circle, arc, [&frame], tol) else { panic!("no form") };
+    let (face, [u, _]) = form::surface_within(&cylinder, [arc, [0., 2.]], tol).unwrap();
+    let ends = (interval[0] - u[0]).abs().max((interval[1] - u[1]).abs());
+    let (e, f) = (eval::CurveEval::new(&edge).unwrap(), eval::SurfaceEval::new(&face).unwrap());
+    let mut apart = 0f64;
+    for k in 0..=32 {
+        let s = if k == 32 { interval[1] } else { interval[0] + (interval[1] - interval[0]) * f64::from(k) / 32. };
+        apart = apart.max(e.point(s).zip(f.point([s, 1.])).map_or(f64::INFINITY, |(p, q)| p.dist(q)));
+    }
+    eprintln!("edge interval {interval:?}, face u {u:?}: ends {ends:e} apart, points {apart:e} mm apart");
+    assert!(ends <= 1e-12, "the edge's interval {interval:?} is not the face's u {u:?}");
+    assert!(apart <= 1e-12, "the edge's points lie {apart:e} mm off the face's at the same parameter");
+}
+
+/// A cylinder face (radius 2.7) going exactly once round its axis, its seam just below or above
+/// a quarter line (by 1e-3, 1e-9, 1e-6 and 3e-3 rad below, 1e-9 and 1e-2 above), its boundary
+/// within 0.01 mm of its surface: its form spans the four quarters `turn_quarters` counted when
+/// it left the frame as it is (or turned it to start on a quarter line), each end of that window
+/// within the angle 0.01 mm makes of the face's. Taken from the quarter its seam lies in, the
+/// form started a quarter early, and the face's last stretch lay off it.
+#[test]
+fn a_whole_turn_beside_a_quarter_line_has_the_window_its_frame_turn_counted() {
+    let (r, tol) = (2.7, 0.01);
+    let reach = tol / r;
+    let cylinder = Surface::Cylinder { frame: Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
+    let v = [0., 3.];
+    let mut wrong = Vec::new();
+    for off in [-1e-3, -1e-9, -1e-6, -3e-3, 1e-9, 1e-2] {
+        let start = FRAC_PI_2 + off;
+        let (mut label, mut u) = (cylinder.clone(), [start, start + TAU]);
+        let mut quarters = form::turn_quarters(&label, [u, v], tol).unwrap();
+        if quarters > 4 {
+            // As the reader does: the frame turned so that the face starts on a quarter line.
+            label = form::turned(&label, start).unwrap();
+            u = [0., TAU];
+            quarters = form::turn_quarters(&label, [u, v], tol).unwrap();
+        }
+        let (Surface::RationalSpline { u_knots, .. }, [domain, _]) = form::surface_within(&label, [u, v], tol).unwrap() else {
+            panic!("a NURBS form")
+        };
+        let window = [u_knots[0], u_knots[u_knots.len() - 1]];
+        let ends = [form::angle(window[0]) - u[0], form::angle(window[1]) - u[1]];
+        eprintln!(
+            "seam {off:e} rad from π/2: {quarters} quarters counted, window {window:?}, its ends {ends:?} rad off the face's (reach {reach:e})"
+        );
+        if quarters != 4 {
+            wrong.push(format!("{off:e}: {quarters} quarters counted"));
+        }
+        if window[1] - window[0] != quarters as f64 {
+            wrong.push(format!("{off:e}: the form spans {window:?}, not the {quarters} quarters counted"));
+        }
+        if domain != window {
+            wrong.push(format!("{off:e}: the domain {domain:?} is not the window {window:?}"));
+        }
+        if !ends.iter().all(|d| d.abs() <= reach) {
+            wrong.push(format!("{off:e}: the window {window:?} ends {ends:?} rad off the face's"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A face narrower than the angle its tolerance makes, lying just below a quarter line: a cylinder
+/// sliver (radius 0.15) over u −0.0186 … −4.3e-6 rad, 0.04 high, and a sphere patch (radius 0.15)
+/// over u −0.0572 … 1.2e-11, each with a 0.01 mm tolerance (0.067 rad). Its form keeps the face's
+/// width: with both ends put on the line, the form had none.
+#[test]
+fn a_face_narrower_than_its_reach_beside_a_quarter_line_keeps_its_width() {
+    let (r, tol) = (0.15, 0.01);
+    let frame = Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
+    let mut wrong = Vec::new();
+    for (name, surface, label) in [
+        ("cylinder sliver", Surface::Cylinder { frame: frame.clone(), radius: r }, [[-0.0186, -4.3e-6], [0., 0.04]]),
+        ("sphere patch", Surface::Sphere { frame: frame.clone(), radius: r }, [[-0.0572, 1.2e-11], [0.2, 0.6]]),
+    ] {
+        let (_, [u, _]) = form::surface_within(&surface, label, tol).unwrap();
+        let width = form::angle(u[1]) - form::angle(u[0]);
+        eprintln!("{name}: form u {u:?}, {width:e} rad wide of the face's {:e} (reach {:e})", label[0][1] - label[0][0], tol / r);
+        if !(width > 0.) {
+            wrong.push(format!("{name}: the form's u {u:?} has no width"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
