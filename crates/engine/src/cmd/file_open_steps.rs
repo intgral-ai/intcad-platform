@@ -28,8 +28,9 @@ pub struct OpenSteps {
     /// Features evaluated so far, and where evaluation stops (the saved marker, or the end).
     next: usize,
     stop: usize,
-    /// The model came from the file and needs no evaluation.
-    adopted: bool,
+    /// The model came from the file and needs no evaluation, or why it did not (as `doc.open`
+    /// reports it).
+    cache: std::result::Result<(), String>,
 }
 
 impl OpenSteps {
@@ -58,7 +59,10 @@ impl OpenSteps {
         let marker = doc.marker;
         let stop = marker.unwrap_or(usize::MAX).min(doc.features.len());
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let adopted = Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation);
+        let (model, cache) = match Session::saved_model(&doc, saved.as_ref().map_err(|miss| *miss), validation) {
+            Ok(model) => (model, Ok(())),
+            Err(why) => (under(validation), Err(why)),
+        };
         let steps = OpenSteps {
             path: path.to_string(),
             read_only,
@@ -66,10 +70,10 @@ impl OpenSteps {
             doc,
             marker,
             visibility,
-            next: if adopted.is_some() { stop } else { 0 },
+            next: if cache.is_ok() { stop } else { 0 },
             stop,
-            adopted: adopted.is_some(),
-            model: adopted.unwrap_or_else(|| under(validation)),
+            cache,
+            model,
         };
         Ok(Some(steps))
     }
@@ -117,16 +121,18 @@ impl OpenSteps {
         Arc::make_mut(&mut self.doc).marker = self.marker;
         // The results so far hold another mode's checks: evaluated again, as `Session::opened` would.
         if self.model.validation() != s.validation() {
+            if self.cache.is_ok() {
+                self.cache = Err(Session::saved_under(self.model.validation()));
+            }
             self.model = under(s.validation());
-            self.adopted = false;
         }
-        if !self.adopted {
+        if self.cache.is_err() {
             // Every result is current: this takes them all and keeps the placement proof
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
         let opened = Session::with_model(self.doc, self.visibility, self.model).located(Some(&self.path));
-        opened_design(s, opened, &self.path, self.read_only, self.disk)
+        opened_design(s, opened, &self.path, self.read_only, self.disk, &self.cache)
     }
 }
 
