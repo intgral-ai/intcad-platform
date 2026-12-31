@@ -121,6 +121,79 @@ fn a_pin_in_a_hole_is_as_far_as_the_holes_wall() {
     assert_eq!(r["near"].as_array().map(Vec::len), Some(0), "{r}");
 }
 
+/// Spinning a round pin about its own axis moves the seam but leaves the solid and its gap
+/// unchanged. The off-centre pin makes the minimum unique in the transverse plane.
+#[test]
+fn eccentric_pin_clearance_is_independent_of_the_seam() {
+    let mut s = Session::default();
+    let (x, y) = (0.039_f64, 0.008_f64);
+    let offset = x.hypot(y);
+    let gap = 4.1 - 3.5 - offset;
+    run(&mut s, "solid.cylinder", json!({"radius": 7, "height": 4, "base": [-x, -y, -2], "operation": "new", "body_name": "Sleeve"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.1, "height": 6, "base": [-x, -y, -3], "operation": "cut", "targets": ["Sleeve"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3.5, "height": 6, "base": [0, 0, -3], "operation": "new", "body_name": "Pin"}));
+    for spin in [0, 24, 67, 121] {
+        if spin != 0 {
+            run(&mut s, "solid.move", json!({"bodies": ["Pin"], "axis": [0, 0, 1], "angle": format!("{spin} deg")}));
+        }
+        let r = run(&mut s, "inspect.clearance", json!({"clearance": 1, "nearest": 1}));
+        let hit = &r["near"][0];
+        assert!((f(&hit["distance_mm"]) - gap).abs() < 1e-8, "{spin}: {r}");
+        assert_ne!(hit["exact"], false, "{r}");
+        assert!((f(&r["nearest"]["Pin"][0]["distance_mm"]) - gap).abs() < 1e-8, "{r}");
+        for (body, point) in [("a", "from"), ("b", "to")] {
+            let radius = if hit[body] == "Pin" { 3.5 } else { 4.1 - offset };
+            let p = &hit[point];
+            assert!((f(&p[0]) - radius * x / offset).hypot(f(&p[1]) - radius * y / offset) < 1e-7, "{r}");
+            assert!(f(&p[2]).abs() <= 2.0 + 1e-8, "{r}");
+        }
+        let tight = run(&mut s, "inspect.clearance", json!({"clearance": gap + 1e-5}));
+        assert_eq!(tight["near"].as_array().map(Vec::len), Some(1), "{tight}");
+    }
+}
+
+/// The open side of this sleeve removes the closest generator of the bore. The nearest
+/// remaining points are at its two cut edges, not on the missing part of the cylinder.
+#[test]
+fn the_closest_generator_must_lie_on_the_trimmed_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 3.5, "height": 6, "base": [0.3, 0, -3], "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 7, "height": 4, "base": [0, 0, -2], "operation": "new", "body_name": "Sleeve"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.1, "height": 6, "base": [0, 0, -3], "operation": "cut", "targets": ["Sleeve"]}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 16, "height": 6, "corner": [3, -8, -3], "operation": "cut", "targets": ["Sleeve"]}));
+    let r = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+    let gap = (4.1_f64 * 4.1 - 2.0 * 3.0 * 0.3 + 0.3 * 0.3).sqrt() - 3.5;
+    assert!((f(&r["near"][0]["distance_mm"]) - gap).abs() < 1e-8, "{r}");
+    assert_ne!(r["near"][0]["exact"], false, "{r}");
+}
+
+/// The same slowly converging projections occur on a nearly concentric spherical shell.
+#[test]
+fn an_eccentric_ball_is_closest_along_the_line_of_centres() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 7, "center": [0, 0, 0], "operation": "new", "body_name": "Shell"}));
+    run(&mut s, "solid.sphere", json!({"radius": 4.1, "center": [0, 0, 0], "operation": "cut", "targets": ["Shell"]}));
+    run(&mut s, "solid.sphere", json!({"radius": 3.5, "center": [0.039, 0.008, 0.01], "operation": "new", "body_name": "Ball"}));
+    let gap = 0.6 - 0.039_f64.hypot(0.008).hypot(0.01);
+    let r = run(&mut s, "inspect.clearance", json!({"clearance": gap + 1e-5}));
+    assert!((f(&r["near"][0]["distance_mm"]) - gap).abs() < 1e-8, "{r}");
+    assert_ne!(r["near"][0]["exact"], false, "{r}");
+}
+
+/// A fallback just above the limit could hide a shortfall. A lower mesh estimate is already
+/// visible to callers in the near list, and an exact distance needs no chord allowance.
+#[test]
+fn an_uncertain_clearance_cannot_silently_drop_out_of_the_near_list() {
+    use solidcore_record::Vec3;
+    for (distance, exact, unchecked) in [(0.59, false, false), (0.6, false, true), (0.61, false, true), (0.63, false, false), (0.61, true, false)] {
+        let mut r = super::PairResult::default();
+        let d = super::BodyDistance { distance, from: Vec3::ZERO, to: Vec3::new(distance, 0.0, 0.0), exact };
+        r.record_distance(d, 0.6, 0.02);
+        assert_eq!(r.unchecked.is_some(), unchecked, "{d:?}");
+        assert_eq!(r.distance, (!unchecked).then_some(d));
+    }
+}
+
 /// Three spheres' nearest neighbours against their distances worked out by hand.
 #[test]
 fn nearest_distances_of_three_spheres() {

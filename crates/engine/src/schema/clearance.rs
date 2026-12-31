@@ -119,7 +119,7 @@ pub struct Clearance {
     pub near: Vec<NearPair>,
     /// With `nearest`: each body of `bodies`, with its nearest others.
     pub nearest: BTreeMap<String, Vec<Neighbour>>,
-    /// Pairs whose overlap couldn't be worked out, and each mesh body, which isn't measured
+    /// Pairs whose overlap or clearance couldn't be resolved, and each mesh body, which isn't measured
     /// (`b` is then `null`).
     pub unchecked: Vec<Unchecked>,
     /// How many solid bodies were checked.

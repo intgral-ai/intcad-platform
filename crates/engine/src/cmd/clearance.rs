@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; tolerance?: mm (default 1e-6: a gap \
      below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
-     nearest: {body: [{body, distance_mm}]}; unchecked: [{a, b, reason}] (pairs whose overlap could not be worked out; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; the result's `bodies` counts the solid bodies only); pairs_checked; \
+     nearest: {body: [{body, distance_mm}]}; unchecked: [{a, b, reason}] (unresolved overlap or clearance; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; the result's `bodies` counts the solid bodies only); pairs_checked; \
      pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); ms. Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
@@ -69,6 +69,18 @@ struct PairResult {
     overlap: Option<(f64, f64, Aabb3, solidcore_record::Vec3)>,
     distance: Option<BodyDistance>,
     unchecked: Option<String>,
+}
+
+impl PairResult {
+    fn record_distance(&mut self, d: BodyDistance, gap: f64, chord_error: f64) {
+        // A mesh distance below the cutoff is visible in `near` with exact:false. Above
+        // it the pair would disappear even when the chord error could hide a shortfall.
+        if !d.exact && gap > 0.0 && d.distance >= gap && d.distance - chord_error < gap {
+            self.unchecked = Some("Mesh uncertainty spans the clearance limit.".to_string());
+        } else {
+            self.distance = Some(d);
+        }
+    }
 }
 
 fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
@@ -407,7 +419,7 @@ fn measure_pair(
             if d.distance < tolerance {
                 d.distance = 0.0;
             }
-            out.distance = Some(d);
+            out.record_distance(d, gap, a.chord() + b.chord());
         }
         Ok(None) => {}
         Err(e) => out.unchecked = Some(e.to_string()),
