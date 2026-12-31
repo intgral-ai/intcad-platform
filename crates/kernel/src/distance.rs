@@ -7,7 +7,8 @@
 //! points are moved in turn to the nearest point of one feature from the other (alternating
 //! projection) until they settle, on analytic surfaces in closed form, on other surfaces through
 //! the record's point inversion ([`SurfaceEval::project`]) and on curves by a bracketed search of
-//! the record curve's own points. A point that settles off its face (past the
+//! the record curve's own points. Parallel cylinders and spheres use the line of centres when
+//! the minimum lies on both trimmed faces. A point that settles off its face (past the
 //! face's boundary) is dropped: the face's edges, offered too, then carry the minimum.
 
 use solidcraft_geom::prelude::*;
@@ -53,6 +54,8 @@ pub struct DistanceShape<'a> {
 const MAX_FACE_PAIRS: usize = 24;
 /// Most projection rounds for one pair of features.
 const MAX_ROUNDS: usize = 400;
+/// Relative displacement at which projections have settled.
+const SETTLED: f64 = 1e-12;
 /// A point less than this fraction of its distance from an edge off the line through it is
 /// straight along the edge (see [`DistanceShape::on_face`]).
 const ALONG: f64 = 1e-3;
@@ -245,24 +248,61 @@ struct Hint {
     t: Option<f64>,
 }
 
+/// Nearly concentric surfaces can take arbitrarily many projections to settle. Disjoint
+/// spheres and parallel cylinders attain their minimum on the line of centres. For cylinders
+/// the mesh chooses only the axial station. Check both trims before accepting the points.
+fn line_of_centres(a: &DistanceShape, fa: u32, b: &DistanceShape, fb: u32, at: Vec3) -> Option<BodyDistance> {
+    use FaceSurface::{Cylinder, Sphere};
+    let (ca, ra, cb, rb, radial) = match (a.surface(fa as usize)?, b.surface(fb as usize)?) {
+        (Sphere { center: ca, radius: ra }, Sphere { center: cb, radius: rb }) => (ca, ra, cb, rb, cb - ca),
+        (Cylinder { origin: oa, axis: za, radius: ra }, Cylinder { origin: ob, axis: zb, radius: rb }) => {
+            // Reconstructing the axes from STEP frames introduces roundoff. Accept either
+            // orientation only if the drift across a body length is within the same
+            // displacement tolerance as the iterative solver.
+            if za.cross(zb).len() > SETTLED {
+                return None;
+            }
+            let ca = oa + za * (at - oa).dot(za);
+            let cb = ob + zb * (at - ob).dot(zb);
+            (ca, ra, cb, rb, za.cross((cb - ca).cross(za)))
+        }
+        _ => return None,
+    };
+    let d = radial.len();
+    let u = radial.normalized()?;
+    let (from, to) = if d >= ra + rb {
+        (ca + u * ra, cb - u * rb)
+    } else if d + rb <= ra {
+        (ca + u * ra, cb + u * rb)
+    } else if d + ra <= rb {
+        (ca - u * ra, cb - u * rb)
+    } else {
+        return None;
+    };
+    let distance = from.dist(to);
+    (distance.is_finite() && a.on_face(fa, from) && b.on_face(fb, to)).then_some(BodyDistance { distance, from, to, exact: true })
+}
+
 /// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`.
-fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<(f64, Vec3, Vec3)> {
+fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<BodyDistance> {
     let (mut ha, mut hb) = (Hint::default(), Hint::default());
     let scale = a.body.size().max(b.body.size()).max(1.0);
     let mut q = b.project(fb, pb, &mut hb)?;
     let mut p = a.project(fa, q, &mut ha)?;
+    let mut converged = false;
     for _ in 0..MAX_ROUNDS {
         let q2 = b.project(fb, p, &mut hb)?;
         let p2 = a.project(fa, q2, &mut ha)?;
         let moved = p2.dist(p).max(q2.dist(q));
         p = p2;
         q = q2;
-        if moved <= 1e-12 * scale {
+        if moved <= SETTLED * scale {
+            converged = true;
             break;
         }
     }
-    let d = p.dist(q);
-    d.is_finite().then_some((d, p, q))
+    let distance = p.dist(q);
+    distance.is_finite().then_some(BodyDistance { distance, from: p, to: q, exact: converged })
 }
 
 /// The minimum distance between the bodies of `a` and `b`, when it may be within `limit` (mm;
@@ -288,32 +328,49 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     let mut seeds: Vec<((u32, u32), MeshClosest)> = seeds.into_iter().collect();
     seeds.sort_by(|x, y| x.1.distance.total_cmp(&y.1.distance).then(x.0.cmp(&y.0)));
     seeds.truncate(MAX_FACE_PAIRS);
-    let best = guard("body distance", || {
+    let (best, unfinished) = guard("body distance", || {
         let mut best: Option<BodyDistance> = None;
+        let mut unfinished = f64::INFINITY;
+        let mut consider = |pair: BodyDistance| {
+            if !pair.exact {
+                unfinished = unfinished.min(pair.distance);
+            } else if best.is_none_or(|old| pair.distance < old.distance) {
+                best = Some(pair);
+            }
+        };
         let mut tried = std::collections::HashSet::new();
         for ((fa, fb), c) in &seeds {
+            if let Some(pair) = line_of_centres(a, *fa, b, *fb, (c.a + c.b) * 0.5) {
+                consider(pair);
+                // The surface minimum is attainable. No edge of these faces can be closer.
+                continue;
+            }
             for xa in a.features(*fa, c.a) {
                 for xb in b.features(*fb, c.b) {
                     if !tried.insert((xa, xb)) {
                         continue;
                     }
-                    let Some((d, p, q)) = settle(a, xa, b, xb, c.b) else { continue };
+                    let Some(pair) = settle(a, xa, b, xb, c.b) else { continue };
                     let holds = |s: &DistanceShape, f: Feature, x: Vec3| match f {
                         Feature::Face(i) => s.on_face(i as u32, x),
                         Feature::Edge(_) => true,
                     };
-                    if holds(a, xa, p) && holds(b, xb, q) && best.is_none_or(|bd| d < bd.distance) {
-                        best = Some(BodyDistance { distance: d, from: p, to: q, exact: true });
+                    if holds(a, xa, pair.from) && holds(b, xb, pair.to) {
+                        consider(pair);
                     }
                 }
             }
         }
-        Ok(best)
+        Ok((best, unfinished))
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
-    let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
+    // A shorter unfinished projection rules out a longer settled pair. Use the same geometric
+    // tolerance as on_face: the rim and its carrier surface can differ by roundoff in a STEP
+    // record. Return the original mesh on disagreement so its chord bound remains valid.
+    let tiny = 1e-9 * a.body.size().max(b.body.size()).max(1.0);
+    let chords = a.chord + b.chord + tiny;
     Ok(Some(match best {
-        Some(e) if e.distance <= m.distance + chords && e.distance >= m.distance - chords => e,
+        Some(e) if e.distance <= unfinished + tiny && (e.distance - m.distance).abs() <= chords => e,
         _ => mesh,
     }))
 }
